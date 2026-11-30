@@ -28,6 +28,7 @@ const exl3_experts2d = @import("exl3_experts2d.zig");
 const engram = @import("engram.zig");
 const exact = @import("exact.zig");
 const ops_mod = @import("ops.zig");
+const coll = @import("coll.zig");
 
 const Engine = prompt.Engine;
 const two2d = prompt.two2d;
@@ -225,6 +226,7 @@ pub const Round = struct {
     pf_fork: ?gpu.Event = null,
     pf_join: ?gpu.Event = null,
     pf_out: bool = false,
+    pf_pending: ?ops_mod.Prefetch = null, // a gather site's prefetch waiting for its gather's stage (gatherPf)
     timer: ?*PhaseTimer = null, // eager rounds' GPU time by phase (a profile)
     // a profile's GPU clocks a round (Model.useClock): at the forward's start, then before and after each stretch
     // a profile's kernel launches by the phase they end in (eager rounds: in a graph only its capture launches)
@@ -400,6 +402,7 @@ pub const Round = struct {
         rd.pf_fork = null;
         rd.pf_join = null;
         rd.pf_out = false;
+        rd.pf_pending = null;
         rd.timer = null;
         return rd;
     }
@@ -449,8 +452,10 @@ pub const Round = struct {
     /// These ranges touched into L2 behind the work queued so far, on the prefetch stream.
     /// One paced L2 prefetch launch on its stream: `ranges` in order, the last one cut where the launch reaches `budget`
     /// bytes (the served launches move at most 16 MiB, 8 MiB behind wo_b).
-    fn prefetch(rd: *Round, e: *const Engine, ranges: []const [2]u64, budget: u64) !void {
-        const s = rd.pf orelse return;
+    /// `at_gather`: the fork sits right before this site's gather (behind wo_b, the experts, the last layer's head);
+    /// it is deferred to gatherPf, between the gather's stage and its collect (the ring and the 2D split fork at once).
+    fn prefetch(rd: *Round, e: *const Engine, ranges: []const [2]u64, budget: u64, at_gather: bool) !void {
+        if (rd.pf == null) return;
         var a: ops_mod.Prefetch = .{};
         var left = budget;
         for (ranges) |r| {
@@ -462,6 +467,16 @@ pub const Round = struct {
             left -= take;
         }
         if (a.n == 0) return;
+        if (at_gather and two2d(e) == null and !gatherUsesRing(e)) {
+            if (rd.pf_pending != null) return error.PrefetchPending;
+            rd.pf_pending = a; // forked by gatherPf between the gather's stage and collect
+            return;
+        }
+        try rd.forkPrefetch(e, a);
+    }
+
+    fn forkPrefetch(rd: *Round, e: *const Engine, a: ops_mod.Prefetch) !void {
+        const s = rd.pf.?;
         try rd.pf_fork.?.record(e.s);
         try s.wait(rd.pf_fork.?);
         try e.ops.l2Prefetch(s, a);
@@ -469,8 +484,26 @@ pub const Round = struct {
         rd.pf_out = true;
     }
 
+    /// A site's gather; with a deferred prefetch, the fork goes between its stage and its collect (Coll.gatherBegin /
+    /// gatherEnd: tcp_proxy's allGather is exactly begin then end). The prefetch writes nothing, so it neither writes
+    /// `src` nor touches `dst` between the two (the split's contract). A failed fork never leaves the begun gather
+    /// open: the collectives are aborted (the peer fails at once, not at its deadline) and the round fails with the
+    /// pair's error (lanes.zig broken), whatever the GPU call's own error was.
+    fn gatherPf(rd: *Round, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !void {
+        const a = rd.pf_pending orelse return e.gatherF32(src, dst, count, site);
+        rd.pf_pending = null;
+        const p = try e.comm.gatherBegin(site, src, dst, count, .f32, e.s);
+        rd.forkPrefetch(e, a) catch |err| {
+            std.log.warn("round: the prefetch fork in {s} {d}'s begun gather failed ({s}); collectives aborted", .{ @tagName(site.phase), site.layer, @errorName(err) });
+            e.comm.abort(.device_fault);
+            return error.CollectiveFailed;
+        };
+        try e.comm.gatherEnd(p, e.s);
+    }
+
     /// The main stream waits for the prefetches forked so far (a stretch ends joined: its graph's every stream).
     fn joinPrefetch(rd: *Round, e: *const Engine) !void {
+        if (rd.pf_pending != null) return error.PrefetchPending; // a deferred fork never met its gather
         if (!rd.pf_out) return;
         try e.s.wait(rd.pf_join.?);
         rd.pf_out = false;
@@ -649,7 +682,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         var r: [5][2]u64 = @splat(.{ 0, 0 });
         for (lay.wo_a[0..lay.groups], 0..) |wo, j| r[j] = linearBytes(wo);
         r[4] = linearBytes(lay.wo_b);
-        try rd.prefetch(e, &r, prefetch_budget);
+        try rd.prefetch(e, &r, prefetch_budget, false);
     }
     try rd.mark(e, .a_q);
     // _kv_idx: the compressor's caches (a kv source) and the indexer's selection
@@ -806,7 +839,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
     // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
-    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2);
+    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2, true);
 }
 
 /// Model.moe of a decode window (shared_side off: SHARED_OVERLAP unset in the served lane): the gate's chunk sums
@@ -841,11 +874,11 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     if (li + 1 < e.w.layers.len) {
         const nx = e.w.layers[li + 1];
         if (nx.engram_wkv) |ew| {
-            try rd.prefetch(e, &.{linearBytes(ew)}, prefetch_budget / 4);
+            try rd.prefetch(e, &.{linearBytes(ew)}, prefetch_budget / 4, true);
         } else {
-            try rd.prefetch(e, &.{ .{ nx.hc_attn[0], hcFnBytes(c) }, linearBytes(nx.wq_a), linearBytes(nx.wkv), if (nx.comp_wkv) |x| linearBytes(x) else .{ 0, 0 }, if (nx.comp_wgate) |x| linearBytes(x) else .{ 0, 0 }, linearBytes(nx.wq_b) }, prefetch_budget);
+            try rd.prefetch(e, &.{ .{ nx.hc_attn[0], hcFnBytes(c) }, linearBytes(nx.wq_a), linearBytes(nx.wkv), if (nx.comp_wkv) |x| linearBytes(x) else .{ 0, 0 }, if (nx.comp_wgate) |x| linearBytes(x) else .{ 0, 0 }, linearBytes(nx.wq_b) }, prefetch_budget, true);
         }
-    } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, prefetch_budget);
+    } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, prefetch_budget, true);
 }
 
 /// An EXL3 linear's words: their first byte and length (k * n values of k2 / 2 bits); a dense one's bf16 weight.
@@ -926,6 +959,12 @@ const Carry = struct {
     has_cand: bool = false,
     has_cblk: bool = false,
 };
+
+/// Whether an RDMA ring is configured (CUDA), which gatherF32 may take instead of the collective (when the slice also
+/// fits it): a gather site's prefetch then forks at once, whether or not this gather takes the ring (conservative).
+fn gatherUsesRing(e: *const Engine) bool {
+    return gpu.features.verbs_rdma and e.ring != null;
+}
 
 /// The rounds' stretches as CUDA graphs (the served graph.py: one capture a rows and context bucket, the round cut
 /// before each Engram layer, whose rows the host reads between the stretches): a stretch is captured the first time
@@ -1011,6 +1050,9 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     rd.has_cand = false;
     rd.has_cblk = false;
     rd.kk = 0;
+    // a failed round's deferred ranges dropped: host metadata only, never launched (a finished stretch leaves none);
+    // not a recovery of a begun collective (gatherPf aborts those) or of prefetch work already forked
+    rd.pf_pending = null;
     try setGlue(e, rd, rows);
     var cy: Carry = .{ .h = rd.h, .spare = rd.h_alt, .pre = rd.pre, .pre_f = rd.pre_f };
     // the round's Engram reads, every layer's at once (AIO): hashed and submitted once the first stretch is issued
@@ -1106,7 +1148,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try Probe.check(probe, .attn_out, l, rd.attnOut(e));
         // an index layer's selection: int64 [R, kk], -1 past each row's visible entries
         if (lay.ratio != 0 and lay.idx_wq_b != null and rd.kk > 0) try Probe.dump(probe, "Ref.indexer.cidx", l, rd.cidx, &.{ @intCast(R), @intCast(rd.kk) }, "int64");
-        if (two2d(e)) |tw| try tw.quarters(e, rd.pa, rd.ga, R, tw.ow, 4) else try e.gatherF32(rd.attnOut(e), rd.ga, R * d, .at(.round_attn, l));
+        if (two2d(e)) |tw| try tw.quarters(e, rd.pa, rd.ga, R, tw.ow, 4) else try rd.gatherPf(e, rd.attnOut(e), rd.ga, R * d, .at(.round_attn, l));
         try rd.mark(e, .gather_a);
         try Probe.check(probe, .attn_gather, l, rd.ga);
         pending = rd.ga;
@@ -1119,7 +1161,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
         try Probe.check(probe, .route_in, l, rd.gl);
         try Probe.check(probe, .route_pick, l, rd.pick);
         try Probe.check(probe, .route_wts, l, rd.mw);
-        if (two2d(e)) |tw| try tw.quarters(e, rd.pm, rd.gm, R, tw.dw, 4) else try e.gatherF32(rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
+        if (two2d(e)) |tw| try tw.quarters(e, rd.pm, rd.gm, R, tw.dw, 4) else try rd.gatherPf(e, rd.moeOut(e), rd.gm, R * d, .at(.round_moe, l));
         try rd.mark(e, .gather_m);
         if (rd.clk_layers) try rd.clock(e, @intCast(64 + l));
         try Probe.check(probe, .moe_gather, l, rd.gm);
@@ -1264,4 +1306,115 @@ test "TF_DS_HC_INLINE: a round's mixes hand hcPre2 no sink, and the side stream 
     // refused before it reads the round or the engine
     var rd: Round = undefined;
     try std.testing.expectError(error.HcInlineHasNoSide, rd.useSide(undefined));
+}
+
+test "a gather site's deferred prefetch must meet its gather before the stretch joins" {
+    // refused before it reads the engine or the prefetch stream
+    var rd: Round = undefined;
+    rd.pf_pending = .{};
+    try std.testing.expectError(error.PrefetchPending, rd.joinPrefetch(undefined));
+}
+
+test "a gather site's prefetch forks between its gather's begin and end; a failed fork aborts the begun gather" {
+    if (gpu.backend != .hip) return error.SkipZigTest; // the fake runtime below is HIP's
+    const F = struct {
+        const Ev = struct { k: u8, a: usize = 0, b: usize = 0 };
+        var log: [32]Ev = undefined;
+        var n: usize = 0;
+        var fail: bool = false;
+        var driver: gpu.Driver = undefined;
+        fn push(k: u8, a: usize, b: usize) void {
+            log[n] = .{ .k = k, .a = a, .b = b };
+            n += 1;
+        }
+        fn h(x: ?*anyopaque) usize {
+            return if (x) |q| @intFromPtr(q) else 0;
+        }
+        fn record(ev: gpu.abi.Event, st: gpu.abi.Stream) callconv(.c) gpu.abi.Result {
+            push('R', h(ev), h(st));
+            return 0;
+        }
+        fn wait(st: gpu.abi.Stream, ev: gpu.abi.Event, _: c_uint) callconv(.c) gpu.abi.Result {
+            push('W', h(st), h(ev));
+            return 0;
+        }
+        fn launch(f: gpu.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, st: gpu.abi.Stream, _: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
+            push('L', h(st), h(f));
+            return 0;
+        }
+        fn before(_: gpu.Function, _: gpu.Config, _: *const gpu.Args) gpu.Error!void {
+            if (fail) return error.OutOfDeviceMemory; // a GPU failure lanes.zig does not count as the pair's
+        }
+        fn gather(_: *anyopaque, _: gpu.Stream, site: coll.Site, _: u64, _: u64, bytes: usize) coll.Error!void {
+            push('G', site.layer, bytes);
+        }
+        fn begin(_: *anyopaque, _: gpu.Stream, site: coll.Site, _: u64, _: u64, bytes: usize) coll.Error!void {
+            push('B', site.layer, bytes);
+        }
+        fn end(_: *anyopaque, _: gpu.Stream) coll.Error!void {
+            push('E', 0, 0);
+        }
+        fn abort(_: *anyopaque, r: coll.Reason) void {
+            push('A', @intFromEnum(r), 0);
+        }
+        fn close(_: *anyopaque) void {}
+        fn expect(want: []const Ev) !void {
+            defer n = 0;
+            try std.testing.expectEqual(want.len, n);
+            for (want, log[0..n]) |x, y| try std.testing.expectEqual(x, y);
+        }
+    };
+    const saved = gpu.launch.before;
+    defer gpu.launch.before = saved;
+    gpu.launch.before = F.before;
+    F.driver.api.hipEventRecord = F.record;
+    F.driver.api.hipStreamWaitEvent = F.wait;
+    F.driver.api.hipModuleLaunchKernel = F.launch;
+    const d = &F.driver;
+    var fk: u8 = 0;
+    const vt: coll.Coll.VTable = .{ .all_gather = F.gather, .abort = F.abort, .close = F.close, .gather_begin = F.begin, .gather_end = F.end };
+    const c: coll.Coll = .{ .ptr = &fk, .vtable = &vt, .rank = 0, .world = 2, .capturable = true };
+    var o: ops_mod.Ops = undefined;
+    o.l2_prefetch = .{ .d = d, .handle = @ptrFromInt(0x90) };
+    var e: Engine = undefined;
+    e.s = .{ .d = d, .handle = @ptrFromInt(0x10) }; // the main stream
+    e.comm = &c;
+    e.ops = &o;
+    e.ring = null;
+    e.two = null;
+    var rd: Round = undefined;
+    rd.pf = .{ .d = d, .handle = @ptrFromInt(0x20) }; // the prefetch stream, its fork (0x30) and join (0x40) events
+    rd.pf_fork = .{ .d = d, .handle = @ptrFromInt(0x30) };
+    rd.pf_join = .{ .d = d, .handle = @ptrFromInt(0x40) };
+    rd.pf_out = false;
+    rd.pf_pending = null;
+    const ranges = [_][2]u64{ .{ 0x1000, 6 << 20 }, .{ 0x2000, 4 << 20 }, .{ 0, 0 }, .{ 0x3000, 1 << 20 } };
+
+    // a gather site: nothing launched yet, the ranges packed as before (the budget cuts the second); a second one refused
+    try rd.prefetch(&e, &ranges, 8 << 20, true);
+    try F.expect(&.{});
+    try std.testing.expectEqual(@as(u32, 2), @as(u32, @intCast(rd.pf_pending.?.n)));
+    try std.testing.expectEqual(@as(u64, 2 << 20), rd.pf_pending.?.bytes[1]);
+    try std.testing.expectError(error.PrefetchPending, rd.prefetch(&e, &ranges, 8 << 20, true));
+    // its gather: begin, the fork behind it (main -> prefetch stream), the launch, the join recorded, end; then the join
+    try rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_attn, 7));
+    try std.testing.expect(rd.pf_pending == null and rd.pf_out);
+    try rd.joinPrefetch(&e);
+    try F.expect(&.{ .{ .k = 'B', .a = 7, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'L', .a = 0x20, .b = 0x90 }, .{ .k = 'R', .a = 0x40, .b = 0x20 }, .{ .k = 'E' }, .{ .k = 'W', .a = 0x10, .b = 0x40 } });
+    try std.testing.expect(!rd.pf_out);
+    // no prefetch waiting: the plain gather; the wq_b site (not a gather site) forks at once
+    try rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_moe, 7));
+    try rd.prefetch(&e, &ranges, 16 << 20, false);
+    try F.expect(&.{ .{ .k = 'G', .a = 7, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'L', .a = 0x20, .b = 0x90 }, .{ .k = 'R', .a = 0x40, .b = 0x20 } });
+    try rd.joinPrefetch(&e);
+    F.n = 0;
+
+    // the fork's launch fails inside the begun gather: the collectives aborted at once (device_fault), no end, the
+    // pair's error
+    try rd.prefetch(&e, &ranges, 8 << 20, true);
+    F.fail = true;
+    defer F.fail = false;
+    try std.testing.expectError(error.CollectiveFailed, rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_moe, 9)));
+    try F.expect(&.{ .{ .k = 'B', .a = 9, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'A', .a = @intFromEnum(coll.Reason.device_fault) } });
+    try std.testing.expect(rd.pf_pending == null);
 }
