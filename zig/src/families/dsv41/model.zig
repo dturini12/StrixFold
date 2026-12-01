@@ -315,6 +315,7 @@ pub const Model = struct {
         m.epool = null;
         m.aio = null;
         m.paio = null;
+        m.ecache = null; // (m starts undefined: without a row cache the prompt reads would follow a stale pointer)
         m.eh = null;
         m.rdma_mod = null;
         m.ring = null;
