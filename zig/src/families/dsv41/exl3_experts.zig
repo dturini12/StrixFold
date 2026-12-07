@@ -537,21 +537,20 @@ pub fn decodeLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: 
 
     // gate and up: grid (places, I / 128, 2 matrices x K splits x member tiles), 4 warps copying trellis words through
     // 3-stage rings, the last place first; the program completing a (place, 128 columns) sums the splits into the
-    // gate / up epilogue (xd) and the place's last such program publishes ready[place] = epoch; with discard the
-    // summed partials (8 x splits <= 32 lanes) and the place's rotated rows leave L2 unwritten
+    // gate / up epilogue (xd); ready/epoch hand-off is needed only when PDL overlaps gate_up and down (CUDA, not HIP)
+    const pdl = gpu.features.pdl;
     var gu: gpu.Args = .{};
     for ([_]u64{ sc.xg, sc.xu, ex.gate_ptr, ex.up_ptr, ex.gate_k2, ex.up_k2, sc.ids, sc.count, sc.members, sc.z }) |v| gu.add(v);
     for ([_]usize{ d, i, p, cgu[2], r, slots }) |v| i32a(&gu, v);
-    gu.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_g = ex.svh_g, .svh_u = ex.svh_u, .suh_d = ex.suh_d, .xd = sc.xd, .limit = limit, .act_mode = act_f32, .cnt = sc.cnt_gu, .ready = sc.ready, .ready_cnt = sc.ready_cnt, .epoch = sc.epoch, .discard = @intFromBool(8 * cgu[2] <= 32) });
+    gu.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_g = ex.svh_g, .svh_u = ex.svh_u, .suh_d = ex.suh_d, .xd = sc.xd, .limit = limit, .act_mode = act_f32, .cnt = sc.cnt_gu, .ready = if (pdl) sc.ready else 0, .ready_cnt = if (pdl) sc.ready_cnt else 0, .epoch = if (pdl) sc.epoch else 0, .discard = @intFromBool(8 * cgu[2] <= 32) });
 
-    // down: grid (places, D / 128, member tiles), one split; a program copies its first trellis steps, waits for its
-    // place's ready == epoch, writes its rows' slot outputs to y, and the program completing a (row, 128 columns)
-    // combines the row's slots with wts into out, then drops their y from L2 (4 x slots <= 32 lanes); limit and
-    // act_mode keep DecodeEpi's defaults
+    // down: grid (places, D / 128, member tiles), one split; with PDL waits for its place's ready == epoch, writes
+    // its rows' slot outputs to y, and the program completing a (row, 128 columns) combines the row's slots with wts
+    // into out, then drops their y from L2 (4 x slots <= 32 lanes); limit and act_mode keep DecodeEpi's defaults
     var dn: gpu.Args = .{};
     for ([_]u64{ sc.xd, sc.xd, ex.down_ptr, ex.down_ptr, ex.down_k2, ex.down_k2, sc.ids, sc.count, sc.members, sc.z }) |v| dn.add(v);
     for ([_]usize{ i, d, p, 1, r, slots }) |v| i32a(&dn, v);
-    dn.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_d = ex.svh_d, .y = sc.y, .wts = wts, .out = out, .cnt = sc.cnt_d, .ready = sc.ready, .ready_cnt = sc.ready_cnt, .epoch = sc.epoch, .discard = @intFromBool(4 * slots <= 32) });
+    dn.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_d = ex.svh_d, .y = sc.y, .wts = wts, .out = out, .cnt = sc.cnt_d, .ready = if (pdl) sc.ready else 0, .ready_cnt = if (pdl) sc.ready_cnt else 0, .epoch = if (pdl) sc.epoch else 0, .discard = @intFromBool(4 * slots <= 32) });
 
     return .{
         .{ .kernel = .prep, .cfg = .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = prep_threads }, .shared = @intCast(2 * p * 4) }, .args = prep },

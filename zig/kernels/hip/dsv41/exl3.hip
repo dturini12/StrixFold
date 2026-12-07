@@ -88,8 +88,16 @@ __device__ __forceinline__ const __attribute__((address_space(1))) T* gl(const T
     return (const __attribute__((address_space(1))) T*)p;
 }
 
-// a coherent (L2) load and the acquire / release pair of the decode experts' readiness flags
-__device__ __forceinline__ float ld_cg(const float* p) { return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+// Two 64-bit agent-coherent (L2) loads for a 16-byte aligned float4, plus acquire/release for PDL readiness flags.
+__device__ __forceinline__ void ld_cg4(const float* p, float (&v)[4]) {
+    const uint64_t* p64 = reinterpret_cast<const uint64_t*>(p);
+    const uint64_t a = __hip_atomic_load(p64, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    const uint64_t b = __hip_atomic_load(p64 + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    v[0] = __uint_as_float(static_cast<uint32_t>(a));
+    v[1] = __uint_as_float(static_cast<uint32_t>(a >> 32));
+    v[2] = __uint_as_float(static_cast<uint32_t>(b));
+    v[3] = __uint_as_float(static_cast<uint32_t>(b >> 32));
+}
 __device__ __forceinline__ int ld_acquire(const int* p) { return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT); }
 __device__ __forceinline__ void st_release(int* p, int v) { __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT); }
 
@@ -577,11 +585,13 @@ __device__ __forceinline__ void glinear_wide(const tf_ds_exl3_gargs& args, const
     for (int r = wave; r < M; r += WK) {
         const size_t at = (size_t)r * N + col0 + 4 * lane;
         float v[4];
+        ld_cg4(Z + at, v);
+        for (int q = 1; q < SK; ++q) {
+            float t4[4];
+            ld_cg4(Z + (size_t)q * M * N + at, t4);
 #pragma unroll
-        for (int j = 0; j < 4; ++j) v[j] = ld_cg(Z + at + j);
-        for (int q = 1; q < SK; ++q)
-#pragma unroll
-            for (int j = 0; j < 4; ++j) v[j] += ld_cg(Z + (size_t)q * M * N + at + j);
+            for (int j = 0; j < 4; ++j) v[j] += t4[j];
+        }
         finish_store(L, v, lane, (size_t)r, col0);
     }
     if (threadIdx.x == 0) counters[nb] = 0;                     // every program of the block has arrived
@@ -687,11 +697,13 @@ __device__ __forceinline__ void glinear_body(const tf_ds_exl3_gargs& args) {
                 for (int r = wave; r < R; r += WK) {
                     const size_t at = ((size_t)m0 + r) * N + col0 + 4 * lane;
                     float v[4];
+                    ld_cg4(Z + at, v);
+                    for (int q = 1; q < SK; ++q) {
+                        float t4[4];
+                        ld_cg4(Z + (size_t)q * M * N + at, t4);
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) v[j] = ld_cg(Z + at + j);
-                    for (int q = 1; q < SK; ++q)
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) v[j] += ld_cg(Z + (size_t)q * M * N + at + j);
+                        for (int j = 0; j < 4; ++j) v[j] += t4[j];
+                    }
                     finish_store(L, v, lane, (size_t)m0 + r, col0);
                 }
                 if (threadIdx.x == 0) counters[pass * NB + nb] = 0;   // every program of the block has arrived
@@ -1771,9 +1783,7 @@ __device__ __forceinline__ void grouped_cp_body(const __half* X0, const __half* 
                     const int pq = r * slots + q;
                     const int pe = pick[pq];
                     float yv[4] = {0.f, 0.f, 0.f, 0.f};
-                    if ((pe >= 0 && pe < ep.E) || ep.store_y)
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) yv[j] = ld_cg(y + (size_t)pq * N + n + j);
+                    if ((pe >= 0 && pe < ep.E) || ep.store_y) ld_cg4(y + (size_t)pq * N + n, yv);
 #pragma unroll
                     for (int j = 0; j < 4; ++j) a4[j] = fmaf(w, yv[j], a4[j]);
                 }
@@ -1800,16 +1810,16 @@ __device__ __forceinline__ void grouped_cp_body(const __half* X0, const __half* 
         const int n = by * 128 + 4 * lane;
         for (int m = wave; m < cu; m += W) {
             const int p = member_p(members[u * maxm + m], slots);
-            float gv[4], uv[4];
+            float gv[4] = {0.f, 0.f, 0.f, 0.f}, uv[4] = {0.f, 0.f, 0.f, 0.f};
+            for (int s = 0; s < SK; ++s) {
+                float tg[4], tu[4];
+                ld_cg4(Z + ((size_t)(0 * SK + s) * P + p) * N + n, tg);
+                ld_cg4(Z + ((size_t)(1 * SK + s) * P + p) * N + n, tu);
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float sg = 0.f, su = 0.f;
-                for (int s = 0; s < SK; ++s) {
-                    sg += ld_cg(Z + ((size_t)(0 * SK + s) * P + p) * N + n + j);
-                    su += ld_cg(Z + ((size_t)(1 * SK + s) * P + p) * N + n + j);
+                for (int j = 0; j < 4; ++j) {
+                    gv[j] += tg[j];
+                    uv[j] += tu[j];
                 }
-                gv[j] = sg;
-                uv[j] = su;
             }
             gateup_act(gv, uv, lane, reinterpret_cast<const __half*>(ep.svh_g), reinterpret_cast<const __half*>(ep.svh_u),
                        reinterpret_cast<const __half*>(ep.suh_d), e, N, n, ep.limit, ep.act_mode,
