@@ -411,6 +411,11 @@ pub const Round = struct {
         return rd;
     }
 
+    /// Address of the last round's [R, vocab] fp32 logits (for R == 1, rd.hg [world, 1, hh] is already [1, world, hh]).
+    pub fn logitsAddr(rd: *const Round, R: usize) u64 {
+        return if (R == 1) rd.hg else rd.logits;
+    }
+
     /// The mixes' side work (the dots of the stored streams and the Sinkhorn) on a stream of its own, as the served
     /// build runs it: forked behind each mix's finish, joined before the next mix reads what it wrote. Its kernels and
     /// their inputs are the same, so the bytes are.
@@ -1120,7 +1125,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         li = end;
     }
     if (graphs != null) {
-        try Probe.check(probe, .logits, w.layers.len, rd.logits);
+        try Probe.check(probe, .logits, w.layers.len, rd.logitsAddr(R));
         if (cy.ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
     }
 }
@@ -1215,9 +1220,11 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     const hh = if (two2d(e)) |tw| tw.hw[0] + tw.hw[1] else hn; // a rank's vocabulary half (2D: both pairs' quarters)
     if (two2d(e)) |tw| try tw.quarters(e, hl, rd.hg, R, tw.hw, 4) else try e.gatherF32(hl, rd.hg, R * hn, .at(.round_head, w.layers.len));
     try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
-    for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+    if (R > 1) {
+        for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
+    }
     try rd.mark(e, .head);
-    try Probe.check(probe, .logits, w.layers.len, rd.logits);
+    try Probe.check(probe, .logits, w.layers.len, rd.logitsAddr(R));
     if (ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
 }
 
@@ -1338,6 +1345,15 @@ test "TF_DS_HC_INLINE: a round's mixes hand hcPre2 no sink, and the side stream 
     // refused before it reads the round or the engine
     var rd: Round = undefined;
     try std.testing.expectError(error.HcInlineHasNoSide, rd.useSide(undefined));
+}
+
+test "logitsAddr skips the transpose buffer at R == 1" {
+    var rd: Round = undefined;
+    rd.hg = 0x1000;
+    rd.logits = 0x2000;
+    try std.testing.expectEqual(@as(u64, 0x1000), rd.logitsAddr(1));
+    try std.testing.expectEqual(@as(u64, 0x2000), rd.logitsAddr(2));
+    try std.testing.expectEqual(@as(u64, 0x2000), rd.logitsAddr(6));
 }
 
 test "a gather site's deferred prefetch must meet its gather before the stretch joins" {

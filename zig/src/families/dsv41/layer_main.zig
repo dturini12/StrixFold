@@ -1250,7 +1250,7 @@ fn runRounds(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *c
                 if (!try run.check(try std.fmt.bufPrint(&label, "R{d} absorb taps", .{rp.call}), ap, dr.at)) return false;
             }
         }
-        for (0..ids.len) |j| targets[j] = try argmax(run, rd.logits + j * vocab * 4, vocab);
+        for (0..ids.len) |j| targets[j] = try argmax(run, rd.logitsAddr(ids.len) + j * vocab * 4, vocab);
         @memcpy(prev_ids[0..ids.len], ids);
         prev_n = ids.len;
         prev_pos = pos[0];
@@ -1544,7 +1544,7 @@ fn runLight(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *co
                 }
             };
             if (run.ok and before) equal_logits += 1;
-            greedy = try argmax(run, rd.logits, vocab);
+            greedy = try argmax(run, rd.logitsAddr(1), vocab);
         }
         try w_out.print("{{\"rank\": {d}, \"request\": {d}, \"prompt_tokens\": {d}, \"kept_prefix\": {d}, \"chunks\": {d}, \"prompt_logits_equal\": {}, \"rounds\": {d}, \"round_logits_equal\": {d}, \"greedy_equal\": {d}}}\n", .{ run.rank, req, len, missing, chunks.items.len, prompt_ok, n_rounds, equal_logits, equal_tokens });
         try w_out.flush();
@@ -1826,7 +1826,7 @@ fn runDrafted(run: *Run, eng: *const prompt.Engine, ch: *prompt.Chunk, caches: *
         var sample_after = rp.call;
         for (live[0..nl]) |st| {
             var targets: [R_max]i64 = undefined;
-            for (0..st.n) |jj| targets[jj] = try sampleDev(run, rd.logits + (st.row + jj) * vocab * 4, vocab, st.len + 1 + jj, st.smp);
+            for (0..st.n) |jj| targets[jj] = try sampleDev(run, rd.logitsAddr(R) + (st.row + jj) * vocab * 4, vocab, st.len + 1 + jj, st.smp);
             // the served sampler's tokens for this window (a recording with sampler points)
             if (fx.find(sample_after, "DsEngine._sample", null, "out")) |sq| {
                 const want = try ints(run, sq);
