@@ -682,7 +682,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         var r: [5][2]u64 = @splat(.{ 0, 0 });
         for (lay.wo_a[0..lay.groups], 0..) |wo, j| r[j] = linearBytes(wo);
         r[4] = linearBytes(lay.wo_b);
-        try rd.prefetch(e, &r, prefetch_budget, false);
+        try rd.prefetch(e, &r, prefetch_budget_wide, false);
     }
     try rd.mark(e, .a_q);
     // _kv_idx: the compressor's caches (a kv source) and the indexer's selection
@@ -838,8 +838,11 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
     }
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
-    // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
-    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2, true);
+    // the prefetch behind wo_b: the ffn mix's weights, the router, and the shared expert (all three projections fit)
+    const sg = if (lay.shared) |sf| linearBytes(sf.w1) else lay.experts.shared_gate;
+    const su = if (lay.shared) |sf| linearBytes(sf.w3) else lay.experts.shared_up;
+    const sd = if (lay.shared) |sf| linearBytes(sf.w2) else lay.experts.shared_down;
+    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, sg, su, sd }, prefetch_budget, true);
 }
 
 /// Model.moe of a decode window (shared_side off: SHARED_OVERLAP unset in the served lane): the gate's chunk sums
@@ -869,16 +872,15 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
         try rd.mark(e, .m_x);
         try exl3_experts2d.decodeDown(e.ex, e.s, lay.experts, ch.xsd, tw.xd_full, rd.pick, rd.mw, rd.pm, R);
     } else try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.moeOut(e), R, c.swiglu_limit);
-    // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
-    // 4 MiB of its wkv), after the last layer the head
+    // the prefetch behind the experts: the next layer's attention mix and input linears (or Engram wkv / the head)
     if (li + 1 < e.w.layers.len) {
         const nx = e.w.layers[li + 1];
         if (nx.engram_wkv) |ew| {
-            try rd.prefetch(e, &.{linearBytes(ew)}, prefetch_budget / 4, true);
+            try rd.prefetch(e, &.{linearBytes(ew)}, prefetch_budget, true);
         } else {
-            try rd.prefetch(e, &.{ .{ nx.hc_attn[0], hcFnBytes(c) }, linearBytes(nx.wq_a), linearBytes(nx.wkv), if (nx.comp_wkv) |x| linearBytes(x) else .{ 0, 0 }, if (nx.comp_wgate) |x| linearBytes(x) else .{ 0, 0 }, linearBytes(nx.wq_b) }, prefetch_budget, true);
+            try rd.prefetch(e, &.{ .{ nx.hc_attn[0], hcFnBytes(c) }, linearBytes(nx.wq_a), linearBytes(nx.wkv), if (nx.comp_wkv) |x| linearBytes(x) else .{ 0, 0 }, if (nx.comp_wgate) |x| linearBytes(x) else .{ 0, 0 }, linearBytes(nx.wq_b) }, prefetch_budget_wide, true);
         }
-    } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, prefetch_budget, true);
+    } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, prefetch_budget_wide, true);
 }
 
 /// An EXL3 linear's words: their first byte and length (k * n values of k2 / 2 bits); a dense one's bf16 weight.
@@ -887,9 +889,9 @@ fn linearBytes(l: weights.Linear) [2]u64 {
     return .{ l.words, @as(u64, l.k) * l.n * l.k2 / 16 };
 }
 
-/// A paced prefetch launch's most bytes (the served launch trace: 16 MiB; 8 MiB behind wo_b, 4 MiB before an Engram
-/// layer).
+/// A paced prefetch launch's byte caps sized for gfx1151's 32 MiB MALL (16 MiB behind wo_b/pre-Engram, 24 MiB wide).
 const prefetch_budget: u64 = 16 << 20;
+const prefetch_budget_wide: u64 = 24 << 20;
 
 /// An mHC mix's weights hc_*_fn: fp32 [24, hc * d].
 fn hcFnBytes(c: anytype) u64 {
