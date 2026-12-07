@@ -1312,9 +1312,6 @@ pub const Lanes = struct {
             try self.flush();
         }
         const t1 = m.now();
-        const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
-        try m.verify(rows, self.built.absorb[0..windows.len]);
-        const t2 = m.now();
         // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
         var greedy = true;
         for (windows) |w| {
@@ -1322,6 +1319,9 @@ pub const Lanes = struct {
                 greedy = false;
             };
         }
+        const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
+        try m.verify(rows, self.built.absorb[0..windows.len], if (greedy) .argmax else .logits);
+        const t2 = m.now();
         const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
         const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(rows.ids.len);
         const traced: []const f32 = switch (tracedSource(greedy)) {
@@ -2480,7 +2480,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 }
                 try r.end();
                 const rows = try built.build(gpa, &seqs, wins[0..nw]);
-                m.verify(rows, built.absorb[0..nw]) catch |err| try refused(m, err);
+                m.verify(rows, built.absorb[0..nw], .none) catch |err| try refused(m, err);
                 if (m.prof) {
                     follow_prof.rounds += 1;
                     follow_prof.enqueue += m.t_enqueue;
