@@ -1875,44 +1875,110 @@ TF_DS_EXL3_GROUPED(2, 16)   // the MTP blocks' sets: routed K2 8 with the K2 12 
 // ==== exl3.l2_prefetch: the next kernels' weights into gfx1151's memory-side cache (ops.zig l2Prefetch) ===========
 // The AMD side of the served build's paced L2 prefetch (round.zig prefetch: forked onto the round's prefetch stream after
 // a launch, joined at the stretch's end): while the main stream runs gathers and small kernels (DRAM idle ~9 ms of a
-// 31 ms drafts-off token), the ranges are read with plain loads, which allocate in the 32 MB MALL; the weight kernels'
-// nontemporal loads then hit it (16 MB in 22 us after a touch vs 78 us cold; tools/dsv41-hip/exl3/KDEC.md 3). Writes
-// nothing. The CUDA kernel's parameters and meaning: after delay_ns, at most 1 MiB is started every wave_ns (0:
-// unpaced; ops.zig's 4,559 ns is 230 GB/s); each range from its first byte, cut to whole 16-byte units, starting on a
-// chunk of its own. The grid's blocks take the 16 KiB chunks in order (block b: chunks b, b + G, ...), each thread four
-// coalesced 16-byte loads a chunk; the values meet an empty asm so the loads stay. gfx1151's constant clock (s_memrealtime,
-// wall_clock64) runs at 100 MHz (hipDeviceAttributeWallClockRate 99,810 kHz): 10 ns a tick.
+// 31 ms drafts-off token), the ranges are read, which allocates them in the 32 MB MALL; the weight kernels' nontemporal
+// loads then hit it (16 MB in 22 us after a touch vs 78 us cold; tools/dsv41-hip/exl3/KDEC.md 3). Writes nothing. The
+// CUDA kernel's parameters and meaning: after delay_ns, at most 1 MiB is started every wave_ns (0: unpaced; ops.zig's
+// 4,559 ns is 230 GB/s); each range from its first byte, cut to whole 16-byte units, starting on a chunk of its own. The
+// grid's blocks take the chunks in order (block b: chunks b, b + G, ...) and a chunk is read in parallel; the values
+// meet an empty asm so the loads stay. gfx1151's constant clock (s_memrealtime, wall_clock64) runs at 100 MHz
+// (hipDeviceAttributeWallClockRate 99,810 kHz): 10 ns a tick.
+//
+// a.mode (tf_ds_prefetch.mode; round.zig TF_DS_L2_PREFETCH_MODE, default 2) picks how the bytes are touched, which
+// changes only the cache state, never a value:
+//   0 plain     a 16-byte load every 16 bytes (the CUDA kernel's read; fills L2 and the MALL)
+//   1 dlc       raw buffer loads with only the DLC cache-policy bit (gufo #1431: plain-load rate)
+//   2 line      a 16-byte load every 128 bytes (one a line), plain
+//   3 line_dlc  as 2, DLC
+//   4 line256   a 16-byte load every 256 bytes, plain (coverage is measured, never assumed: the glue test's l2_prefetch
+//   5 line256_dlc  as 4, DLC                                                      times a nontemporal read after each)
+//   6 slc       raw buffer loads with only the SLC cache-policy bit
+//   7 glc_slc   raw buffer loads with GLC | SLC
+//   8 glc       raw buffer loads with only GLC
+//   9 nt        nontemporal loads (the decode kernels' flavour); the control: a second read of it is cold again
 namespace {
-constexpr int64_t kPfChunk = 16 << 10;
+constexpr int64_t kPfByteChunk = 16 << 10;   // modes 0 / 1 / 6 .. 9: 4 KiB x 4 loads x 256 threads
+constexpr int64_t kPfLineChunk = 128 << 10;  // modes 2 .. 5: 256 threads x 4 16-byte touches, one every stride
 constexpr int64_t kPfNsPerTick = 10;
+
+enum PfMode : int { kPfPlain = 0, kPfDlc = 1, kPfLine = 2, kPfLineDlc = 3, kPfLine256 = 4, kPfLine256Dlc = 5, kPfSlc = 6, kPfGlcSlc = 7, kPfGlc = 8, kPfNt = 9 };
+
+// One 16-byte touch of the cache line holding `at`, in the mode's load flavour; returns bits that go nowhere. Without
+// the AMD buffer builtins a flavour falls back to the plain load (the descriptors are 64 KiB pages of the address).
+__device__ __forceinline__ uint32_t pf_touch(uint64_t at, int mode) {
+    if (mode == kPfNt) {
+        const u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(at));
+        return v[0] ^ v[1] ^ v[2] ^ v[3];
+    }
+#if __has_builtin(__builtin_amdgcn_raw_buffer_load_b128) && __has_builtin(__builtin_amdgcn_make_buffer_rsrc)
+    const bool dlc = mode == kPfDlc || mode == kPfLineDlc || mode == kPfLine256Dlc;
+    if (dlc || mode == kPfSlc || mode == kPfGlcSlc || mode == kPfGlc) {
+        const auto rs = __builtin_amdgcn_make_buffer_rsrc((void*)(at & ~(uint64_t)0xFFFF), (short)0, 0x7FFFFFFF, 0x31004000);
+        const int off = (int)(at & 0xFFFF);
+        // the policy is the instruction's fourth operand, which must be a constant: one load a flavour
+        if (dlc) {
+            const auto v = __builtin_amdgcn_raw_buffer_load_b128(rs, off, 0, 4);
+            return v[0] ^ v[1] ^ v[2] ^ v[3];
+        }
+        if (mode == kPfSlc) {
+            const auto v = __builtin_amdgcn_raw_buffer_load_b128(rs, off, 0, 2);
+            return v[0] ^ v[1] ^ v[2] ^ v[3];
+        }
+        if (mode == kPfGlcSlc) {
+            const auto v = __builtin_amdgcn_raw_buffer_load_b128(rs, off, 0, 3);
+            return v[0] ^ v[1] ^ v[2] ^ v[3];
+        }
+        const auto v = __builtin_amdgcn_raw_buffer_load_b128(rs, off, 0, 1);
+        return v[0] ^ v[1] ^ v[2] ^ v[3];
+    }
+#endif
+    const u32x4 v = *gl(reinterpret_cast<const u32x4*>(at));
+    return v[0] ^ v[1] ^ v[2] ^ v[3];
+}
 }  // namespace
 
 extern "C" __global__ void __launch_bounds__(256) tf_ds_exl3_l2_prefetch(tf_ds_prefetch a, int64_t delay_ns, int64_t wave_ns) {
+    const int mode = a.mode;
+    // one touch a stride: 16 bytes every 16 / 128 / 256 bytes
+    const bool line = mode == kPfLine || mode == kPfLineDlc || mode == kPfLine256 || mode == kPfLine256Dlc;
+    const int stride = (mode == kPfLine || mode == kPfLineDlc) ? 128 : (mode == kPfLine256 || mode == kPfLine256Dlc) ? 256 : 16;
+    const int64_t chunk = line ? kPfLineChunk : kPfByteChunk;
     const int64_t t0 = (int64_t)wall_clock64();
     int64_t end[16];
     int64_t total = 0;
     const int nr = a.n < 16 ? a.n : 16;
     for (int r = 0; r < nr; ++r) {
-        total += ((int64_t)(a.bytes[r] / 16 * 16) + kPfChunk - 1) / kPfChunk;
+        total += ((int64_t)(a.bytes[r] / 16 * 16) + chunk - 1) / chunk;
         end[r] = total;
     }
     int r = 0;
     for (int64_t c = blockIdx.x; c < total; c += gridDim.x) {
-        // pacing: chunk c starts once delay_ns + (c * 16 KiB / 1 MiB) * wave_ns has passed
-        const int64_t due_ns = delay_ns + (wave_ns > 0 ? (c * kPfChunk >> 20) * wave_ns : 0);
+        // pacing: chunk c starts once delay_ns + (c * chunk / 1 MiB) * wave_ns has passed
+        const int64_t due_ns = delay_ns + (wave_ns > 0 ? (c * chunk >> 20) * wave_ns : 0);
         if (due_ns > 0)
             while (((int64_t)wall_clock64() - t0) * kPfNsPerTick < due_ns) __builtin_amdgcn_s_sleep(2);
         while (c >= end[r]) ++r;
         const int64_t first = r ? end[r - 1] : 0;
-        const uint64_t base = a.ptr[r] + (uint64_t)(c - first) * kPfChunk;
+        const uint64_t base = a.ptr[r] + (uint64_t)(c - first) * chunk;
         const uint64_t lim = a.ptr[r] + a.bytes[r] / 16 * 16;
         uint32_t acc = 0;
+        if (!line) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const uint64_t at = base + (uint64_t)i * 4096 + (uint64_t)threadIdx.x * 16;
-            if (at < lim) {
-                const uint4 v = *gl(reinterpret_cast<const uint4*>(at));
-                acc ^= v.x ^ v.w;
+            for (int i = 0; i < 4; ++i) {
+                const uint64_t at = base + (uint64_t)i * 4096 + (uint64_t)threadIdx.x * 16;
+                if (at < lim) acc ^= pf_touch(at, mode);
+            }
+        } else if (stride == 128) {
+            // kPfLineChunk is 256 threads x 4 touches 128 bytes apart: one every line of the chunk
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint64_t at = base + ((uint64_t)i * 256 + (uint64_t)threadIdx.x) * 128;
+                if (at < lim) acc ^= pf_touch(at, mode);
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const uint64_t at = base + ((uint64_t)i * 256 + (uint64_t)threadIdx.x) * 256;
+                if (at < lim) acc ^= pf_touch(at, mode);
             }
         }
         asm volatile("" ::"v"(acc));

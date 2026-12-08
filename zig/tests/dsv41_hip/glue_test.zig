@@ -1046,6 +1046,130 @@ fn exl3Bindings(r: *Receipt, e: *const Env) !void {
     try r.expect(missing == 0, "exl3 specializations missing: {d}", .{missing});
 }
 
+/// exl3.l2_prefetch's touch flavours (exl3.hip a.mode, round.zig TF_DS_L2_PREFETCH_MODE) on the GPU, as the decode round
+/// launches it: a 16 MiB range, the 32 MiB MALL flushed by a plain 48 MiB touch, then the flavour unpaced (its own work,
+/// no pacing wait) and, right after it, a nontemporal read of the same range — the load flavour the decode kernels use,
+/// so its time is what the touch left resident. Every flavour runs over a pattern-filled buffer and every byte must come
+/// back the same: the kernel only reads. Nothing here is graded on time; the numbers go to the log.
+fn l2Prefetch(r: *Receipt, e: *const Env) !void {
+    const mb: usize = 16;
+    const n = mb << 20;
+    if (e.o.l2_prefetch == null) return error.NoL2Prefetch;
+    var target = try gpu.DeviceBuffer.alloc(e.d, n);
+    defer target.free();
+    var flush = try gpu.DeviceBuffer.alloc(e.d, 48 << 20);
+    defer flush.free();
+    const pat = try e.gpa.alloc(u32, n / 4);
+    defer e.gpa.free(pat);
+    for (pat, 0..) |*v, i| v.* = @truncate(mix(0x9E3779B9 ^ i));
+    try target.upload(0, std.mem.sliceAsBytes(pat));
+    try flush.fill8(0x5A, e.s.handle);
+    var pf: ops_mod.Prefetch = .{};
+    pf.ptr[0] = target.ptr;
+    pf.bytes[0] = n;
+    pf.n = 1;
+    var pf_flush: ops_mod.Prefetch = .{};
+    pf_flush.ptr[0] = flush.ptr;
+    pf_flush.bytes[0] = 48 << 20;
+    pf_flush.n = 1;
+
+    var ev0 = try gpu.Event.init(e.d, true);
+    defer ev0.deinit();
+    var ev1 = try gpu.Event.init(e.d, true);
+    defer ev1.deinit();
+    const one = struct {
+        fn f(e_: *const Env, a: *gpu.Event, b: *gpu.Event, p: ops_mod.Prefetch, blocks: u32, delay: c_longlong, wave: c_longlong) !f64 {
+            try a.record(e_.s);
+            try e_.o.l2PrefetchSel(e_.s, p, blocks, delay, wave);
+            try b.record(e_.s);
+            try b.synchronize();
+            return 1000 * try gpu.Event.elapsedMs(a.*, b.*);
+        }
+    }.f;
+    // the MALL's 32 MiB overwritten with another buffer's plain lines: the target starts cold again
+    const reset = struct {
+        fn f(e_: *const Env, p: ops_mod.Prefetch) !void {
+            try e_.o.l2PrefetchSel(e_.s, p, 40, 0, 0);
+            try e_.s.synchronize();
+        }
+    }.f;
+
+    // a nontemporal read with nothing touched first: what a cold weight costs
+    var cold: f64 = 1e9;
+    var pf_nt = pf;
+    pf_nt.mode = 9; // nt
+    for (0..3) |_| {
+        try reset(e, pf_flush);
+        cold = @min(cold, try one(e, &ev0, &ev1, pf_nt, 40, 0, 0));
+    }
+    const Variant = struct { mode: c_int, blocks: u32, name: []const u8 };
+    const variants = [_]Variant{
+        .{ .mode = 0, .blocks = 40, .name = "plain/40" }, // the old read (TF_DS_L2_PREFETCH_MODE=plain)
+        .{ .mode = 0, .blocks = 8, .name = "plain/8" },  // fewer blocks: fewer of the 40 CUs held
+        .{ .mode = 1, .blocks = 40, .name = "dlc/40" }, // raw buffer loads, DLC policy only
+        .{ .mode = 1, .blocks = 8, .name = "dlc/8" },
+        .{ .mode = 2, .blocks = 40, .name = "line/40" }, // one 16-byte touch a 128-byte line: the served flavour
+        .{ .mode = 2, .blocks = 8, .name = "line/8" },   // and the served grid
+        .{ .mode = 3, .blocks = 40, .name = "line_dlc/40" },
+        .{ .mode = 3, .blocks = 8, .name = "line_dlc/8" },
+        .{ .mode = 4, .blocks = 40, .name = "line256/40" }, // one a 256-byte pair of lines
+        .{ .mode = 4, .blocks = 8, .name = "line256/8" },
+        .{ .mode = 5, .blocks = 40, .name = "line256_dlc/40" },
+        .{ .mode = 6, .blocks = 40, .name = "slc/40" },
+        .{ .mode = 7, .blocks = 40, .name = "glc_slc/40" },
+        .{ .mode = 8, .blocks = 40, .name = "glc/40" },
+        .{ .mode = 9, .blocks = 40, .name = "nt/40" }, // the decode kernels' flavour: cold after itself
+    };
+    var plain_nt: f64 = 0;
+    var line_nt: f64 = 0;
+    var best_name: []const u8 = "";
+    var best_nt: f64 = 1e9;
+    var table = std.ArrayList(u8).empty;
+    defer table.deinit(e.gpa);
+    try table.print(e.gpa, "l2pf 16MiB, MALL flushed: cold nt {d:.1} us;", .{cold});
+    for (variants) |v| {
+        var tp: f64 = 1e9;
+        var tnt: f64 = 1e9;
+        for (0..3) |_| {
+            try reset(e, pf_flush);
+            var pv = pf;
+            pv.mode = v.mode;
+            tp = @min(tp, try one(e, &ev0, &ev1, pv, v.blocks, 0, 0));
+            tnt = @min(tnt, try one(e, &ev0, &ev1, pf_nt, 40, 0, 0));
+        }
+        try table.print(e.gpa, " {s} {d:.1}/{d:.1}", .{ v.name, tp, tnt });
+        if (v.mode == 0 and v.blocks == 40) plain_nt = tnt;
+        if (v.mode == 2 and v.blocks == 8) line_nt = tnt;
+        if (tnt < best_nt) {
+            best_nt = tnt;
+            best_name = v.name;
+        }
+    }
+    std.debug.print("{s}\n", .{table.items});
+    // the served pacing (ops.zig: 3 us, then 128 chunks of 8 KiB a 4,558 ns): 16 MiB at 230 GB/s is ~73 us
+    var paced_table = std.ArrayList(u8).empty;
+    defer paced_table.deinit(e.gpa);
+    try paced_table.appendSlice(e.gpa, "l2pf paced (served 230 GB/s, 16 MiB = 73 us + 3):");
+    for ([_]Variant{ .{ .mode = 0, .blocks = 40, .name = "plain/40" }, .{ .mode = 0, .blocks = 8, .name = "plain/8" }, .{ .mode = 1, .blocks = 40, .name = "dlc/40" }, .{ .mode = 2, .blocks = 40, .name = "line/40" }, .{ .mode = 3, .blocks = 8, .name = "line_dlc/8" } }) |v| {
+        try reset(e, pf_flush);
+        var pv = pf;
+        pv.mode = v.mode;
+        const t = try one(e, &ev0, &ev1, pv, v.blocks, 3000, 4558);
+        try paced_table.print(e.gpa, " {s} {d:.1}", .{ v.name, t });
+    }
+    std.debug.print("{s}\n", .{paced_table.items});
+    // every flavour only read: the pattern is intact
+    const out = try e.gpa.alloc(u32, n / 4);
+    defer e.gpa.free(out);
+    try download(e, target, 0, out);
+    const same = std.mem.eql(u32, pat, out);
+    r.note("{d} flavours over {d} MiB: cold nt read {d:.1} us, plain/40 left {d:.1} us, line/8 (served) {d:.1} us, best {s} {d:.1} us; bytes {}", .{ variants.len, mb, cold, plain_nt, line_nt, best_name, best_nt, @intFromBool(same) });
+    try r.expect(same, "a prefetch flavour changed the bytes it read", .{});
+    // the property the round relies on: a touch leaves the kernel's nontemporal read much faster than cold
+    try r.expect(plain_nt < 0.95 * cold, "plain/40 did not leave the range in the MALL ({d:.1} vs cold {d:.1} us)", .{ plain_nt, cold });
+    try r.expect(line_nt <= 1.05 * plain_nt, "the served line/8 flavour fills the MALL worse than plain/40 ({d:.1} vs {d:.1} us)", .{ line_nt, plain_nt });
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.arena.allocator(); // everything here lives until exit
     const io = init.io;
@@ -1091,6 +1215,7 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("clock", clock, &env);
     try r.run("hipblas_fp64", hipblas, &env);
     try r.run("exl3_bindings", exl3Bindings, &env);
+    try r.run("l2_prefetch", l2Prefetch, &env);
     for (crosses.items) |spec| {
         const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return error.BadCross; // --cross LABEL=DIR
         const cx: Cross = .{ .e = &env, .io = io, .label = spec[0..eq], .dir = spec[eq + 1 ..] };

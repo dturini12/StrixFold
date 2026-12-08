@@ -395,18 +395,19 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_rope_heads_args, flags) == 48, "flags");
 TF_DS_ASSERT(offsetof(tf_ds_aux_rope_heads_args, pad0) == 52, "pad0");
 
 /* exl3.l2_prefetch's first parameter (ops.zig Prefetch, the CUDA kernel's TfDsPrefetch): up to 16 device ranges, each
- * its first byte and length; the kernel's other two parameters are int64 delay_ns and wave_ns. */
+ * its first byte and length; the kernel's other two parameters are int64 delay_ns and wave_ns. mode (padding to CUDA) is
+ * the HIP touch flavour: exl3.hip's, ops.zig Prefetch.mode, round.zig TF_DS_L2_PREFETCH_MODE. */
 typedef struct {
     uint64_t ptr[16];
     uint64_t bytes[16];
     int32_t n;
-    int32_t pad0;
+    int32_t mode;
 } tf_ds_prefetch;
 TF_DS_ASSERT(sizeof(tf_ds_prefetch) == 264, "tf_ds_prefetch size");
 TF_DS_ASSERT(offsetof(tf_ds_prefetch, ptr) == 0, "ptr");
 TF_DS_ASSERT(offsetof(tf_ds_prefetch, bytes) == 128, "bytes");
 TF_DS_ASSERT(offsetof(tf_ds_prefetch, n) == 256, "n");
-TF_DS_ASSERT(offsetof(tf_ds_prefetch, pad0) == 260, "pad0");
+TF_DS_ASSERT(offsetof(tf_ds_prefetch, mode) == 260, "mode");
 
 // tf_ds_markov_key (aux_markov.hip): a row's sampling seed, its first draft's position and 1 / its draft temperature
 typedef struct {

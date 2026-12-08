@@ -257,6 +257,28 @@ weights, router and shared expert are known; the served build's CUDA path forks 
   down 183 vs 197). Below the 10% bar the lead set: not pursued.
 - MALL prefetch budget after wo_b: 8 MB today (prefetch_budget / 2); the shared expert alone is 8.8-11 MB a layer and
   the window is ~70 us (~15 MB at 210 GB/s). Estimate +0.2-0.4 ms a drafts-off token with the prefetch on.
+- Touch flavour (2026-12-08, glue_test `l2_prefetch`, node1; 16 MiB range, the MALL flushed with a plain 48 MiB touch,
+  the time in µs of the touch and of a nontemporal read of the range right after it — the decode kernels' load flavour;
+  cold nontemporal read 81.2):
+
+  | touch | 16B every | blocks | touch | NT read after | fills the MALL |
+  |---|---|---:|---:|---:|---|
+  | plain | 16 B | 40 | 81.5 | 30.2 | yes (the old read) |
+  | plain | 16 B | 8 | 198.1 | 30.0 | yes, but slower than the 230 GB/s pace |
+  | dlc (buffer load, bit 2) | 16 B | 40 | 83.0 | 81.8 | **no**: DLC does not allocate in the MALL |
+  | slc / glc|slc / glc (buffer loads) | 16 B | 40 | 82.9 / 82.5 / 83.0 | 30.2 / 30.1 / 30.1 | yes |
+  | **line (plain)** | **128 B** | **8** | **78.7** | **30.0** | **yes: the served flavour** |
+  | line (plain) | 128 B | 40 | 80.9 | 30.1 | yes |
+  | line + dlc | 128 B | 8 | 78.7 | 81.3 | no |
+  | line256 (plain) | 256 B | 40 | 41.9 | 51.9 | 2/3: a MALL line is 128 B |
+  | nt | 16 B | 40 | 81.0 | 81.1 | no (cold after itself) |
+
+  Paced as the engine paces it (3 us, 4,558 ns a 1 MiB wave; 16 MiB is 73 us): plain/40 113.8 us, line/8 85.6, dlc/40
+  114.0. So one touch a 128-byte line fills the MALL exactly as the every-16-bytes read does (a nontemporal 16 MiB read
+  in 30.0 vs 30.2 us) with an eighth of the load instructions, and 8 blocks (8 of the 40 CUs held ~86 us instead of all 40
+  ~114 us) keep up with the pace. DLC-only reads, the flavour gufo #1431 streams its expert weights with, are the wrong
+  tool for the touch itself: they do not allocate. `TF_DS_L2_PREFETCH_MODE` / `TF_DS_L2_PREFETCH_BLOCKS` select the
+  flavour and grid (plain = the old read); the served default is `line` with 8 blocks.
 - The >8-row glinear regression (row-invariant dot2 rows path 22-31% slower than WMMA at 16-63 rows): ~7-8 ms of TTFT on
   17-63-token prompts; nothing for single-stream decode. Fix keeping invariance: WMMA 16-row passes for prompt-chunk
   windows only (an args flag; decode / verify windows keep the 1-row order).

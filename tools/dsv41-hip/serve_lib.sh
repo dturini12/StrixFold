@@ -97,6 +97,14 @@ serve_load() {
   for v in REPLAY_FLOOR HC_SIDE HC_INLINE ENGRAM_AIO SEED_RANDOM L2_PREFETCH LOOP_GUARD SCHEMA_PROMPT LOG_TIME; do case ${!v} in 0|1) ;; *) die "$v must be 0 or 1, not ${!v}";; esac; done
   # the inline mixes leave no side work for HC_SIDE's stream (the engine refuses the pair too: Round.useSide)
   [ "$HC_INLINE" = 0 ] || [ "$HC_SIDE" = 0 ] || die "HC_INLINE=1 leaves the mixes no side work: HC_SIDE must be 0"
+  # the L2 prefetch's touch flavour and grid (TF_DS_L2_PREFETCH_MODE / _BLOCKS; empty: the engine's defaults)
+  L2_PREFETCH_MODE=${L2_PREFETCH_MODE:-} L2_PREFETCH_BLOCKS=${L2_PREFETCH_BLOCKS:-}
+  case "$L2_PREFETCH_MODE" in
+    ""|plain|dlc|line|line_dlc|line256|line256_dlc|slc|glc_slc|glc|nt) ;;
+    *) die "L2_PREFETCH_MODE must be empty or plain, dlc, line, line_dlc, line256, line256_dlc, slc, glc_slc, glc, nt, not $L2_PREFETCH_MODE";;
+  esac
+  [[ $L2_PREFETCH_BLOCKS =~ ^([1-9]|[1-5][0-9]|6[0-4])?$ ]] ||
+    die "L2_PREFETCH_BLOCKS must be empty or 1..64, not $L2_PREFETCH_BLOCKS"
   [[ $TOP_K_MAX =~ ^[0-9]+$ ]] || die "TOP_K_MAX must be a whole number (0: off), not $TOP_K_MAX"
   ENGRAM_ROW_CACHE_MIB=${ENGRAM_ROW_CACHE_MIB:-0}
   [[ $ENGRAM_ROW_CACHE_MIB =~ ^[0-9]+$ ]] && [ "$ENGRAM_ROW_CACHE_MIB" -le 65536 ] ||
@@ -253,6 +261,9 @@ serve_env() {
   fi
   [ -n "${PREFILL_SPLIT:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_SPLIT="$PREFILL_SPLIT")
   [ -n "${PREFILL_SPLIT_ZIP:-}" ] && SERVE_ENV+=(TF_DS_PREFILL_SPLIT_ZIP="$PREFILL_SPLIT_ZIP")
+  # rank-local, cache state only (the engine reads them in Round.usePrefetch): both ranks' own prefetch streams
+  [ -n "${L2_PREFETCH_MODE:-}" ] && SERVE_ENV+=(TF_DS_L2_PREFETCH_MODE="$L2_PREFETCH_MODE")
+  [ -n "${L2_PREFETCH_BLOCKS:-}" ] && SERVE_ENV+=(TF_DS_L2_PREFETCH_BLOCKS="$L2_PREFETCH_BLOCKS")
   [ -n "${LOGITS_SHA:-}" ] && SERVE_ENV+=(TF_DS_LOGITS_SHA="$LOGITS_SHA")
   [ -n "${WINDOW_LOGITS:-}" ] && SERVE_ENV+=(TF_DS_WINDOW_LOGITS="$WINDOW_LOGITS")
   # the inline mixes, both ranks alike (the handshake's plan says hc_inline=1); nothing at all when off

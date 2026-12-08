@@ -227,6 +227,8 @@ pub const Round = struct {
     pf_join: ?gpu.Event = null,
     pf_out: bool = false,
     pf_pending: ?ops_mod.Prefetch = null, // a gather site's prefetch waiting for its gather's stage (gatherPf)
+    pf_mode: c_int = 0, // the touch flavour of the prefetch kernel (exl3.hip; TF_DS_L2_PREFETCH_MODE: default line)
+    pf_blocks: u32 = 40, // its launch's blocks (TF_DS_L2_PREFETCH_BLOCKS: default 8 for the line flavours, else 40)
     timer: ?*PhaseTimer = null, // eager rounds' GPU time by phase (a profile)
     // a profile's GPU clocks a round (Model.useClock): at the forward's start, then before and after each stretch
     // a profile's kernel launches by the phase they end in (eager rounds: in a graph only its capture launches)
@@ -403,6 +405,8 @@ pub const Round = struct {
         rd.pf_join = null;
         rd.pf_out = false;
         rd.pf_pending = null;
+        rd.pf_mode = 0;
+        rd.pf_blocks = 40;
         rd.timer = null;
         return rd;
     }
@@ -438,6 +442,29 @@ pub const Round = struct {
         rd.pf_fork = try gpu.Event.init(e.d, false);
         rd.pf_join = try gpu.Event.init(e.d, false);
         rd.pf = s;
+        rd.pf_mode = prefetchModeFromEnv();
+        rd.pf_blocks = prefetchBlocksFromEnv(rd.pf_mode);
+    }
+
+    /// TF_DS_L2_PREFETCH_MODE: the prefetch kernel's touch flavour, by name or number (exl3.hip: plain, dlc, line,
+    /// line_dlc, line256, line256_dlc, slc, glc_slc, glc, nt). Only cache state changes. Default line: the glue test
+    /// (l2_prefetch) measures one 16-byte touch a 128-byte line filling the MALL exactly as the old every-16-bytes read
+    /// does (a nontemporal read of 16 MiB after it 30.1 vs 30.2 us) with an eighth of the load instructions.
+    fn prefetchModeFromEnv() c_int {
+        const v = std.c.getenv("TF_DS_L2_PREFETCH_MODE") orelse return 2;
+        const s = std.mem.span(v);
+        const names = [_][]const u8{ "plain", "dlc", "line", "line_dlc", "line256", "line256_dlc", "slc", "glc_slc", "glc", "nt" };
+        for (names, 0..) |n, i| if (std.ascii.eqlIgnoreCase(s, n)) return @intCast(i);
+        return std.fmt.parseInt(c_int, s, 10) catch 2;
+    }
+
+    /// TF_DS_L2_PREFETCH_BLOCKS: the launch's blocks. Unset, a line flavour takes 8 — the test's `line/8` touch runs at
+    /// the 230 GB/s pace with 8 of the 40 CUs held (the old byte read needs 40) — and the byte flavours 40, their shape.
+    fn prefetchBlocksFromEnv(mode: c_int) u32 {
+        const line = mode == 2 or mode == 3 or mode == 4 or mode == 5;
+        const v = std.c.getenv("TF_DS_L2_PREFETCH_BLOCKS") orelse return if (line) 8 else 40;
+        const n = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 40;
+        return @min(@max(n, 1), 64);
     }
 
     pub fn dropPrefetch(rd: *Round) void {
@@ -456,7 +483,7 @@ pub const Round = struct {
     /// it is deferred to gatherPf, between the gather's stage and its collect (the ring and the 2D split fork at once).
     fn prefetch(rd: *Round, e: *const Engine, ranges: []const [2]u64, budget: u64, at_gather: bool) !void {
         if (rd.pf == null) return;
-        var a: ops_mod.Prefetch = .{};
+        var a: ops_mod.Prefetch = .{ .mode = rd.pf_mode };
         var left = budget;
         for (ranges) |r| {
             if (r[1] == 0 or a.n == 16 or left == 0) continue;
@@ -479,7 +506,7 @@ pub const Round = struct {
         const s = rd.pf.?;
         try rd.pf_fork.?.record(e.s);
         try s.wait(rd.pf_fork.?);
-        try e.ops.l2Prefetch(s, a);
+        try e.ops.l2Prefetch(s, a, rd.pf_blocks);
         try rd.pf_join.?.record(s);
         rd.pf_out = true;
     }
@@ -1390,6 +1417,8 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
     rd.pf_join = .{ .d = d, .handle = @ptrFromInt(0x40) };
     rd.pf_out = false;
     rd.pf_pending = null;
+    rd.pf_mode = 0;
+    rd.pf_blocks = 40;
     const ranges = [_][2]u64{ .{ 0x1000, 6 << 20 }, .{ 0x2000, 4 << 20 }, .{ 0, 0 }, .{ 0x3000, 1 << 20 } };
 
     // a gather site: nothing launched yet, the ranges packed as before (the budget cuts the second); a second one refused

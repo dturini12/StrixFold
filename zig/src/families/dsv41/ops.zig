@@ -12,8 +12,10 @@ fn blocks(count: usize, threads: usize) u32 {
     return @intCast(@min((count + threads - 1) / threads, 65535));
 }
 
-/// tf_ds_l2_prefetch_kernel's argument: up to 16 device ranges (their first byte and length).
-pub const Prefetch = extern struct { ptr: [16]u64 = @splat(0), bytes: [16]u64 = @splat(0), n: c_int = 0 };
+/// tf_ds_l2_prefetch_kernel's argument: up to 16 device ranges (their first byte and length). `mode` is the HIP touch
+/// flavour (exl3.hip: 0 plain, 1 dlc, 2 line, 3 line_dlc, 4 line256, 5 line256_dlc, 6 slc, 7 glc_slc, 8 glc, 9 nt;
+/// CUDA's kernel ignores it — the trailing padding there) and changes only cache state.
+pub const Prefetch = extern struct { ptr: [16]u64 = @splat(0), bytes: [16]u64 = @splat(0), n: c_int = 0, mode: c_int = 0 };
 
 pub const Ops = struct {
     pointwise: gpu.Module,
@@ -181,18 +183,24 @@ pub const Ops = struct {
     }
 
     /// Every 128-byte line of `pf`'s ranges touched into L2 (CUDA: one block of 128 threads; HIP: the kit's
-    /// exl3.l2_prefetch, 40 blocks of 256, 16-byte loads that allocate in the memory-side cache); writes nothing.
-    pub fn l2Prefetch(o: *const Ops, s: gpu.Stream, pf: Prefetch) !void {
+    /// exl3.l2_prefetch, `blocks` x 256, 16-byte reads that allocate in the memory-side cache); writes nothing.
+    pub fn l2Prefetch(o: *const Ops, s: gpu.Stream, pf: Prefetch, nblocks: u32) !void {
+        try o.l2PrefetchSel(s, pf, nblocks, 3000, default_wave_ns);
+    }
+
+    /// The served decode settings (exl3/prefetch.py): 3 us before the first wave, waves of 128 chunks of 8 KiB at 230
+    /// GB/s (TF_EXL3_L2_DELAY_NS, TF_EXL3_L2_RATE_GBPS).
+    const default_wave_ns: c_longlong = @intFromFloat(128.0 * 8192.0 / 230.0);
+
+    /// The same launch with its grid and pacing explicit (round.zig TF_DS_L2_PREFETCH_BLOCKS, and the glue test's
+    /// l2_prefetch: delay_ns / wave_ns 0 time the touch itself). HIP's grid is also its share of the CUs.
+    pub fn l2PrefetchSel(o: *const Ops, s: gpu.Stream, pf: Prefetch, nblocks: u32, delay_ns: c_longlong, wave_ns: c_longlong) !void {
         if (pf.n == 0) return;
-        // the served decode settings (exl3/prefetch.py): 3 us before the first wave, waves of 128 chunks of 8 KiB
-        // at 230 GB/s (TF_EXL3_L2_DELAY_NS, TF_EXL3_L2_RATE_GBPS), one block
-        const delay_ns: c_longlong = 3000;
-        const wave_ns: c_longlong = @intFromFloat(128.0 * 8192.0 / 230.0);
         var a: gpu.Args = .{};
         a.add(pf);
         a.add(delay_ns);
         a.add(wave_ns);
-        const shape: gpu.launch.Config = if (gpu.backend == .hip) .{ .grid = .{ .x = 40 }, .block = .{ .x = 256 } } else .{ .grid = .{ .x = 1 }, .block = .{ .x = 128 } };
+        const shape: gpu.launch.Config = if (gpu.backend == .hip) .{ .grid = .{ .x = @max(nblocks, 1) }, .block = .{ .x = 256 } } else .{ .grid = .{ .x = 1 }, .block = .{ .x = 128 } };
         try gpu.launch.launch(o.l2_prefetch orelse return error.NoL2Prefetch, shape, s, &a);
     }
 
