@@ -279,6 +279,9 @@ weights, router and shared expert are known; the served build's CUDA path forks 
   ~114 us) keep up with the pace. DLC-only reads, the flavour gufo #1431 streams its expert weights with, are the wrong
   tool for the touch itself: they do not allocate. `TF_DS_L2_PREFETCH_MODE` / `TF_DS_L2_PREFETCH_BLOCKS` select the
   flavour and grid (plain = the old read); the served default is `line` with 8 blocks.
+- Budget: `prefetch_budget` (the after-wo_b site) is 20 MiB since 2026-12-08 — hc_ffn 2.0 + router 3.9 + shared
+  expert 13.3 = 19.2 MB; the old 16 MiB cut ~3 MB of the shared expert's down projection, the only range the caps
+  clipped (the wide sites' ranges total 23-24 MB and fit their 24 MiB).
 - The >8-row glinear regression (row-invariant dot2 rows path 22-31% slower than WMMA at 16-63 rows): ~7-8 ms of TTFT on
   17-63-token prompts; nothing for single-stream decode. Fix keeping invariance: WMMA 16-row passes for prompt-chunk
   windows only (an args flag; decode / verify windows keep the 1-row order).

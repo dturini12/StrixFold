@@ -478,7 +478,7 @@ pub const Round = struct {
 
     /// These ranges touched into L2 behind the work queued so far, on the prefetch stream.
     /// One paced L2 prefetch launch on its stream: `ranges` in order, the last one cut where the launch reaches `budget`
-    /// bytes (the served launches move at most 16 MiB, 8 MiB behind wo_b).
+    /// bytes (the served launches move at most 24 MiB, 20 MiB behind wo_b).
     /// `at_gather`: the fork sits right before this site's gather (behind wo_b, the experts, the last layer's head);
     /// it is deferred to gatherPf, between the gather's stage and its collect (the ring and the 2D split fork at once).
     fn prefetch(rd: *Round, e: *const Engine, ranges: []const [2]u64, budget: u64, at_gather: bool) !void {
@@ -916,8 +916,11 @@ fn linearBytes(l: weights.Linear) [2]u64 {
     return .{ l.words, @as(u64, l.k) * l.n * l.k2 / 16 };
 }
 
-/// A paced prefetch launch's byte caps sized for gfx1151's 32 MiB MALL (16 MiB behind wo_b/pre-Engram, 24 MiB wide).
-const prefetch_budget: u64 = 16 << 20;
+/// A paced prefetch launch's byte caps sized for gfx1151's 32 MiB MALL. After wo_b the window reads hc_ffn (24 * hc *
+/// hidden * 4 = 2.0 MB), the router (experts * hidden * 2 = 3.9 MB) and the shared expert (13.3 MB: gate, up, down):
+/// 19.2 MB, so 20 MiB covers the down projection the old 16 MiB cap cut; it was the only range the caps clipped (the
+/// wide sites' ranges total 23-24 MB).
+const prefetch_budget: u64 = 20 << 20;
 const prefetch_budget_wide: u64 = 24 << 20;
 
 /// An mHC mix's weights hc_*_fn: fp32 [24, hc * d].
