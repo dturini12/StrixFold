@@ -63,6 +63,8 @@
     {"id": "glue.strided_copy", "symbol": "tf_ds_glue_strided_copy", "block": [256, 1, 1], "numerics": "exact"},
     {"id": "glue.copy_rows16", "symbol": "tf_ds_glue_copy_rows16", "block": [256, 1, 1], "numerics": "exact"},
     {"id": "glue.argmax_rows", "symbol": "tf_ds_glue_argmax_rows", "block": [1024, 1, 1], "numerics": "argmax_first_index"},
+    {"id": "glue.argmax_half", "symbol": "tf_ds_glue_argmax_half", "block": [1024, 1, 1], "numerics": "argmax_first_index"},
+    {"id": "glue.head_merge", "symbol": "tf_ds_glue_head_merge", "block": [32, 1, 1], "numerics": "argmax_first_index"},
     {"id": "glue.clock", "symbol": "tf_ds_glue_clock", "block": [32, 1, 1], "numerics": "clock_ns", "feature": "profile"}
    ]
   },

@@ -504,6 +504,86 @@ fn argmaxRows(r: *Receipt, e: *const Env) !void {
     r.note("{d} rows (n {any}, row stride n + 37; ties, NaN first/inside/everywhere, all -inf, +inf twice, +0 before -0, ends): each equals sampling.argmax", .{ cases, lens });
 }
 
+// ---- TF_DS_HEAD_ARGMAX: the halves' argmax and their merge
+
+fn headArgmax(r: *Receipt, e: *const Env) !void {
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const half = 64640; // a TP2 rank's vocabulary columns
+    const vocab = 2 * half;
+    var rows: usize = 1;
+    var cases: usize = 0;
+    while (rows <= 16) : (rows += 1) {
+        const x = try e.gpa.alloc(f32, rows * vocab);
+        defer e.gpa.free(x);
+        for (x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i64, @intCast(mix(i) % 2_000_001)) - 1_000_000)) / 64.0;
+        for (0..rows) |ri| {
+            const row = x[ri * vocab ..][0..vocab];
+            switch (ri % 13) {
+                0 => {}, // random
+                1 => { // many equal maxima: the first
+                    for ([_]usize{ vocab * 3 / 5, vocab / 7, vocab - 1 }) |i| row[i] = 1e9;
+                },
+                2 => row[0] = nan, // a leading NaN: 0, whatever the rest of the row
+                3 => {
+                    for ([_]usize{ vocab / 3, half + 7, vocab - 1 }) |i| row[i] = nan; // NaNs never win
+                },
+                4 => @memset(row, -inf),
+                5 => @memset(row, nan),
+                6 => {
+                    row[vocab / 2] = inf;
+                    row[vocab / 4] = inf;
+                },
+                7 => {
+                    @memset(row, -1);
+                    row[half / 2] = -0.0;
+                    row[half / 3] = 0.0;
+                },
+                8 => @memset(row, 3.5),
+                9 => { // equal maxima at the boundary: the lower id
+                    row[half - 1] = 2e9;
+                    row[half] = 2e9;
+                },
+                10 => { // the maximum in rank 1's first column
+                    row[half - 1] = 5.0;
+                    row[half] = 6.0;
+                },
+                11 => @memset(row[half..], nan), // rank 1's half all NaN: nothing from it can win
+                else => { // ties on each side and across them
+                    row[vocab / 5] = 9.0;
+                    row[vocab / 3] = 9.0;
+                    row[half + half / 5] = 9.0;
+                },
+            }
+        }
+        var dx = try upload(e, x);
+        defer dx.free();
+        var dpairs = try gpu.DeviceBuffer.alloc(e.d, 2 * rows * 8); // [rank, rows] (value, local id)
+        defer dpairs.free();
+        var dout = try gpu.DeviceBuffer.alloc(e.d, rows * 4);
+        defer dout.free();
+        var dref = try gpu.DeviceBuffer.alloc(e.d, rows * 4);
+        defer dref.free();
+        // each rank's own half from the same rows, then the merge, then the full row's argmaxRows as the reference
+        try e.o.argmaxHalf(e.s, dx.ptr, vocab, half, rows, dpairs.ptr, true);
+        try e.o.argmaxHalf(e.s, dx.ptr + @as(u64, half) * @sizeOf(f32), vocab, half, rows, dpairs.ptr + @as(u64, rows) * 8, false);
+        try e.o.headMerge(e.s, dpairs.ptr, rows, 2, half, dout.ptr);
+        try e.o.argmaxRows(e.s, dx.ptr, vocab, vocab, rows, dref.ptr);
+        const got = try e.gpa.alloc(u32, rows);
+        defer e.gpa.free(got);
+        const want = try e.gpa.alloc(u32, rows);
+        defer e.gpa.free(want);
+        try download(e, dout, 0, got);
+        try download(e, dref, 0, want);
+        for (0..rows) |ri| {
+            cases += 1;
+            try r.expect(got[ri] == want[ri], "R {d} row {d} (case {d}): halves' merge {d}, argmaxRows {d}", .{ rows, ri, ri % 13, got[ri], want[ri] });
+        }
+    }
+    r.note("{d} rows (R = 1..16, {d}-column halves; random, ties across and at the boundary, all equal, leading/inside/everywhere NaN, all -inf, +inf twice, +0/-0, one half all NaN): each equals argmaxRows", .{ cases, @as(usize, half) });
+}
+
+
 // ---- the drafter's sampled Markov step
 
 /// aux.markov_race against tri_markov.raceRow: greedy rows exactly, sampled rows outside the fp32 draw's error.
@@ -1211,6 +1291,7 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("gather_rows", gatherRows, &env);
     try r.run("copy_rows_strided_copy", copyRows, &env);
     try r.run("argmax_rows", argmaxRows, &env);
+    try r.run("head_argmax", headArgmax, &env);
     try r.run("markov_race", markovRace, &env);
     try r.run("clock", clock, &env);
     try r.run("hipblas_fp64", hipblas, &env);
