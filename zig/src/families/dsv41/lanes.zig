@@ -389,6 +389,62 @@ pub fn draw(row: []const f32, position: u64, s: ?lanes.Sampling) !u32 {
     return @intCast(t);
 }
 
+/// The token a sampled round's merged candidate row draws: the candidates are already in sampling.before order, so
+/// this is sampleRow's draw over exactly the values and global ids it would have read (a greedy row takes the first).
+fn drawCandidate(recv: []const u8, rows: usize, r: usize, world: usize, half: usize, want: usize, position: u64, s: ?lanes.Sampling) !u32 {
+    var values: [sampling.max_candidates]f32 = undefined;
+    var ids: [sampling.max_candidates]i64 = undefined;
+    const n = round.mergeCandidates(recv, rows, r, world, half, want, &values, &ids);
+    if (n == 0) return error.EmptyCandidates;
+    const sm = s orelse return @intCast(ids[0]);
+    if (sm.temperature <= 0) return @intCast(ids[0]);
+    return @intCast(sampling.chooseCandidates(values[0..n], ids[0..n], position, .{ .seed = sm.seed, .temperature = sm.temperature, .top_k = sm.top_k, .top_p = sm.top_p, .min_p = sm.min_p }));
+}
+
+/// TF_DS_HEAD_ARGMAX=check: one sampled row's candidate draw and candidate set against sampleRow over the full row
+/// (the check's reference). A greedy row's first candidate against sampling.argmax. Returns the full path's token.
+fn checkCandidateRow(recv: []const u8, rows: usize, r: usize, world: usize, half: usize, want: usize, full_row: []const f32, position: u64, s: ?lanes.Sampling) !i64 {
+    var values: [sampling.max_candidates]f32 = undefined;
+    var ids: [sampling.max_candidates]i64 = undefined;
+    const n = round.mergeCandidates(recv, rows, r, world, half, want, &values, &ids);
+    if (n == 0) return error.EmptyCandidates;
+    const sm = s orelse {
+        const w = sampling.argmax(full_row);
+        if (ids[0] != @as(i64, @intCast(w))) {
+            std.log.err("dsv41: TF_DS_HEAD_ARGMAX=check: sampled round row {d}: the candidate top is {d}, argmax on the full logits {d}", .{ r, ids[0], w });
+            return error.CandidateMismatch;
+        }
+        return ids[0];
+    };
+    if (sm.temperature <= 0) {
+        const w = sampling.argmax(full_row);
+        if (ids[0] != @as(i64, @intCast(w))) {
+            std.log.err("dsv41: TF_DS_HEAD_ARGMAX=check: sampled round row {d}: the candidate top is {d}, argmax on the full logits {d}", .{ r, ids[0], w });
+            return error.CandidateMismatch;
+        }
+        return ids[0];
+    }
+    const ss: sampling.Sampling = .{ .seed = sm.seed, .temperature = sm.temperature, .top_k = sm.top_k, .top_p = sm.top_p, .min_p = sm.min_p };
+    const count = @min(full_row.len, sm.top_k + sampling.margin);
+    var ev: [sampling.max_candidates]f32 = undefined;
+    var ei: [sampling.max_candidates]i64 = undefined;
+    const ew = sampling.topCandidates(full_row, count, &ev, &ei);
+    const k = @max(1, @min(sm.top_k, ew));
+    for (0..k) |j| {
+        if (j >= n or ids[j] != ei[j] or @as(u32, @bitCast(values[j])) != @as(u32, @bitCast(ev[j]))) {
+            std.log.err("dsv41: TF_DS_HEAD_ARGMAX=check: sampled round row {d}: candidate {d} (id {d}) is not the full row's (id {d})", .{ r, j, if (j < n) ids[j] else -1, ei[j] });
+            return error.CandidateMismatch;
+        }
+    }
+    const tc = sampling.chooseCandidates(values[0..n], ids[0..n], position, ss);
+    const tf = try sampling.sampleRow(full_row, position, ss);
+    if (tc != tf) {
+        std.log.err("dsv41: TF_DS_HEAD_ARGMAX=check: sampled round row {d}: the candidates draw {d}, the full row {d}", .{ r, tc, tf });
+        return error.CandidateMismatch;
+    }
+    return tf;
+}
+
 /// --logits-dump: a prompt's logits row in DIR/<name>.f32 and its JSON in DIR/<name>.json (the top two among the
 /// first `vocab` columns).
 fn dumpLogits(io: std.Io, path: []const u8, name: []const u8, rows: usize, vocab: usize, logits: []const f32, sha: []const u8) !void {
@@ -1299,24 +1355,30 @@ pub const Lanes = struct {
             wins[k] = .{ .slot = l.slot, .base = l.base, .end = l.end, .start = start, .absorb = m.drafting() and w.stream.drafts, .ids = ids[k][0..rows] };
         }
         const t0 = m.now();
-        // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
+        // every row greedy: the device's argmax (R tokens back); else the candidates or the logits for the host's draws
         var greedy = true;
+        var want: usize = 1;
+        var full = trace_rounds >= 2 or round_sha; // the diagnostics read the full logits whatever the round
         for (windows) |w| {
+            const l = self.streams.getPtr(w.stream) orelse continue;
+            if (l.grammar != null) full = true; // a grammar row reads its row
             if (w.stream.sampling) |sm| if (sm.temperature > 0) {
                 greedy = false;
+                if (sm.top_k == 0 or sm.top_k + sampling.margin > sampling.max_candidates) {
+                    full = true; // sampleRow's nucleus error / TooManyCandidates: the full path keeps them
+                } else {
+                    want = @max(want, sm.top_k + sampling.margin);
+                }
             };
         }
-        // TF_DS_HEAD_ARGMAX: the ranks' halves' argmax only when every row is greedy and nothing reads the full logits
-        // (a grammar row may read its row, a sampled reply its rows, the SHA/trace diagnostics fetch them); rank 1
-        // takes the same mode from the frame
-        var head: round.HeadMode = if (greedy and tracedSource(greedy) == .none) .argmax else .full;
-        if (head == .argmax) for (windows) |w| {
-            const l = self.streams.getPtr(w.stream) orelse continue;
-            if (l.grammar != null) head = .full;
-        };
+        // TF_DS_HEAD_ARGMAX: the halves' argmax when every row is greedy, the halves' top candidates when some row
+        // samples; anything that reads the full logits keeps the full gather. Rank 1 takes the same mode and `want`
+        // from the frame.
+        const head: round.HeadMode = if (full) .full else if (greedy) .argmax else .candidates;
         if (try self.begin(.verify)) {
             try self.wire.int(gpa, u32, @intCast(windows.len));
             try self.wire.int(gpa, u8, @intFromEnum(head));
+            try self.wire.int(gpa, u32, @intCast(if (head == .candidates) want else 0));
             for (wins[0..windows.len]) |w| {
                 try self.wire.int(gpa, u32, @intCast(w.slot));
                 try self.wire.int(gpa, u64, w.base);
@@ -1328,14 +1390,30 @@ pub const Lanes = struct {
             try self.flush();
         }
         const t1 = m.now();
-        const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
-        try m.verify(rows, self.built.absorb[0..windows.len], if (greedy) .argmax else .logits, head);
+        var rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
+        if (head == .candidates) rows.want = @intCast(want);
+        const read: Model.VerifyRead = switch (head) {
+            .argmax => .argmax,
+            .candidates => if (m.head_argmax == .check) .logits else .candidates,
+            else => if (greedy) .argmax else .logits,
+        };
+        try m.verify(rows, self.built.absorb[0..windows.len], read, head);
         const t2 = m.now();
-        const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
-        const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(rows.ids.len);
+        // the round's effective mode (HEAD_ARGMAX=off forces full, =check runs both paths)
+        const actual = m.headMode();
+        const cand_head = actual == .candidates or actual == .check_candidates;
+        const check_cand = actual == .check_candidates;
+        const use_cand = cand_head and !m.headFellBack();
+        const need_full = !cand_head or m.headFellBack() or check_cand;
+        const R = rows.ids.len;
+        const world = m.eng.world;
+        const half = m.vocab / world;
+        const tokens: []const u32 = if (!cand_head and greedy) try m.roundArgmax(R) else &.{};
+        const logits: []const f32 = if (need_full and !greedy) try m.roundLogits(R) else &.{};
+        const cand: []const u8 = if (use_cand) try m.roundCandidates(R) else &.{};
         const traced: []const f32 = switch (tracedSource(greedy)) {
             .none => &.{},
-            .fetch => try m.roundLogits(rows.ids.len),
+            .fetch => try m.roundLogits(R),
             .sampled => logits,
         };
         const t3 = m.now();
@@ -1359,7 +1437,18 @@ pub const Lanes = struct {
                 try self.drawWindow(c, w, ids[k][0..w.rows()], tokens, logits, row0, o.sampled);
                 l.grammar_rows += w.rows();
                 l.grammar_ns += m.now() - g0;
-            } else for (0..w.rows()) |r| o.sampled[r] = if (greedy) tokens[row0 + r] else try draw(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling);
+            } else for (0..w.rows()) |r| {
+                if (use_cand) {
+                    o.sampled[r] = if (check_cand)
+                        @intCast(try checkCandidateRow(cand, R, row0 + r, world, half, want, logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling))
+                    else
+                        try drawCandidate(cand, R, row0 + r, world, half, want, w.positions[r], w.stream.sampling);
+                } else if (greedy) {
+                    o.sampled[r] = tokens[row0 + r];
+                } else {
+                    o.sampled[r] = try draw(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling);
+                }
+            }
             @memcpy(o.drafts[0..w.held], l.held[0..w.held]);
             @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
             l.nheld = 0;
@@ -2478,8 +2567,10 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const nw = try r.int(u32);
                 if (nw == 0 or nw > max_streams) return error.BadFrame;
                 const hv = try r.int(u8);
-                if (hv > @intFromEnum(round.HeadMode.check)) return error.BadFrame;
+                if (hv > @intFromEnum(round.HeadMode.check_candidates)) return error.BadFrame;
                 const head: round.HeadMode = @enumFromInt(hv);
+                const want = try r.int(u32);
+                if (want > sampling.max_candidates) return error.BadFrame;
                 var wins: [max_streams]Win = undefined;
                 for (0..nw) |k| {
                     const s: usize = try r.int(u32);
@@ -2491,7 +2582,8 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                     wins[k] = .{ .slot = s, .base = base, .end = end, .start = start, .absorb = absorb, .ids = win_ids[k].items };
                 }
                 try r.end();
-                const rows = try built.build(gpa, &seqs, wins[0..nw]);
+                var rows = try built.build(gpa, &seqs, wins[0..nw]);
+                rows.want = want;
                 m.verify(rows, built.absorb[0..nw], .none, head) catch |err| try refused(m, err);
                 if (m.prof) {
                     follow_prof.rounds += 1;
