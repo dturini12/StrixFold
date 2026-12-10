@@ -65,6 +65,7 @@ pub const Phase = enum(u16) {
     round_attn, // Point.attn_gather
     round_moe, // Point.moe_gather
     round_head, // Point.head_gather
+    round_head_amax, // TF_DS_HEAD_ARGMAX: the ranks' half-argmax (value, id) pairs, 8 B a row
     prompt_engram, // prompt.zig engramApply (a prompt chunk)
     prompt_attn, // prompt.gather after attention
     prompt_moe, // prompt.gather after the MoE

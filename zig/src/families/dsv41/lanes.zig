@@ -1299,8 +1299,24 @@ pub const Lanes = struct {
             wins[k] = .{ .slot = l.slot, .base = l.base, .end = l.end, .start = start, .absorb = m.drafting() and w.stream.drafts, .ids = ids[k][0..rows] };
         }
         const t0 = m.now();
+        // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
+        var greedy = true;
+        for (windows) |w| {
+            if (w.stream.sampling) |sm| if (sm.temperature > 0) {
+                greedy = false;
+            };
+        }
+        // TF_DS_HEAD_ARGMAX: the ranks' halves' argmax only when every row is greedy and nothing reads the full logits
+        // (a grammar row may read its row, a sampled reply its rows, the SHA/trace diagnostics fetch them); rank 1
+        // takes the same mode from the frame
+        var head: round.HeadMode = if (greedy and tracedSource(greedy) == .none) .argmax else .full;
+        if (head == .argmax) for (windows) |w| {
+            const l = self.streams.getPtr(w.stream) orelse continue;
+            if (l.grammar != null) head = .full;
+        };
         if (try self.begin(.verify)) {
             try self.wire.int(gpa, u32, @intCast(windows.len));
+            try self.wire.int(gpa, u8, @intFromEnum(head));
             for (wins[0..windows.len]) |w| {
                 try self.wire.int(gpa, u32, @intCast(w.slot));
                 try self.wire.int(gpa, u64, w.base);
@@ -1312,15 +1328,8 @@ pub const Lanes = struct {
             try self.flush();
         }
         const t1 = m.now();
-        // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
-        var greedy = true;
-        for (windows) |w| {
-            if (w.stream.sampling) |sm| if (sm.temperature > 0) {
-                greedy = false;
-            };
-        }
         const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
-        try m.verify(rows, self.built.absorb[0..windows.len], if (greedy) .argmax else .logits);
+        try m.verify(rows, self.built.absorb[0..windows.len], if (greedy) .argmax else .logits, head);
         const t2 = m.now();
         const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
         const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(rows.ids.len);
@@ -2468,6 +2477,9 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             .verify => {
                 const nw = try r.int(u32);
                 if (nw == 0 or nw > max_streams) return error.BadFrame;
+                const hv = try r.int(u8);
+                if (hv > @intFromEnum(round.HeadMode.check)) return error.BadFrame;
+                const head: round.HeadMode = @enumFromInt(hv);
                 var wins: [max_streams]Win = undefined;
                 for (0..nw) |k| {
                     const s: usize = try r.int(u32);
@@ -2480,7 +2492,7 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 }
                 try r.end();
                 const rows = try built.build(gpa, &seqs, wins[0..nw]);
-                m.verify(rows, built.absorb[0..nw], .none) catch |err| try refused(m, err);
+                m.verify(rows, built.absorb[0..nw], .none, head) catch |err| try refused(m, err);
                 if (m.prof) {
                     follow_prof.rounds += 1;
                     follow_prof.enqueue += m.t_enqueue;
