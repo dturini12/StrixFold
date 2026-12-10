@@ -40,6 +40,7 @@ pub const params = struct {
     pub const ArgmaxRows = extern struct { logits: u64, ld: u64, n: i32, out: u64 };
     pub const ArgmaxHalf = extern struct { logits: u64, ld: u64, n: i32, first: i32, out: u64 };
     pub const HeadMerge = extern struct { pairs: u64, rows: u32, world: u32, half: u32, out: u64 };
+    pub const HeadTopk = extern struct { logits: u64, ld: u64, n: i32, first: i32, want: i32, out: u64, stride: u64 };
     pub const Clock = extern struct { buf: u64, tag: u32, reset: u32, cap: u32, ns_q32: u64 };
     pub const L2Prefetch = extern struct { pf: ops_mod.Prefetch, delay_ns: i64, wave_ns: i64 };
     pub const RmsNorm = extern struct { x: u64, ldx: i64, w: u64, out: u64, ldo: i64, rows: i32, d: i32, factor: f32, eps: f32 };
@@ -173,6 +174,7 @@ pub fn ops(kit: *const gpu.Kit, wall_clock_hz: u64) !ops_mod.Ops {
         .argmax_rows = try bind(kit, "glue.argmax_rows", p.ArgmaxRows),
         .argmax_half = try bind(kit, "glue.argmax_half", p.ArgmaxHalf),
         .head_merge = try bind(kit, "glue.head_merge", p.HeadMerge),
+        .head_topk = try optional(kit, "aux.head_topk", p.HeadTopk),
         .gpu_clock = try optional(kit, "glue.clock", p.Clock), // profiles only
         .clock_ns_q32 = nsPerTickQ32(wall_clock_hz),
     };
@@ -494,7 +496,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
         .to_f32 = fake(&n), .f16_to_f32 = fake(&n), .add2_bf16 = fake(&n), .topk_i64 = fake(&n), .topk_indices = fake(&n),
         .scatter = fake(&n), .cand_fast = fake(&n), .iota_vis = fake(&n), .l2_prefetch = null, .block_max = fake(&n),
         .pool_pick = fake(&n), .apply_pool = fake(&n), .to_bf16 = null, .strided = fake(&n), .gather = fake(&n),
-        .copy16 = fake(&n), .argmax_rows = fake(&n), .argmax_half = fake(&n), .head_merge = fake(&n), .gpu_clock = fake(&n), .clock_ns_q32 = 1,
+        .copy16 = fake(&n), .argmax_rows = fake(&n), .argmax_half = fake(&n), .head_merge = fake(&n), .head_topk = fake(&n), .gpu_clock = fake(&n), .clock_ns_q32 = 1,
     };
     const x: exact_mod.Exact = .{
         .module = undefined, .kit_owned = true, .k_rms_norm = fake(&n), .k_compress2 = fake(&n), .k_rope = fake(&n),
@@ -518,6 +520,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(o.argmaxRows(s, 16, 129280, 129280, 2, 32), .{.{ o.argmax_rows, p.ArgmaxRows }});
     try expectPacked(o.argmaxHalf(s, 16, 64640, 64640, 2, 32, true), .{.{ o.argmax_half.?, p.ArgmaxHalf }});
     try expectPacked(o.headMerge(s, 16, 64640, 2, 2, 64640), .{.{ o.head_merge.?, p.HeadMerge }});
+    try expectPacked(o.headTopk(s, 16, 64640, 64640, 2, true, 40, 32, 528), .{.{ o.head_topk.?, p.HeadTopk }});
     try expectPacked(o.gpuClock(s, 16, 7, true, 512), .{.{ o.gpu_clock.?, p.Clock }});
     try expectPacked(o.gatherRows(s, 16, 100, 32, 48, 512, 4, 64), .{.{ o.gather, p.GatherRows }});
     try expectPacked(x.rmsNorm(s, 16, 5120, 32, 48, 5120, 4, 5120, 1e-6), .{.{ x.k_rms_norm, p.RmsNorm }});

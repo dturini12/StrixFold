@@ -584,6 +584,106 @@ fn headArgmax(r: *Receipt, e: *const Env) !void {
 }
 
 
+// ---- TF_DS_HEAD_ARGMAX sampled rows: a half's top candidates and the host merge
+
+fn headSample(r: *Receipt, e: *const Env) !void {
+    const round = dsv41.round;
+    const nan = std.math.nan(f32);
+    const half = 64640; // a TP2 rank's vocabulary columns
+    const vocab = 2 * half;
+    const rows = 10;
+    const wants = [_]usize{ 9, 28, 64 }; // top_k 1, 20, 56 + MARGIN 8
+    var cases: usize = 0;
+    var rows_checked: usize = 0;
+    var flagged_rows: usize = 0;
+    for (wants) |want| {
+        const x = try e.gpa.alloc(f32, rows * vocab);
+        defer e.gpa.free(x);
+        for (x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i64, @intCast(mix(i + want) % 2_000_001)) - 1_000_000)) / 64.0;
+        for (0..rows) |ri| {
+            const row = x[ri * vocab ..][0..vocab];
+            switch (ri) {
+                0 => {}, // random
+                1 => { // equal maxima within a half
+                    for ([_]usize{ vocab / 5, vocab / 3, vocab - 1 }) |i| row[i] = 1e9;
+                },
+                2 => { // equal at the boundary: the lower global id
+                    row[half - 1] = 2e9;
+                    row[half] = 2e9;
+                },
+                3 => { // the top candidate on rank 1
+                    row[half - 1] = 5.0;
+                    row[half] = 6.0;
+                },
+                4 => { // -0.0 and +0.0 compare equal: the lower id, both values' bits kept
+                    @memset(row, -1);
+                    row[half / 2] = -0.0;
+                    row[half / 3] = 0.0;
+                },
+                5 => row[2] = nan, // in rank 0's first values: the flag (the host runs the full path)
+                6 => row[20] = nan, // inside topCandidates' first `want` only for the wider wants
+                7 => @memset(row[half..], nan), // rank 1's half all NaN: nothing from it can win
+                8 => @memset(row, 3.5), // all equal
+                9 => { // equal values at the cut, spread over both halves
+                    row[want] = 9.0;
+                    row[want + 1] = 9.0;
+                    row[half + want] = 9.0;
+                    row[half + want + 1] = 9.0;
+                },
+                else => unreachable,
+            }
+        }
+        var dx = try upload(e, x);
+        defer dx.free();
+        const stride = round.cand_stride;
+        var dout = try gpu.DeviceBuffer.alloc(e.d, 2 * rows * stride);
+        defer dout.free();
+        try dout.fill8(0xA5, null);
+        if (e.o.head_topk == null) return r.expect(false, "the kit has no aux.head_topk", .{});
+        try e.o.headTopk(e.s, dx.ptr, vocab, half, rows, true, want, dout.ptr, stride);
+        try e.o.headTopk(e.s, dx.ptr + @as(u64, half) * @sizeOf(f32), vocab, half, rows, false, want, dout.ptr + @as(u64, rows) * stride, stride);
+        const got = try e.gpa.alloc(u8, 2 * rows * stride);
+        defer e.gpa.free(got);
+        try download(e, dout, 0, got);
+        for (0..rows) |ri| {
+            const full_row = x[ri * vocab ..][0..vocab];
+            var want_flag = false;
+            for (0..want) |j| {
+                if (full_row[j] != full_row[j]) want_flag = true;
+            }
+            const flag = round.candFlag(got, 0, rows, ri) != 0;
+            cases += 1;
+            try r.expect(flag == want_flag, "want {d} row {d} (case {d}): NaN flag {any}, expected {any}", .{ want, ri, ri, flag, want_flag });
+            if (flag) {
+                flagged_rows += 1;
+                continue; // the host runs the full path: its topCandidates is the contaminated one
+            }
+            var values: [sampling.max_candidates]f32 = undefined;
+            var ids: [sampling.max_candidates]i64 = undefined;
+            const n = round.mergeCandidates(got, rows, ri, 2, half, want, &values, &ids);
+            var ev: [sampling.max_candidates]f32 = undefined;
+            var ei: [sampling.max_candidates]i64 = undefined;
+            const ew = sampling.topCandidates(full_row, want, &ev, &ei);
+            try r.expect(n == ew, "want {d} row {d}: merge has {d} candidates, topCandidates {d}", .{ want, ri, n, ew });
+            for (0..@min(n, ew)) |j| {
+                try r.expect(ids[j] == ei[j], "want {d} row {d} candidate {d}: id {d}, topCandidates {d}", .{ want, ri, j, ids[j], ei[j] });
+                try r.expect(@as(u32, @bitCast(values[j])) == @as(u32, @bitCast(ev[j])), "want {d} row {d} candidate {d}: value differs", .{ want, ri, j });
+            }
+            for ([_]usize{ 1, 20, 56 }) |top_k| {
+                if (top_k + sampling.margin > want) continue; // production sends max(top_k + margin) a round
+                const sm: sampling.Sampling = .{ .seed = 0x5eed + top_k, .temperature = 0.6, .top_k = top_k, .top_p = 0.95 };
+                const pos: u64 = 1000 + 37 * ri;
+                const ct = sampling.chooseCandidates(values[0..n], ids[0..n], pos, sm);
+                const ft = try sampling.sampleRow(full_row, pos, sm);
+                try r.expect(ct == ft, "want {d} row {d} top_k {d}: candidates draw {d}, sampleRow {d}", .{ want, ri, top_k, ct, ft });
+            }
+            rows_checked += 1;
+        }
+    }
+    // the kernel's wide case: a full half with a tie at the last wanted slot (all values equal)
+    r.note("{d} rows ({d} checked, {d} NaN-flag fallbacks; wants 9/28/64, {d}-column halves; random, ties inside and across the boundary, equal at the cut, -0/+0, NaN inside/outside the first want, rank 1 all NaN, all equal): merged candidates equal topCandidates and chooseCandidates draws as sampleRow", .{ cases, rows_checked, flagged_rows, @as(usize, half) });
+}
+
 // ---- the drafter's sampled Markov step
 
 /// aux.markov_race against tri_markov.raceRow: greedy rows exactly, sampled rows outside the fp32 draw's error.
@@ -1292,6 +1392,7 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("copy_rows_strided_copy", copyRows, &env);
     try r.run("argmax_rows", argmaxRows, &env);
     try r.run("head_argmax", headArgmax, &env);
+    try r.run("head_sample", headSample, &env);
     try r.run("markov_race", markovRace, &env);
     try r.run("clock", clock, &env);
     try r.run("hipblas_fp64", hipblas, &env);

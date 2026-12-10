@@ -239,6 +239,127 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_topk_indices(const 
     for (int i = threadIdx.x; i < k; i += blockDim.x) o[i] = cols[i] < v ? cols[i] : -1;
 }
 
+// A sampled row's head-half candidates (HEAD_ARGMAX sampled rows): this half's `want` largest non-NaN logits, as
+// (value, local id) pairs in no particular order (the host merges the two ranks' lists and orders them). The set is
+// torch.topk's for a total key whose high half is the logit's ordered bits (-0 as +0, as tf_ds_score_hi) and whose low
+// half is the inverted local id: equal values go to the lower id, exactly sampling.topCandidates' `before` order. NaN
+// values are skipped (topCandidates never takes one from a half after its first `want` indices); `first` marks the half
+// holding vocabulary index 0, whose first `want` values' NaNs can contaminate topCandidates: those set the row's flag
+// and the host runs the full path instead. out is a [rows] row stride `stride` bytes: a u64 flag at offset 0, then
+// `want` pairs (an unused pair is (-inf, 0xffffffff)). One block of 1024 threads a row; the set is found by
+// topk_i64's radix select over the 64-bit keys, computed from the row here instead of read from a key buffer.
+struct tf_ds_aux_cand {
+    float v;
+    uint32_t id;
+};
+
+__device__ __forceinline__ uint32_t tf_ds_head_key_hi(float x) {
+    unsigned int bits = __float_as_uint(x);
+    if (bits == 0x80000000u) bits = 0u;                        // + 0.0
+    const int sb = (int)bits;
+    const int ordered = sb < 0 ? (sb ^ 0x7FFFFFFF) : sb;
+    return ((uint32_t)ordered) ^ 0x80000000u;
+}
+
+extern "C" __global__ void __launch_bounds__(1024) tf_ds_aux_head_topk(const float* logits, uint64_t ld, int32_t n,
+                                                                       int32_t first, int32_t want, uint8_t* out,
+                                                                       uint64_t stride) {
+    __shared__ unsigned int hist[256];
+    __shared__ uint64_t prefix_s, mask_s;
+    __shared__ int want_s, done_s, count_s, avail_s;
+    __shared__ unsigned int flag_s;
+    const float* row = logits + (uint64_t)blockIdx.x * ld;
+    uint8_t* orow = out + (uint64_t)blockIdx.x * stride;
+    tf_ds_aux_cand* cand = reinterpret_cast<tf_ds_aux_cand*>(orow + 8);
+    const float ninf = -__int_as_float(0x7f800000);
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        avail_s = 0;
+        flag_s = 0u;
+        count_s = 0;
+    }
+    __syncthreads();
+    int lc = 0, lf = 0;
+    for (int i = tid; i < n; i += blockDim.x) {
+        const float v = row[i];
+        if (v != v) {
+            if (first && i < want) lf = 1;                    // topCandidates' first `want` indices, rank 0's half
+        } else {
+            lc++;
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        lc += __shfl_down(lc, off, 32);
+        lf |= __shfl_down(lf, off, 32);
+    }
+    if ((tid & 31) == 0) {
+        atomicAdd(&avail_s, lc);
+        if (lf) atomicOr(&flag_s, 1u);
+    }
+    __syncthreads();
+    const int avail = avail_s;
+    const int k = want < avail ? want : avail;
+    if (tid == 0) *reinterpret_cast<uint64_t*>(orow) = (uint64_t)flag_s;
+    for (int j = k + tid; j < want; j += blockDim.x) {
+        cand[j].v = ninf;
+        cand[j].id = 0xFFFFFFFFu;
+    }
+    if (k <= 0) return;
+    if (tid == 0) {
+        prefix_s = 0;
+        mask_s = 0;
+        want_s = k;
+        done_s = 0;
+        count_s = 0;
+    }
+    __syncthreads();
+    for (int d = 7; d >= 0; --d) {
+        if (tid < 256) hist[tid] = 0;
+        __syncthreads();
+        if (done_s) break;
+        const uint64_t prefix = prefix_s, mask = mask_s;
+        for (int i = tid; i < n; i += blockDim.x) {
+            const float v = row[i];
+            if (v != v) continue;
+            const uint64_t u = ((uint64_t)tf_ds_head_key_hi(v) << 32) | (uint64_t)(0xFFFFFFFFu - (unsigned int)i);
+            if ((u & mask) == prefix) atomicAdd(&hist[(u >> (8 * d)) & 0xff], 1u);
+        }
+        __syncthreads();
+        if (tid < 32) {
+            const int w = want_s;
+            int b, above;
+            topk_bin(hist, w, b, above);
+            if (tid == 0) {
+                const int rest = w - above;                    // keys wanted from bin b
+                want_s = rest;
+                prefix_s = prefix | ((uint64_t)b << (8 * d));
+                mask_s = mask | (0xffull << (8 * d));
+                done_s = (int)hist[b] == rest;                 // bin b holds exactly the keys still wanted
+            }
+        }
+        __syncthreads();
+    }
+    const uint64_t prefix = prefix_s, mask = mask_s;
+    for (int i = tid; i < n; i += blockDim.x) {
+        const float v = row[i];
+        if (v != v) continue;
+        const uint64_t u = ((uint64_t)tf_ds_head_key_hi(v) << 32) | (uint64_t)(0xFFFFFFFFu - (unsigned int)i);
+        if ((u & mask) >= prefix) {
+            const int at = atomicAdd(&count_s, 1);
+            if (at < k) {
+                cand[at].v = v;
+                cand[at].id = (uint32_t)i;
+            }
+        }
+    }
+    __syncthreads();
+    const int got = count_s;
+    for (int j = got + tid; j < k; j += blockDim.x) {          // (a half with fewer non-NaN values than `want`)
+        cand[j].v = ninf;
+        cand[j].id = 0xFFFFFFFFu;
+    }
+}
+
 // The indexer's selection when its top-k takes every key it scans (nb <= index_topk): kernels.topk_indices of all nb
 // keys is 0 .. nb - 1 whatever the scores, then the visible mask: out[r, j] = j if j < vis[r] else -1. vis [rows] int64,
 // out [rows, nb] int64; grid (blocks, rows).
