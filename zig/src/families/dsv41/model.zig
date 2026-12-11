@@ -513,6 +513,9 @@ pub const Model = struct {
         // the paced L2 prefetch needs its kernel: CUDA's tf_ds_l2_prefetch_kernel, on HIP the kit's exl3.l2_prefetch
         // (a touch into the 32 MB memory-side cache); a kit without it refuses TF_DS_L2_PREFETCH here
         if (o.prefetch and m.ops.l2_prefetch == null) return error.NoL2Prefetch;
+        // TF_DS_HEAD_ARGMAX's sampled rounds need the kit's aux.head_topk (bound as optional): refused here, at load,
+        // rather than by the first sampled round
+        if (m.head_argmax != .off and m.ops.head_topk == null) return error.NoHeadTopkKernel;
         // a checkpoint with dense projections (a fine-tuned pack's wo_b / shared w2) needs dense.hip's kernels: refused
         // here, not at its first round (a CUDA build has none)
         for (m.w.layers) |lay| if ((lay.wo_b.dense != 0 or (lay.shared != null and lay.shared.?.w2.dense != 0)) and m.dk == null) {
