@@ -592,7 +592,7 @@ fn headSample(r: *Receipt, e: *const Env) !void {
     const half = 64640; // a TP2 rank's vocabulary columns
     const vocab = 2 * half;
     const rows = 10;
-    const wants = [_]usize{ 9, 28, 64 }; // top_k 1, 20, 56 + MARGIN 8
+    const wants = [_]usize{ 9, 28, 48, 64 }; // top_k 1, 20, 40, 56 + MARGIN 8 (28/48/64: the rounded rungs)
     var cases: usize = 0;
     var rows_checked: usize = 0;
     var flagged_rows: usize = 0;
@@ -669,7 +669,7 @@ fn headSample(r: *Receipt, e: *const Env) !void {
                 try r.expect(ids[j] == ei[j], "want {d} row {d} candidate {d}: id {d}, topCandidates {d}", .{ want, ri, j, ids[j], ei[j] });
                 try r.expect(@as(u32, @bitCast(values[j])) == @as(u32, @bitCast(ev[j])), "want {d} row {d} candidate {d}: value differs", .{ want, ri, j });
             }
-            for ([_]usize{ 1, 20, 56 }) |top_k| {
+            for ([_]usize{ 1, 20, 40, 56 }) |top_k| {
                 if (top_k + sampling.margin > want) continue; // production sends max(top_k + margin) a round
                 const sm: sampling.Sampling = .{ .seed = 0x5eed + top_k, .temperature = 0.6, .top_k = top_k, .top_p = 0.95 };
                 const pos: u64 = 1000 + 37 * ri;
@@ -681,7 +681,7 @@ fn headSample(r: *Receipt, e: *const Env) !void {
         }
     }
     // the kernel's wide case: a full half with a tie at the last wanted slot (all values equal)
-    r.note("{d} rows ({d} checked, {d} NaN-flag fallbacks; wants 9/28/64, {d}-column halves; random, ties inside and across the boundary, equal at the cut, -0/+0, NaN inside/outside the first want, rank 1 all NaN, all equal): merged candidates equal topCandidates and chooseCandidates draws as sampleRow", .{ cases, rows_checked, flagged_rows, @as(usize, half) });
+    r.note("{d} rows ({d} checked, {d} NaN-flag fallbacks; wants 9/28/48/64, {d}-column halves; random, ties inside and across the boundary, equal at the cut, -0/+0, NaN inside/outside the first want, rank 1 all NaN, all equal): merged candidates equal topCandidates and chooseCandidates draws as sampleRow", .{ cases, rows_checked, flagged_rows, @as(usize, half) });
 }
 
 // ---- the drafter's sampled Markov step
