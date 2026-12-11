@@ -77,6 +77,20 @@ pub fn headArgmaxFrom(v: ?[]const u8) error{BadSetting}!HeadArgmax {
     return error.BadSetting;
 }
 
+/// The head mode a round runs with: the caller's choice (lanes: .full when anything reads the full logits) under
+/// TF_DS_HEAD_ARGMAX. off forces .full; check runs the full gather beside the halves' argmax / candidates.
+pub fn effectiveHeadFor(ha: HeadArgmax, head: round.HeadMode) round.HeadMode {
+    return switch (ha) {
+        .off => .full,
+        .on => head,
+        .check => switch (head) {
+            .argmax => .check,
+            .candidates => .check_candidates,
+            else => head,
+        },
+    };
+}
+
 /// The most positions one stream reaches in a pool of `pool` (Options.context; 0: the pool), at most the pool.
 pub fn contextCap(pool: usize, context: usize) error{BadPool}!usize {
     if (pool == 0) return error.BadPool;
@@ -1432,11 +1446,7 @@ pub const Model = struct {
         const R = rows.ids.len;
         m.read_ready = .none;
         m.cand_fell_back = false;
-        m.rd.head = if (m.head_argmax == .off) .full else switch (head) {
-            .argmax => if (m.head_argmax == .check) .check else .argmax,
-            .candidates => if (m.head_argmax == .check) .check_candidates else .candidates,
-            else => head,
-        };
+        m.rd.head = effectiveHeadFor(m.head_argmax, head);
         m.rd.want = @intCast(@min(rows.want, std.math.maxInt(u8)));
         m.rd.amax = m.amax;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)

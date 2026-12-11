@@ -389,6 +389,40 @@ pub fn draw(row: []const f32, position: u64, s: ?lanes.Sampling) !u32 {
     return @intCast(t);
 }
 
+/// What Model.verify reads back for a round running head mode `eff` (model.effectiveHeadFor): the device's argmax for
+/// an all-greedy full round or the halves' merge, the logits for a sampled full round and for check_candidates (the
+/// check's reference), nothing beyond the candidates for a candidate round.
+fn verifyRead(eff: round.HeadMode, greedy: bool) Model.VerifyRead {
+    return switch (eff) {
+        .full => if (greedy) .argmax else .logits,
+        .argmax, .check => .argmax,
+        .candidates => .candidates,
+        .check_candidates => .logits,
+    };
+}
+
+test "a round's readback follows its effective head mode: HEAD_ARGMAX=0 reads a sampled round's logits" {
+    const T = struct { ha: model.HeadArgmax, head: round.HeadMode, greedy: bool, want: Model.VerifyRead };
+    const cases = [_]T{
+        .{ .ha = .off, .head = .candidates, .greedy = false, .want = .logits },
+        .{ .ha = .off, .head = .argmax, .greedy = true, .want = .argmax },
+        .{ .ha = .off, .head = .full, .greedy = false, .want = .logits },
+        .{ .ha = .on, .head = .candidates, .greedy = false, .want = .candidates },
+        .{ .ha = .on, .head = .argmax, .greedy = true, .want = .argmax },
+        .{ .ha = .on, .head = .full, .greedy = false, .want = .logits },
+        .{ .ha = .on, .head = .full, .greedy = true, .want = .argmax },
+        .{ .ha = .check, .head = .candidates, .greedy = false, .want = .logits },
+        .{ .ha = .check, .head = .argmax, .greedy = true, .want = .argmax },
+        .{ .ha = .check, .head = .full, .greedy = false, .want = .logits },
+    };
+    for (cases) |t| try std.testing.expectEqual(t.want, verifyRead(model.effectiveHeadFor(t.ha, t.head), t.greedy));
+    // the modes themselves: off is always the full path, check pairs each exchange with the full gather
+    try std.testing.expectEqual(round.HeadMode.full, model.effectiveHeadFor(.off, .candidates));
+    try std.testing.expectEqual(round.HeadMode.check, model.effectiveHeadFor(.check, .argmax));
+    try std.testing.expectEqual(round.HeadMode.check_candidates, model.effectiveHeadFor(.check, .candidates));
+    try std.testing.expectEqual(round.HeadMode.candidates, model.effectiveHeadFor(.on, .candidates));
+}
+
 /// The token a sampled round's merged candidate row draws: the candidates are already in sampling.before order, so
 /// this is sampleRow's draw over exactly the values and global ids it would have read (a greedy row takes the first).
 fn drawCandidate(recv: []const u8, rows: usize, r: usize, world: usize, half: usize, want: usize, position: u64, s: ?lanes.Sampling) !u32 {
@@ -1392,11 +1426,8 @@ pub const Lanes = struct {
         const t1 = m.now();
         var rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
         if (head == .candidates) rows.want = @intCast(want);
-        const read: Model.VerifyRead = switch (head) {
-            .argmax => .argmax,
-            .candidates => if (m.head_argmax == .check) .logits else .candidates,
-            else => if (greedy) .argmax else .logits,
-        };
+        // the readback follows the mode the round runs (HEAD_ARGMAX=0: a sampled round reads its logits as before)
+        const read = verifyRead(model.effectiveHeadFor(m.head_argmax, head), greedy);
         try m.verify(rows, self.built.absorb[0..windows.len], read, head);
         const t2 = m.now();
         // the round's effective mode (HEAD_ARGMAX=off forces full, =check runs both paths)
