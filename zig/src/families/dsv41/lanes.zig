@@ -423,49 +423,108 @@ test "a round's readback follows its effective head mode: HEAD_ARGMAX=0 reads a 
     try std.testing.expectEqual(round.HeadMode.candidates, model.effectiveHeadFor(.on, .candidates));
 }
 
-/// Rank 0's decode rounds by the head mode they ran (Model.headMode), their rows, and the candidate rounds that fell
-/// back to the full gather. A mode's first round logs one line; under TF_DS_HEAD_ARGMAX=check every reply's end logs
-/// the totals, each a round whose check passed (a mismatch fails the round before it is counted).
+/// Rank 0's decode rounds per head mode (Model.headMode): attempted, compared against the full path (check modes; a
+/// mismatch fails the round before it counts) and fell back to the full gather (never compared). A mode's first round
+/// logs a line; under TF_DS_HEAD_ARGMAX=check every reply's end logs checkText.
 const HeadStats = struct {
     rounds: [modes]u64 = @splat(0),
     rows: [modes]u64 = @splat(0),
-    fell_back: u64 = 0,
+    compared: [modes]u64 = @splat(0),
+    compared_rows: [modes]u64 = @splat(0),
+    fell_back: [modes]u64 = @splat(0),
     seen: [modes]bool = @splat(false),
 
     const modes = @intFromEnum(round.HeadMode.check_candidates) + 1;
+    /// checkText's longest line (ten u64 counters at 20 digits each, plus the fixed text)
+    const check_text_max = 512;
 
-    fn note(h: *HeadStats, mode: round.HeadMode, rows: usize, fell_back: bool) void {
+    /// Counts a round, `compared_rows` of its rows checked against the full path; true on the mode's first round.
+    fn count(h: *HeadStats, mode: round.HeadMode, rows: usize, fell_back: bool, compared_rows: usize) bool {
         const i = @intFromEnum(mode);
         h.rounds[i] += 1;
         h.rows[i] += rows;
         if (fell_back) {
-            h.fell_back += 1;
-            std.log.info("dsv41: head_argmax: a {s} round of {d} rows fell back to the full gather (a NaN among rank 0's first candidates)", .{ @tagName(mode), rows });
+            h.fell_back[i] += 1;
+        } else if (compared_rows > 0) {
+            h.compared[i] += 1;
+            h.compared_rows[i] += compared_rows;
         }
-        if (mode == .full or h.seen[i]) return;
+        const first = !h.seen[i];
         h.seen[i] = true;
+        return first;
+    }
+
+    fn note(h: *HeadStats, mode: round.HeadMode, rows: usize, fell_back: bool, compared_rows: usize) void {
+        const first = h.count(mode, rows, fell_back, compared_rows);
+        if (fell_back) std.log.info("dsv41: head_argmax: a {s} round of {d} rows fell back to the full gather (a NaN among rank 0's first candidates)", .{ @tagName(mode), rows });
+        if (mode == .full or !first) return;
         std.log.info("dsv41: head_argmax: the first {s} round ran ({d} rows)", .{ @tagName(mode), rows });
     }
 
-    fn checkLine(h: *const HeadStats) void {
-        const c = @intFromEnum(round.HeadMode.check);
-        const cc = @intFromEnum(round.HeadMode.check_candidates);
+    /// The process's check totals (argmax = mode check, candidate = check_candidates); gate on the *_compared fields.
+    fn checkText(h: *const HeadStats, buf: []u8) ![]const u8 {
+        const a = @intFromEnum(round.HeadMode.check);
+        const c = @intFromEnum(round.HeadMode.check_candidates);
         const f = @intFromEnum(round.HeadMode.full);
-        std.log.info("dsv41: head_argmax=check: {d} argmax rounds ({d} rows) and {d} candidate rounds ({d} rows) matched the full path, {d} fell back to the full gather; {d} full rounds ({d} rows)", .{ h.rounds[c], h.rows[c], h.rounds[cc], h.rows[cc], h.fell_back, h.rounds[f], h.rows[f] });
+        return std.fmt.bufPrint(buf, "dsv41: head_argmax=check: argmax_rounds={d} argmax_compared={d} argmax_compared_rows={d} argmax_fell_back={d} candidate_rounds={d} candidate_compared={d} candidate_compared_rows={d} candidate_fell_back={d} full_rounds={d} full_rows={d}", .{ h.rounds[a], h.compared[a], h.compared_rows[a], h.fell_back[a], h.rounds[c], h.compared[c], h.compared_rows[c], h.fell_back[c], h.rounds[f], h.rows[f] });
+    }
+
+    fn checkLine(h: *const HeadStats) void {
+        var buf: [check_text_max]u8 = undefined;
+        const text = h.checkText(&buf) catch unreachable; // check_text_max holds every counter at its widest
+        std.log.info("{s}", .{text});
     }
 };
 
 test "head stats count the rounds by the mode they ran, the fallbacks apart" {
     var h: HeadStats = .{};
-    h.note(.check, 6, false);
-    h.note(.check, 1, false);
-    h.note(.check_candidates, 4, true);
-    h.note(.full, 2, false);
-    try std.testing.expectEqual(@as(u64, 2), h.rounds[@intFromEnum(round.HeadMode.check)]);
-    try std.testing.expectEqual(@as(u64, 7), h.rows[@intFromEnum(round.HeadMode.check)]);
-    try std.testing.expectEqual(@as(u64, 1), h.rounds[@intFromEnum(round.HeadMode.check_candidates)]);
-    try std.testing.expectEqual(@as(u64, 1), h.fell_back);
-    try std.testing.expect(h.seen[@intFromEnum(round.HeadMode.check)] and !h.seen[@intFromEnum(round.HeadMode.full)]);
+    try std.testing.expect(h.count(.check, 6, false, 6));
+    try std.testing.expect(!h.count(.check, 1, false, 1));
+    try std.testing.expect(h.count(.check_candidates, 4, true, 0));
+    try std.testing.expect(!h.count(.check_candidates, 3, false, 3));
+    try std.testing.expect(h.count(.full, 2, false, 0));
+    const a = @intFromEnum(round.HeadMode.check);
+    const c = @intFromEnum(round.HeadMode.check_candidates);
+    try std.testing.expectEqual(@as(u64, 2), h.rounds[a]);
+    try std.testing.expectEqual(@as(u64, 7), h.rows[a]);
+    try std.testing.expectEqual(@as(u64, 2), h.compared[a]);
+    try std.testing.expectEqual(@as(u64, 7), h.compared_rows[a]);
+    try std.testing.expectEqual(@as(u64, 2), h.rounds[c]);
+    try std.testing.expectEqual(@as(u64, 7), h.rows[c]);
+    try std.testing.expectEqual(@as(u64, 1), h.compared[c]);
+    try std.testing.expectEqual(@as(u64, 3), h.compared_rows[c]);
+    try std.testing.expectEqual(@as(u64, 1), h.fell_back[c]);
+    var buf: [HeadStats.check_text_max]u8 = undefined;
+    try std.testing.expectEqualStrings("dsv41: head_argmax=check: argmax_rounds=2 argmax_compared=2 argmax_compared_rows=7 argmax_fell_back=0 candidate_rounds=2 candidate_compared=1 candidate_compared_rows=3 candidate_fell_back=1 full_rounds=1 full_rows=2", try h.checkText(&buf));
+}
+
+test "head stats never count a candidate round that fell back to the full gather as compared" {
+    // the review's counterexample: a greedy check round, then sampled check rounds that all fell back (none compared)
+    var h: HeadStats = .{};
+    _ = h.count(.check, 3, false, 3);
+    _ = h.count(.check_candidates, 3, true, 0);
+    _ = h.count(.check_candidates, 5, true, 0);
+    const c = @intFromEnum(round.HeadMode.check_candidates);
+    try std.testing.expectEqual(@as(u64, 2), h.rounds[c]);
+    try std.testing.expectEqual(@as(u64, 0), h.compared[c]);
+    try std.testing.expectEqual(@as(u64, 0), h.compared_rows[c]);
+    try std.testing.expectEqual(@as(u64, 2), h.fell_back[c]);
+    var buf: [HeadStats.check_text_max]u8 = undefined;
+    const text = try h.checkText(&buf);
+    try std.testing.expect(std.mem.indexOf(u8, text, " candidate_compared=0 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, " candidate_fell_back=2 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, " argmax_compared=1 ") != null);
+}
+
+test "head stats check text fits every counter at its widest" {
+    var h: HeadStats = .{};
+    h.rounds = @splat(std.math.maxInt(u64));
+    h.rows = @splat(std.math.maxInt(u64));
+    h.compared = @splat(std.math.maxInt(u64));
+    h.compared_rows = @splat(std.math.maxInt(u64));
+    h.fell_back = @splat(std.math.maxInt(u64));
+    var buf: [HeadStats.check_text_max]u8 = undefined;
+    _ = try h.checkText(&buf);
 }
 
 /// The token a sampled round's merged candidate row draws: the candidates are already in sampling.before order, so
@@ -1509,6 +1568,7 @@ pub const Lanes = struct {
             p.rows += rows.ids.len;
         };
         const V = m.vocab;
+        var cand_compared: usize = 0; // check_candidates: the rows checkCandidateRow compared against the full path
         for (windows, out, 0..) |w, *o, k| {
             const row0 = self.built.wins[k].row;
             const l = self.streams.getPtr(w.stream).?;
@@ -1519,6 +1579,7 @@ pub const Lanes = struct {
                 l.grammar_ns += m.now() - g0;
             } else for (0..w.rows()) |r| {
                 if (use_cand) {
+                    if (check_cand) cand_compared += 1;
                     o.sampled[r] = if (check_cand)
                         @intCast(try checkCandidateRow(cand, R, row0 + r, world, half, want, logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling))
                     else
@@ -1547,7 +1608,13 @@ pub const Lanes = struct {
             }
             l.round += 1;
         }
-        self.head_stats.note(actual, R, m.headFellBack());
+        // an argmax check round compared every row in verify (checkHeadArgmax); a fallback round compared none
+        const compared: usize = switch (actual) {
+            .check => if (m.headFellBack()) 0 else R,
+            .check_candidates => cand_compared,
+            else => 0,
+        };
+        self.head_stats.note(actual, R, m.headFellBack(), compared);
     }
 
     /// A constrained window's draws: row r among the tokens the grammar allows after the reply and the window's rows
