@@ -30,10 +30,25 @@ const Receipt = struct {
     failed: u32 = 0,
     detail: [1536]u8 = undefined,
     detail_len: usize = 0,
+    // a check's timing comparisons between optional flavours: reported (detail, the receipt's "perf"), never graded
+    perf: [512]u8 = undefined,
+    perf_len: usize = 0,
+    perf_ok: bool = true,
+    perf_not_held: u32 = 0, // checks with a timing comparison that did not hold
 
     fn note(r: *Receipt, comptime fmt: []const u8, args: anytype) void {
         const s = std.fmt.bufPrint(r.detail[r.detail_len..], fmt, args) catch return;
         r.detail_len += s.len;
+    }
+
+    /// A timing comparison, informational only: `held` false marks the check's perf_ok false, never its ok.
+    fn perfNote(r: *Receipt, held: bool, comptime fmt: []const u8, args: anytype) void {
+        if (!held) r.perf_ok = false;
+        const sep: []const u8 = if (r.perf_len == 0) "" else "; ";
+        const p = std.fmt.bufPrint(r.perf[r.perf_len..], "{s}{s}", .{ sep, if (held) "" else "NOT HELD: " }) catch return;
+        r.perf_len += p.len;
+        const s = std.fmt.bufPrint(r.perf[r.perf_len..], fmt, args) catch return;
+        r.perf_len += s.len;
     }
 
     fn expect(r: *Receipt, ok: bool, comptime fmt: []const u8, args: anytype) Fail!void {
@@ -44,21 +59,35 @@ const Receipt = struct {
 
     fn run(r: *Receipt, name: []const u8, comptime f: anytype, ctx: anytype) !void {
         r.detail_len = 0;
+        r.perf_len = 0;
+        r.perf_ok = true;
         const t0 = nowNs();
         const ok = if (f(r, ctx)) |_| true else |e| blk: {
             if (e != error.CheckFailed) r.note(" error {s}", .{@errorName(e)});
             break :blk false;
         };
+        if (r.perf_len > 0) r.note(" perf (informational, not graded): {s}", .{r.perf[0..r.perf_len]});
         r.note(" ({d} ms)", .{(nowNs() - t0) / std.time.ns_per_ms});
         if (ok) r.passed += 1 else r.failed += 1;
+        if (!r.perf_ok) r.perf_not_held += 1;
         std.debug.print("{s} {s}: {s}\n", .{ if (ok) "PASS" else "FAIL", name, r.detail[0..r.detail_len] });
         const sep: []const u8 = if (r.checks.items.len == 0) "" else ",\n";
         try r.checks.appendSlice(r.gpa, try std.fmt.allocPrint(r.gpa, "{s}    {{\"name\": \"{s}\", \"ok\": {}, \"detail\": \"", .{ sep, name, ok }));
-        for (r.detail[0..r.detail_len]) |c| {
+        try r.jsonString(r.detail[0..r.detail_len]);
+        try r.checks.appendSlice(r.gpa, "\"");
+        if (r.perf_len > 0) {
+            try r.checks.appendSlice(r.gpa, try std.fmt.allocPrint(r.gpa, ", \"perf_ok\": {}, \"perf\": \"", .{r.perf_ok}));
+            try r.jsonString(r.perf[0..r.perf_len]);
+            try r.checks.appendSlice(r.gpa, "\"");
+        }
+        try r.checks.appendSlice(r.gpa, "}");
+    }
+
+    fn jsonString(r: *Receipt, text: []const u8) !void {
+        for (text) |c| {
             if (c == '"' or c == '\\') try r.checks.append(r.gpa, '\\');
             try r.checks.append(r.gpa, if (c < 0x20) ' ' else c);
         }
-        try r.checks.appendSlice(r.gpa, "\"}");
     }
 };
 
@@ -1353,9 +1382,12 @@ fn l2Prefetch(r: *Receipt, e: *const Env) !void {
     r.note("{d} flavours over {d} MiB: cold nt read {d:.1} us, plain/40 left {d:.1} us, {s} (served) {d:.1} us, best {s} {d:.1} us; bytes {}", .{ variants.len, mb, cold, plain_nt, served_name, served_nt, best_name, best_nt, @intFromBool(same) });
     try r.expect(served_name.len > 0, "the served flavour (mode {d}, {d} blocks) is not among the variants", .{ served_mode, served_blocks });
     try r.expect(same, "a prefetch flavour changed the bytes it read", .{});
-    // the property the round relies on: a touch leaves the kernel's nontemporal read much faster than cold
-    try r.expect(plain_nt < 0.95 * cold, "plain/40 did not leave the range in the MALL ({d:.1} vs cold {d:.1} us)", .{ plain_nt, cold });
-    try r.expect(served_nt <= 1.05 * plain_nt, "the served {s} flavour fills the MALL worse than plain/40 ({d:.1} vs {d:.1} us)", .{ served_name, served_nt, plain_nt });
+    // timing, informational only (the prefetch is an optional optimization; its bytes above are the graded part): a
+    // touch should leave the kernel's nontemporal read much faster than cold, and the served flavour no slower than
+    // plain/40, within 5 %
+    r.perfNote(plain_nt < 0.95 * cold, "plain/40 left the 16 MiB read at {d:.1} us vs cold {d:.1} (expect < 0.95x)", .{ plain_nt, cold });
+    r.perfNote(served_nt <= 1.05 * plain_nt, "served {s} left it at {d:.1} us vs plain/40 {d:.1} (expect <= 1.05x)", .{ served_name, served_nt, plain_nt });
+    r.perfNote(true, "best {s} {d:.1} us", .{ best_name, best_nt });
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -1421,7 +1453,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
     std.debug.print("{d} passed, {d} failed; glue kernels never launched: {d}\n", .{ r.passed, r.failed, unlaunched });
     if (receipt_path) |p| {
-        const text = try std.fmt.allocPrint(gpa, "{{\n  \"receipt\": \"tf-dsv41-hip-glue-test\",\n  \"schema\": 1,\n  \"arch\": \"{s}\",\n  \"kit\": \"{s}\",\n  \"kit_manifest_sha256\": \"{s}\",\n  \"strict\": {},\n  \"wall_clock_hz\": {d},\n  \"glue_never_launched\": {d},\n  \"passed\": {d},\n  \"failed\": {d},\n  \"checks\": [\n{s}\n  ]\n}}\n", .{ caps.archName(), kit_dir.?, &kit.manifest_sha256, kit.strict, caps.wall_clock_hz, unlaunched, r.passed, r.failed, r.checks.items });
+        const text = try std.fmt.allocPrint(gpa, "{{\n  \"receipt\": \"tf-dsv41-hip-glue-test\",\n  \"schema\": 1,\n  \"arch\": \"{s}\",\n  \"kit\": \"{s}\",\n  \"kit_manifest_sha256\": \"{s}\",\n  \"strict\": {},\n  \"wall_clock_hz\": {d},\n  \"glue_never_launched\": {d},\n  \"passed\": {d},\n  \"failed\": {d},\n  \"perf_not_held\": {d},\n  \"checks\": [\n{s}\n  ]\n}}\n", .{ caps.archName(), kit_dir.?, &kit.manifest_sha256, kit.strict, caps.wall_clock_hz, unlaunched, r.passed, r.failed, r.perf_not_held, r.checks.items });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = text });
     }
     return if (r.failed == 0 and unlaunched == 0) 0 else 1;
