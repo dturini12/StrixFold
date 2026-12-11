@@ -1288,8 +1288,8 @@ fn l2Prefetch(r: *Receipt, e: *const Env) !void {
         .{ .mode = 0, .blocks = 8, .name = "plain/8" },  // fewer blocks: fewer of the 40 CUs held
         .{ .mode = 1, .blocks = 40, .name = "dlc/40" }, // raw buffer loads, DLC policy only
         .{ .mode = 1, .blocks = 8, .name = "dlc/8" },
-        .{ .mode = 2, .blocks = 40, .name = "line/40" }, // one 16-byte touch a 128-byte line: the served flavour
-        .{ .mode = 2, .blocks = 8, .name = "line/8" },   // and the served grid
+        .{ .mode = 2, .blocks = 40, .name = "line/40" }, // one 16-byte touch a 128-byte line
+        .{ .mode = 2, .blocks = 8, .name = "line/8" },   // and the grid an explicit line gets
         .{ .mode = 3, .blocks = 40, .name = "line_dlc/40" },
         .{ .mode = 3, .blocks = 8, .name = "line_dlc/8" },
         .{ .mode = 4, .blocks = 40, .name = "line256/40" }, // one a 256-byte pair of lines
@@ -1300,8 +1300,12 @@ fn l2Prefetch(r: *Receipt, e: *const Env) !void {
         .{ .mode = 8, .blocks = 40, .name = "glc/40" },
         .{ .mode = 9, .blocks = 40, .name = "nt/40" }, // the decode kernels' flavour: cold after itself
     };
+    // the served flavour and grid: what the engine runs with TF_DS_L2_PREFETCH_MODE / _BLOCKS unset
+    const served_mode = dsv41.round.Round.prefetch_default_mode;
+    const served_blocks = dsv41.round.Round.prefetchDefaultBlocks(served_mode);
+    var served_name: []const u8 = "";
     var plain_nt: f64 = 0;
-    var line_nt: f64 = 0;
+    var served_nt: f64 = 0;
     var best_name: []const u8 = "";
     var best_nt: f64 = 1e9;
     var table = std.ArrayList(u8).empty;
@@ -1319,7 +1323,10 @@ fn l2Prefetch(r: *Receipt, e: *const Env) !void {
         }
         try table.print(e.gpa, " {s} {d:.1}/{d:.1}", .{ v.name, tp, tnt });
         if (v.mode == 0 and v.blocks == 40) plain_nt = tnt;
-        if (v.mode == 2 and v.blocks == 8) line_nt = tnt;
+        if (v.mode == served_mode and v.blocks == served_blocks) {
+            served_nt = tnt;
+            served_name = v.name;
+        }
         if (tnt < best_nt) {
             best_nt = tnt;
             best_name = v.name;
@@ -1343,11 +1350,12 @@ fn l2Prefetch(r: *Receipt, e: *const Env) !void {
     defer e.gpa.free(out);
     try download(e, target, 0, out);
     const same = std.mem.eql(u32, pat, out);
-    r.note("{d} flavours over {d} MiB: cold nt read {d:.1} us, plain/40 left {d:.1} us, line/8 (served) {d:.1} us, best {s} {d:.1} us; bytes {}", .{ variants.len, mb, cold, plain_nt, line_nt, best_name, best_nt, @intFromBool(same) });
+    r.note("{d} flavours over {d} MiB: cold nt read {d:.1} us, plain/40 left {d:.1} us, {s} (served) {d:.1} us, best {s} {d:.1} us; bytes {}", .{ variants.len, mb, cold, plain_nt, served_name, served_nt, best_name, best_nt, @intFromBool(same) });
+    try r.expect(served_name.len > 0, "the served flavour (mode {d}, {d} blocks) is not among the variants", .{ served_mode, served_blocks });
     try r.expect(same, "a prefetch flavour changed the bytes it read", .{});
     // the property the round relies on: a touch leaves the kernel's nontemporal read much faster than cold
     try r.expect(plain_nt < 0.95 * cold, "plain/40 did not leave the range in the MALL ({d:.1} vs cold {d:.1} us)", .{ plain_nt, cold });
-    try r.expect(line_nt <= 1.05 * plain_nt, "the served line/8 flavour fills the MALL worse than plain/40 ({d:.1} vs {d:.1} us)", .{ line_nt, plain_nt });
+    try r.expect(served_nt <= 1.05 * plain_nt, "the served {s} flavour fills the MALL worse than plain/40 ({d:.1} vs {d:.1} us)", .{ served_name, served_nt, plain_nt });
 }
 
 pub fn main(init: std.process.Init) !u8 {

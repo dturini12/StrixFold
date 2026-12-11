@@ -99,7 +99,7 @@ serve_load() {
   [ "$HC_INLINE" = 0 ] || [ "$HC_SIDE" = 0 ] || die "HC_INLINE=1 leaves the mixes no side work: HC_SIDE must be 0"
   HEAD_ARGMAX=${HEAD_ARGMAX:-}
   case "$HEAD_ARGMAX" in ""|0|1|check) ;; *) die "HEAD_ARGMAX must be empty, 0, 1, or check, not $HEAD_ARGMAX";; esac
-  # the L2 prefetch's touch flavour and grid (TF_DS_L2_PREFETCH_MODE / _BLOCKS; empty: the engine's defaults)
+  # the L2 prefetch's touch flavour and grid (TF_DS_L2_PREFETCH_MODE / _BLOCKS; empty: the engine's plain/40)
   L2_PREFETCH_MODE=${L2_PREFETCH_MODE:-} L2_PREFETCH_BLOCKS=${L2_PREFETCH_BLOCKS:-}
   case "$L2_PREFETCH_MODE" in
     ""|plain|dlc|line|line_dlc|line256|line256_dlc|slc|glc_slc|glc|nt) ;;

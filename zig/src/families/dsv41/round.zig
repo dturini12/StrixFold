@@ -360,7 +360,7 @@ pub const Round = struct {
     pf_join: ?gpu.Event = null,
     pf_out: bool = false,
     pf_pending: ?ops_mod.Prefetch = null, // a gather site's prefetch waiting for its gather's stage (gatherPf)
-    pf_mode: c_int = 0, // the touch flavour of the prefetch kernel (exl3.hip; TF_DS_L2_PREFETCH_MODE: default line)
+    pf_mode: c_int = 0, // the touch flavour of the prefetch kernel (exl3.hip; TF_DS_L2_PREFETCH_MODE: default plain)
     pf_blocks: u32 = 40, // its launch's blocks (TF_DS_L2_PREFETCH_BLOCKS: default 8 for the line flavours, else 40)
     timer: ?*PhaseTimer = null, // eager rounds' GPU time by phase (a profile)
     // a profile's GPU clocks a round (Model.useClock): at the forward's start, then before and after each stretch
@@ -591,23 +591,29 @@ pub const Round = struct {
         rd.pf_blocks = prefetchBlocksFromEnv(rd.pf_mode);
     }
 
+    /// The touch flavour an unset TF_DS_L2_PREFETCH_MODE serves: plain, the every-16-bytes read. On the pair's gfx1151
+    /// the glue test's line/8 left the 16 MiB nontemporal read slower than plain/40 (34.6 vs 31.7 us, 37.3 vs 28.9 us).
+    pub const prefetch_default_mode: c_int = 0;
+
+    /// The blocks an unset TF_DS_L2_PREFETCH_BLOCKS gives `mode`: 8 for the line flavours (line/8 keeps the 230 GB/s
+    /// pace with 8 of the 40 CUs held), 40 for the byte flavours, their shape. The served default: plain/40.
+    pub fn prefetchDefaultBlocks(mode: c_int) u32 {
+        return if (mode == 2 or mode == 3 or mode == 4 or mode == 5) 8 else 40;
+    }
+
     /// TF_DS_L2_PREFETCH_MODE: the prefetch kernel's touch flavour, by name or number (exl3.hip: plain, dlc, line,
-    /// line_dlc, line256, line256_dlc, slc, glc_slc, glc, nt). Only cache state changes. Default line: the glue test
-    /// (l2_prefetch) measures one 16-byte touch a 128-byte line filling the MALL exactly as the old every-16-bytes read
-    /// does (a nontemporal read of 16 MiB after it 30.1 vs 30.2 us) with an eighth of the load instructions.
+    /// line_dlc, line256, line256_dlc, slc, glc_slc, glc, nt); unset, prefetch_default_mode. Only cache state changes.
     fn prefetchModeFromEnv() c_int {
-        const v = std.c.getenv("TF_DS_L2_PREFETCH_MODE") orelse return 2;
+        const v = std.c.getenv("TF_DS_L2_PREFETCH_MODE") orelse return prefetch_default_mode;
         const s = std.mem.span(v);
         const names = [_][]const u8{ "plain", "dlc", "line", "line_dlc", "line256", "line256_dlc", "slc", "glc_slc", "glc", "nt" };
         for (names, 0..) |n, i| if (std.ascii.eqlIgnoreCase(s, n)) return @intCast(i);
-        return std.fmt.parseInt(c_int, s, 10) catch 2;
+        return std.fmt.parseInt(c_int, s, 10) catch prefetch_default_mode;
     }
 
-    /// TF_DS_L2_PREFETCH_BLOCKS: the launch's blocks. Unset, a line flavour takes 8 — the test's `line/8` touch runs at
-    /// the 230 GB/s pace with 8 of the 40 CUs held (the old byte read needs 40) — and the byte flavours 40, their shape.
+    /// TF_DS_L2_PREFETCH_BLOCKS: the launch's blocks, 1..64; unset, prefetchDefaultBlocks.
     fn prefetchBlocksFromEnv(mode: c_int) u32 {
-        const line = mode == 2 or mode == 3 or mode == 4 or mode == 5;
-        const v = std.c.getenv("TF_DS_L2_PREFETCH_BLOCKS") orelse return if (line) 8 else 40;
+        const v = std.c.getenv("TF_DS_L2_PREFETCH_BLOCKS") orelse return prefetchDefaultBlocks(mode);
         const n = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 40;
         return @min(@max(n, 1), 64);
     }
@@ -1689,6 +1695,13 @@ test "candidate merge at a rounded-up want: the first top_k (value, id) pairs ar
         }
     }
     try std.testing.expect(rungs[0] and rungs[1] and rungs[2]); // every rung reached from a smaller want
+}
+
+test "the L2 prefetch serves plain/40 unless TF_DS_L2_PREFETCH_MODE / _BLOCKS say otherwise; an explicit line gets 8" {
+    try std.testing.expectEqual(@as(c_int, 0), Round.prefetch_default_mode); // plain
+    try std.testing.expectEqual(@as(u32, 40), Round.prefetchDefaultBlocks(Round.prefetch_default_mode));
+    try std.testing.expectEqual(@as(u32, 8), Round.prefetchDefaultBlocks(2)); // line
+    try std.testing.expectEqual(@as(u32, 40), Round.prefetchDefaultBlocks(1)); // dlc
 }
 
 test "a gather site's deferred prefetch must meet its gather before the stretch joins" {

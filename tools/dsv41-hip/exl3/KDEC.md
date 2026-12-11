@@ -278,7 +278,9 @@ weights, router and shared expert are known; the served build's CUDA path forks 
   in 30.0 vs 30.2 us) with an eighth of the load instructions, and 8 blocks (8 of the 40 CUs held ~86 us instead of all 40
   ~114 us) keep up with the pace. DLC-only reads, the flavour gufo #1431 streams its expert weights with, are the wrong
   tool for the touch itself: they do not allocate. `TF_DS_L2_PREFETCH_MODE` / `TF_DS_L2_PREFETCH_BLOCKS` select the
-  flavour and grid (plain = the old read); the served default is `line` with 8 blocks.
+  flavour and grid (plain = the old read). The served default is `plain` with 40 blocks again since 2026-12-11: on the
+  pair's gfx1151 the glue test's line/8 left the 16 MiB nontemporal read slower than plain/40 (34.6 vs 31.7 us on
+  rank 0, 37.3 vs 28.9 us on rank 1); `line` stays an explicit choice (8 blocks unless L2_PREFETCH_BLOCKS says).
 - Budget: `prefetch_budget` (the after-wo_b site) is 20 MiB since 2026-12-08 — hc_ffn 2.0 + router 3.9 + shared
   expert 13.3 = 19.2 MB; the old 16 MiB cut ~3 MB of the shared expert's down projection, the only range the caps
   clipped (the wide sites' ranges total 23-24 MB and fit their 24 MiB).
