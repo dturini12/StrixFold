@@ -423,6 +423,51 @@ test "a round's readback follows its effective head mode: HEAD_ARGMAX=0 reads a 
     try std.testing.expectEqual(round.HeadMode.candidates, model.effectiveHeadFor(.on, .candidates));
 }
 
+/// Rank 0's decode rounds by the head mode they ran (Model.headMode), their rows, and the candidate rounds that fell
+/// back to the full gather. A mode's first round logs one line; under TF_DS_HEAD_ARGMAX=check every reply's end logs
+/// the totals, each a round whose check passed (a mismatch fails the round before it is counted).
+const HeadStats = struct {
+    rounds: [modes]u64 = @splat(0),
+    rows: [modes]u64 = @splat(0),
+    fell_back: u64 = 0,
+    seen: [modes]bool = @splat(false),
+
+    const modes = @intFromEnum(round.HeadMode.check_candidates) + 1;
+
+    fn note(h: *HeadStats, mode: round.HeadMode, rows: usize, fell_back: bool) void {
+        const i = @intFromEnum(mode);
+        h.rounds[i] += 1;
+        h.rows[i] += rows;
+        if (fell_back) {
+            h.fell_back += 1;
+            std.log.info("dsv41: head_argmax: a {s} round of {d} rows fell back to the full gather (a NaN among rank 0's first candidates)", .{ @tagName(mode), rows });
+        }
+        if (mode == .full or h.seen[i]) return;
+        h.seen[i] = true;
+        std.log.info("dsv41: head_argmax: the first {s} round ran ({d} rows)", .{ @tagName(mode), rows });
+    }
+
+    fn checkLine(h: *const HeadStats) void {
+        const c = @intFromEnum(round.HeadMode.check);
+        const cc = @intFromEnum(round.HeadMode.check_candidates);
+        const f = @intFromEnum(round.HeadMode.full);
+        std.log.info("dsv41: head_argmax=check: {d} argmax rounds ({d} rows) and {d} candidate rounds ({d} rows) matched the full path, {d} fell back to the full gather; {d} full rounds ({d} rows)", .{ h.rounds[c], h.rows[c], h.rounds[cc], h.rows[cc], h.fell_back, h.rounds[f], h.rows[f] });
+    }
+};
+
+test "head stats count the rounds by the mode they ran, the fallbacks apart" {
+    var h: HeadStats = .{};
+    h.note(.check, 6, false);
+    h.note(.check, 1, false);
+    h.note(.check_candidates, 4, true);
+    h.note(.full, 2, false);
+    try std.testing.expectEqual(@as(u64, 2), h.rounds[@intFromEnum(round.HeadMode.check)]);
+    try std.testing.expectEqual(@as(u64, 7), h.rows[@intFromEnum(round.HeadMode.check)]);
+    try std.testing.expectEqual(@as(u64, 1), h.rounds[@intFromEnum(round.HeadMode.check_candidates)]);
+    try std.testing.expectEqual(@as(u64, 1), h.fell_back);
+    try std.testing.expect(h.seen[@intFromEnum(round.HeadMode.check)] and !h.seen[@intFromEnum(round.HeadMode.full)]);
+}
+
 /// The token a sampled round's merged candidate row draws: the candidates are already in sampling.before order, so
 /// this is sampleRow's draw over exactly the values and global ids it would have read (a greedy row takes the first).
 fn drawCandidate(recv: []const u8, rows: usize, r: usize, world: usize, half: usize, want: usize, position: u64, s: ?lanes.Sampling) !u32 {
@@ -860,6 +905,7 @@ pub const Lanes = struct {
     fill: ?Fill = null, // the prompt pass in progress across prefill_slice calls (one at a time)
     held: ?Fill = null, // the paused pass a cut-in set aside, the pass in progress again when the cut-in ends
     fill_images: bool = false, // rank 0, TF_DS_FILL_IMAGES=1: a pass with images reads in slices too (false: whole)
+    head_stats: HeadStats = .{}, // rank 0: the decode rounds by the head mode they ran (TF_DS_HEAD_ARGMAX)
 
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
@@ -1501,6 +1547,7 @@ pub const Lanes = struct {
             }
             l.round += 1;
         }
+        self.head_stats.note(actual, R, m.headFellBack());
     }
 
     /// A constrained window's draws: row r among the tokens the grammar allows after the reply and the window's rows
@@ -2010,6 +2057,7 @@ pub const Lanes = struct {
         self.used[kv.value.slot] = false;
         s.telemetry_len = kv.value.tel.write(if (self.m.graphs) |*g| g else null, &s.telemetry_buf);
         noteColl(self.m, self.step, 0, "reply end");
+        if (self.m.head_argmax == .check) self.head_stats.checkLine();
         if (kv.value.grammar) |c| {
             const l = kv.value;
             std.log.info("structured reply: {d} rows drawn under its grammar, {d:.1} us a row on the host ({d} token checks, {d} full masks)", .{ l.grammar_rows, @as(f64, @floatFromInt(l.grammar_ns)) / 1e3 / @as(f64, @floatFromInt(@max(l.grammar_rows, 1))), c.checks, c.masks });
