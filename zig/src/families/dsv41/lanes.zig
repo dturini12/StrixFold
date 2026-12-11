@@ -1409,6 +1409,9 @@ pub const Lanes = struct {
         // samples; anything that reads the full logits keeps the full gather. Rank 1 takes the same mode and `want`
         // from the frame.
         const head: round.HeadMode = if (full) .full else if (greedy) .argmax else .candidates;
+        // a candidate round's want rounded up to 28, 48 or 64 (exact: the first top_k merged are the same), so the head
+        // stretch's want-keyed captures stay three a (rows, bucket)
+        if (head == .candidates) want = round.candWant(want);
         if (try self.begin(.verify)) {
             try self.wire.int(gpa, u32, @intCast(windows.len));
             try self.wire.int(gpa, u8, @intFromEnum(head));

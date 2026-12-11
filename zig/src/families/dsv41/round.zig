@@ -215,6 +215,28 @@ pub fn mergeCandidates(recv: []const u8, rows: usize, r: usize, world: usize, ha
     return n;
 }
 
+/// The wants a candidate round's halves send (lanes rounds the round's largest top_k + sampling.margin up to one):
+/// top_k 20 (the default), TOP_K_MAX 40, and the sampler's cap. Rounding up is exact (the merged list's first top_k
+/// are the same) and bounds the head stretch's want-keyed captures to three.
+pub const cand_wants = [_]u8{ 28, 48, sampling.max_candidates };
+comptime {
+    std.debug.assert(cand_wants[0] == 20 + sampling.margin and cand_wants[cand_wants.len - 1] == sampling.max_candidates);
+}
+
+/// The smallest rung of cand_wants at least `need` (the last past it: lanes keeps such rounds on the full path).
+pub fn candWant(need: usize) u8 {
+    for (cand_wants) |w| if (need <= w) return w;
+    return cand_wants[cand_wants.len - 1];
+}
+
+/// A stretch's capture key. Only the stretch that ends in the head (`last`) reads the round's head mode and want, so
+/// only it is keyed by them; a probe or the 2D split (`full_only`) always gathers the full logits (head 0).
+pub fn graphKey(rows: usize, bucket: u64, sn: u32, last: bool, full_only: bool, head: HeadMode, want: u8) Graphs.Key {
+    const h: u8 = if (!last or full_only) 0 else @intFromEnum(head);
+    const cand = h == @intFromEnum(HeadMode.candidates) or h == @intFromEnum(HeadMode.check_candidates);
+    return .{ .rows = @intCast(rows), .bucket = bucket, .stretch = sn, .head = h, .want = if (cand) want else 0 };
+}
+
 /// The index tensors rounds.py's _ix makes from a round's inputs, by row (int64 [R] each, gi [R, 2]).
 const Glue = enum(u8) { wslot, wbase, cbase1, ctarget1, gpos1, vis1, cbase2, ctarget2, gpos2, vis2, rslot, gi };
 const glue_n = @as(usize, @backingInt(Glue.gi)) + 2; // gi (the last) takes two
@@ -1233,12 +1255,10 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
         }
         try rd.clock(e, Round.clock_wait);
         if (graphs != null and !eager) {
-            // a round that needs the full logits and one that takes the halves' argmax gather different bytes: their
-            // stretches are different graphs (the key), never one replayed for the other
-            const head: u8 = if (probe != null or two2d(e) != null) 0 else @intFromEnum(rd.head);
-            // a candidate round's kernel launch carries `want`, so its captures are keyed by it too
-            const want: u8 = if (head == @intFromEnum(HeadMode.candidates) or head == @intFromEnum(HeadMode.check_candidates)) rd.want else 0;
-            try graphs.?.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .head = head, .want = want }, e, rd, ch, cs, rings, &cy, li, end);
+            // a round that needs the full logits and one that takes the halves' argmax or candidates gather different
+            // bytes in the head's stretch: that stretch's graphs are keyed by the mode (and want), the others are not
+            const key = graphKey(R, rd.bucket, sn, end == w.layers.len, probe != null or two2d(e) != null, rd.head, rd.want);
+            try graphs.?.run(key, e, rd, ch, cs, rings, &cy, li, end);
         } else {
             try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
             if (graphs) |g| g.eager += 1;
@@ -1592,6 +1612,75 @@ test "candidate merge: the per-half top lists' union is topCandidates' first wan
             const s: sampling.Sampling = .{ .seed = 0xabc + top_k, .temperature = 0.6, .top_k = top_k, .top_p = 0.95 };
             const pos: u64 = 400 + 3 * r;
             try std.testing.expectEqual(try sampling.sampleRow(&x[r], pos, s), sampling.chooseCandidates(values[0..n], ids[0..n], pos, s));
+        }
+    }
+}
+
+test "candidate wants round up to 28, 48 or 64" {
+    for (0..65) |need| {
+        const w = candWant(need);
+        const want: u8 = if (need <= 28) 28 else if (need <= 48) 48 else 64;
+        try std.testing.expectEqual(want, w);
+    }
+    try std.testing.expectEqual(@as(u8, 64), candWant(200));
+}
+
+test "only the head's stretch is keyed by the head mode and want; a probe or the 2D split keeps the full key" {
+    const modes = [_]HeadMode{ .full, .argmax, .check, .candidates, .check_candidates };
+    for (modes) |hm| {
+        const k = graphKey(6, 4096, 0, false, false, hm, 28); // an earlier stretch: one capture for every mode
+        try std.testing.expectEqual(Graphs.Key{ .rows = 6, .bucket = 4096, .stretch = 0 }, k);
+        const p = graphKey(6, 4096, 2, true, true, hm, 28); // a probe / the 2D split
+        try std.testing.expectEqual(Graphs.Key{ .rows = 6, .bucket = 4096, .stretch = 2 }, p);
+    }
+    try std.testing.expectEqual(Graphs.Key{ .rows = 6, .bucket = 4096, .stretch = 2, .head = 3, .want = 28 }, graphKey(6, 4096, 2, true, false, .candidates, 28));
+    try std.testing.expectEqual(Graphs.Key{ .rows = 6, .bucket = 4096, .stretch = 2, .head = 4, .want = 48 }, graphKey(6, 4096, 2, true, false, .check_candidates, 48));
+    try std.testing.expectEqual(Graphs.Key{ .rows = 6, .bucket = 4096, .stretch = 2, .head = 1 }, graphKey(6, 4096, 2, true, false, .argmax, 28));
+    try std.testing.expectEqual(Graphs.Key{ .rows = 6, .bucket = 4096, .stretch = 2 }, graphKey(6, 4096, 2, true, false, .full, 28));
+}
+
+test "candidate merge at a rounded-up want: the first top_k (value, id) pairs are those at the exact want" {
+    const half = 211;
+    const world = 2;
+    const vocab = world * half;
+    const rows = 6;
+    var x: [rows][vocab]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(20261211);
+    for (&x) |*row| {
+        for (row) |*v| v.* = @floatFromInt(rng.random().intRangeAtMost(i32, -12, 12)); // many ties
+    }
+    for (0..rows) |r| {
+        for ([_]usize{ 1, 5, 20 }) |top_k| {
+            const need = top_k + sampling.margin;
+            const rounded = candWant(need);
+            var recv: [world * rows * cand_stride]u8 = @splat(0);
+            for (0..world) |rank| {
+                var cv: [sampling.max_candidates]f32 = undefined;
+                var ci: [sampling.max_candidates]i64 = undefined;
+                const n = sampling.topCandidates(x[r][rank * half ..][0..half], cand_slots, &cv, &ci);
+                const base = (rank * rows + r) * cand_stride;
+                for (0..cand_slots) |j| {
+                    const off = base + 8 + j * @sizeOf(HeadPair);
+                    const v: f32 = if (j < n) cv[j] else -std.math.inf(f32);
+                    const id: u32 = if (j < n) @intCast(ci[j]) else std.math.maxInt(u32);
+                    std.mem.writeInt(u32, recv[off..][0..4], @bitCast(v), .little);
+                    std.mem.writeInt(u32, recv[off + 4 ..][0..4], id, .little);
+                }
+            }
+            var va: [sampling.max_candidates]f32 = undefined;
+            var ia: [sampling.max_candidates]i64 = undefined;
+            var vb: [sampling.max_candidates]f32 = undefined;
+            var ib: [sampling.max_candidates]i64 = undefined;
+            const na = mergeCandidates(&recv, rows, r, world, half, need, &va, &ia);
+            const nb = mergeCandidates(&recv, rows, r, world, half, rounded, &vb, &ib);
+            try std.testing.expect(na >= top_k and nb >= top_k);
+            for (0..top_k) |j| {
+                try std.testing.expectEqual(ia[j], ib[j]);
+                try std.testing.expectEqual(@as(u32, @bitCast(va[j])), @as(u32, @bitCast(vb[j])));
+            }
+            const s: sampling.Sampling = .{ .seed = 0x5eed + top_k, .temperature = 0.7, .top_k = top_k, .top_p = 0.9 };
+            const pos: u64 = 100 + r;
+            try std.testing.expectEqual(sampling.chooseCandidates(va[0..na], ia[0..na], pos, s), sampling.chooseCandidates(vb[0..nb], ib[0..nb], pos, s));
         }
     }
 }
