@@ -1649,10 +1649,15 @@ test "candidate merge at a rounded-up want: the first top_k (value, id) pairs ar
     for (&x) |*row| {
         for (row) |*v| v.* = @floatFromInt(rng.random().intRangeAtMost(i32, -12, 12)); // many ties
     }
+    // top_k 1/5/20 round up to 28, 21/39 to 48, 41/50 to 64; 40 and 56 land on the 48 and 64 rungs exactly
+    var rungs: [3]bool = @splat(false);
     for (0..rows) |r| {
-        for ([_]usize{ 1, 5, 20 }) |top_k| {
+        for ([_]usize{ 1, 5, 20, 21, 39, 40, 41, 50, 56 }) |top_k| {
             const need = top_k + sampling.margin;
             const rounded = candWant(need);
+            for (cand_wants, &rungs) |w, *seen| {
+                if (rounded == w and need < w) seen.* = true;
+            }
             var recv: [world * rows * cand_stride]u8 = @splat(0);
             for (0..world) |rank| {
                 var cv: [sampling.max_candidates]f32 = undefined;
@@ -1683,6 +1688,7 @@ test "candidate merge at a rounded-up want: the first top_k (value, id) pairs ar
             try std.testing.expectEqual(sampling.chooseCandidates(va[0..na], ia[0..na], pos, s), sampling.chooseCandidates(vb[0..nb], ib[0..nb], pos, s));
         }
     }
+    try std.testing.expect(rungs[0] and rungs[1] and rungs[2]); // every rung reached from a smaller want
 }
 
 test "a gather site's deferred prefetch must meet its gather before the stretch joins" {
