@@ -1540,8 +1540,7 @@ pub const Model = struct {
         if (R > 1) {
             for (0..e.world) |k| try e.ops.copyRows(e.s, m.rd.hg + k * R * hn * 4, hn * 4, m.rd.logits + k * hn * 4, e.world * hn * 4, hn * 4, R);
         }
-        try m.stream.synchronize();
-        try gpu.copyD2H(m.ctx.d, std.mem.sliceAsBytes(m.logits[0 .. R * m.vocab]), m.rd.logitsAddr(R));
+        try readGathered(m.stream, m.coll, m.ctx.d, std.mem.sliceAsBytes(m.logits[0 .. R * m.vocab]), m.rd.logitsAddr(R));
     }
 
     /// TF_DS_HEAD_ARGMAX=check: the halves' merged tokens against argmaxRows on the full logits (both written before
@@ -1790,6 +1789,57 @@ test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and
     // the namespace's directory name (pd.namespaceOf) differs too
     const pd = @import("core").prompt_disk;
     try std.testing.expect(!std.mem.eql(u8, &pd.namespaceOf(id_off), &pd.namespaceOf(id_on)));
+}
+
+/// fullHeadGather's tail: the stream drained, then the collectives checked (the fallback gather that gave up fails
+/// the round here, as verify's own check does), and only then the gathered logits copied to the host.
+fn readGathered(s: gpu.Stream, c: coll.Coll, d: *const gpu.Driver, out: []u8, src: u64) !void {
+    try s.synchronize();
+    try c.check();
+    try gpu.copyD2H(d, out, src);
+}
+
+test "a candidate round's fallback gather that gave up fails before its logits are read" {
+    if (gpu.backend != .hip) return error.SkipZigTest; // the fake runtime below is HIP's
+    const F = struct {
+        var log: [8]u8 = undefined;
+        var n: usize = 0;
+        var fail: bool = false;
+        var driver: gpu.Driver = undefined;
+        fn sync(_: gpu.abi.Stream) callconv(.c) gpu.abi.Result {
+            log[n] = 'S';
+            n += 1;
+            return 0;
+        }
+        fn copy(_: gpu.abi.Ptr, _: gpu.abi.Ptr, _: usize) callconv(.c) gpu.abi.Result {
+            log[n] = 'C';
+            n += 1;
+            return 0;
+        }
+        fn check(_: *anyopaque) coll.Error!void {
+            log[n] = 'K';
+            n += 1;
+            if (fail) return error.PeerLost;
+        }
+        fn gather(_: *anyopaque, _: gpu.Stream, _: coll.Site, _: u64, _: u64, _: usize) coll.Error!void {}
+        fn abort(_: *anyopaque, _: coll.Reason) void {}
+        fn close(_: *anyopaque) void {}
+    };
+    F.driver.api.hipStreamSynchronize = F.sync;
+    F.driver.api.hipMemcpyDtoH = F.copy;
+    var fk: u8 = 0;
+    const vt: coll.Coll.VTable = .{ .all_gather = F.gather, .abort = F.abort, .close = F.close, .check = F.check };
+    const c: coll.Coll = .{ .ptr = &fk, .vtable = &vt, .rank = 0, .world = 2, .capturable = true };
+    const s: gpu.Stream = .{ .d = &F.driver, .handle = @ptrFromInt(0x10) };
+    var out: [16]u8 = undefined;
+    // the gather held: drained, checked, copied
+    try readGathered(s, c, &F.driver, &out, 0x1000);
+    try std.testing.expectEqualStrings("SKC", F.log[0..F.n]);
+    // it gave up: the collective's error, and no copy of the half-stale logits
+    F.n = 0;
+    F.fail = true;
+    try std.testing.expectError(error.PeerLost, readGathered(s, c, &F.driver, &out, 0x1000));
+    try std.testing.expectEqualStrings("SK", F.log[0..F.n]);
 }
 
 test "TF_DS_HEAD_ARGMAX: unset/1 is the default (stock plan), 0 and check change the handshake's plan" {
