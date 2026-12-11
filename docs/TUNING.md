@@ -35,10 +35,13 @@ settings named here are in `tools/dsv41-hip/serve.conf`.
   tie, a NaN never larger, and 0 when the row's first value is NaN). The head GEMM and every logit are unchanged: the
   round used to all-gather R × 64,640 fp32 (258 KiB a rank at one row, 1.5 MiB at six, 4.1 MiB at sixteen), now it
   sends R × 8 bytes (8, 48, 128 bytes), and the merge lands in the same buffer the greedy path read. A round whose
-  logits something else reads keeps the full gather: a sampled row, a grammar-constrained row, `ROUND_LOGITS_SHA` or
-  `TRACE_ROUNDS=2`, probes. `HEAD_ARGMAX=0` is the old path; `HEAD_ARGMAX=check` runs both and fails the round, with a
-  log line naming the row and the two ids, if the merged token differs from `argmaxRows` on the full logits — the way
-  to prove the new path exact on speed runs, since the SHA gate itself forces the full gather. It changes the
+  logits something else reads keeps the full gather: a grammar-constrained row, `ROUND_LOGITS_SHA` or `TRACE_ROUNDS=2`,
+  probes. A sampled round with top_k 1..56 exchanges each half's top (top_k + 8) candidates, the want rounded up to 28,
+  48 or 64, and draws from the merged list exactly as from the full row; a NaN among rank 0's first candidates falls
+  back to the full gather. `HEAD_ARGMAX=0` is the old path; `HEAD_ARGMAX=check` runs both and fails the round, with a
+  log line naming the row and the two ids, if the merged token or candidate draw differs from the full logits' — the way
+  to prove the new path exact on speed runs, since the SHA gate itself forces the full gather. Under check, rank 0 logs
+  the compared and fell-back rounds at each reply's end. It changes the
   handshake's plan text (`head_argmax=0|check`), so the two ranks must agree and sf-disk keeps the paths' caches apart.
 
 ## TCP retransmits
