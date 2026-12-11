@@ -666,16 +666,17 @@ pub const Model = struct {
             m.amax_buf = null;
         };
         m.amax = try m.amax_buf.?.device();
+        // check mode's reference buffer (null otherwise): freed on any later failure, its device lookup included
+        errdefer if (m.amax_ref_buf) |*b| {
+            b.free();
+            m.amax_ref_buf = null;
+        };
         if (m.head_argmax == .check) {
             m.amax_ref_buf = if (comptime gpu.backend == .hip)
                 try gpu.HostBuffer.allocFlags(d, round.max_rows * 4, .{ .mapped = true, .coherent = true })
             else
                 try gpu.HostBuffer.allocMapped(d, round.max_rows * 4);
             m.amax_ref = try m.amax_ref_buf.?.device();
-            errdefer if (m.amax_ref_buf) |*b| {
-                b.free();
-                m.amax_ref_buf = null;
-            };
         }
         m.ev_head = try gpu.Event.init(d, false);
         errdefer if (m.ev_head) |*ev| {
