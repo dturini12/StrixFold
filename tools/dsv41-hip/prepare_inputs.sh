@@ -16,6 +16,9 @@
 #   TFP_INPUT_PYTHON  a Python with numpy 2.3.5, tokenizers 0.22.1 and torch 2.9.0+cpu (default ~/venvs/tfp-inputs)
 #   TFP_BIN           tf-dsv41-rank-cache and tf-dsv41-check (default this checkout's zig-out/bin: `zig build install`
 #                     with no -Dnvcc builds them host-only)
+#   TFP_INPUT_LOCK    the checkpoint lock (default: TFP_INPUT_TOOLS/source_lock.json, the LibertAI 1017 pack); another
+#                     pack's lock must lie inside the input-tools directory (e.g. locks/nixlab-1214-307f7d7c.json), so the
+#                     tools' pinning covers it and its file manifests
 # It runs itself under a confinement (CPUQuota 800%, cores 8-15/24-31, MemoryHigh 4G / MemoryMax 8G,
 # nice 19, idle I/O) so its page cache cannot push other work out of RAM; as a capped streaming CPU job it does not take
 # /var/tmp/halo-gpu.lock.
@@ -35,7 +38,9 @@ MODEL=$1 ENGRAM=$2 OUT=$3 ROWS=${4:-65536}
 TOOLS=$(input_tools "$HERE")
 PY=${TFP_INPUT_PYTHON:-$HOME/venvs/tfp-inputs/bin/python}
 BIN=${TFP_BIN:-$ROOT/zig-out/bin}
-for x in "$TOOLS/prepare_inputs.py" "$TOOLS/source_lock.json" "$BIN/tf-dsv41-rank-cache" "$BIN/tf-dsv41-check" "$PY"; do
+LOCK=$(realpath -e "${TFP_INPUT_LOCK:-$TOOLS/source_lock.json}") || { echo "missing lock: ${TFP_INPUT_LOCK:-}" >&2; exit 1; }
+case "$LOCK" in "$TOOLS"/*) ;; *) echo "lock $LOCK is not inside the input tools $TOOLS" >&2; exit 1 ;; esac
+for x in "$TOOLS/prepare_inputs.py" "$LOCK" "$BIN/tf-dsv41-rank-cache" "$BIN/tf-dsv41-check" "$PY"; do
   [ -e "$x" ] || { echo "missing: $x" >&2; exit 1; }
 done
 "$PY" - <<'PY'
@@ -49,6 +54,7 @@ mkdir -p "$(dirname "$OUT")"
 REF=$OUT.rope-reference.json  # kept beside the bundle: the bundle itself is exactly what the manifest lists
 "$PY" "$HERE/rope_reference.py" "$TOOLS" "$MODEL/config.json" "$ROWS" "$REF"
 echo "$(date '+%F %T') prepare_inputs.py full mode: $MODEL -> $OUT ($ROWS RoPE rows)"
-"$PY" "$TOOLS/prepare_inputs.py" "$MODEL" "$OUT" --rows "$ROWS" --engram-dir "$ENGRAM" \
+echo "$(date '+%F %T') lock: $LOCK"
+"$PY" "$TOOLS/prepare_inputs.py" "$MODEL" "$OUT" --rows "$ROWS" --engram-dir "$ENGRAM" --lock "$LOCK" \
   --rank-cache-bin "$BIN/tf-dsv41-rank-cache" --check-bin "$BIN/tf-dsv41-check" --rope-reference "$REF"
 echo "$(date '+%F %T') done: $OUT/inputs_manifest.json"

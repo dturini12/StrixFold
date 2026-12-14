@@ -297,7 +297,8 @@ def inventory(model: Path, lock: dict | None, include_plans=True, world=2, verif
     if lock:
         expected = lock["checkpoint"]
         if counts != expected["expected_k2_counts"] or len(tensors) != expected["expected_tensors"]:
-            raise InputError(f"checkpoint inventory does not match pinned 1017 pack: {len(tensors)} tensors, K2 {counts}")
+            raise InputError(f"checkpoint inventory does not match the pinned pack {expected['repository']}@{expected['revision'][:8]}: "
+                             f"{len(tensors)} tensors, K2 {counts} (expected {expected['expected_tensors']}, {expected['expected_k2_counts']})")
     plans = [rank_plan(raw, tensors, r, world) for r in range(world)] if include_plans else []
     authenticated = []
     if verify_content:

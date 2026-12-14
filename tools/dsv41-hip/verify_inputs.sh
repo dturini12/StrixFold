@@ -29,4 +29,4 @@ BIN=${TFP_BIN:-$ROOT/zig-out/bin}
 export PYTHONDONTWRITEBYTECODE=1 CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES=
 exec "$PY" "$HERE/verify_inputs.py" "$BUNDLE" --rank "$RANK" --expect-manifest-sha256 "$MSHA" --model "$MODEL" \
   --engram-dir "$ENGRAM" --check-bin "$BIN/tf-dsv41-check" --tools "$TOOLS" --kit-commit "$TFP_KIT_COMMIT" --pool "$POOL" \
-  --output "${BUNDLE%/}.verify-rank$RANK-$(hostname).json" "$@"
+  --output "${BUNDLE%/}.verify-rank$RANK-$(hostname).json" ${TFP_INPUT_LOCK:+--lock "$TFP_INPUT_LOCK"} "$@"

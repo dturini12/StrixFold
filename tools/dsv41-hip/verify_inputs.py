@@ -140,6 +140,8 @@ def main() -> int:
     ap.add_argument("--pool", type=int, default=8192, help="the --context the rank will serve")
     ap.add_argument("--rope-reference", type=Path,
                     help="default: assets/rope_reference_<rows>.json, else BUNDLE.rope-reference.json")
+    ap.add_argument("--lock", type=Path, default=None,
+                    help="the checkpoint lock (default: --tools/source_lock.json); must lie inside --tools, whose pinning covers it")
     ap.add_argument("--skip-model-auth", action="store_true")
     ap.add_argument("--skip-engram-auth", action="store_true")
     ap.add_argument("--quiet-lock", default=None, help="hold this lock shared per I/O phase (none by default)")
@@ -171,7 +173,12 @@ def main() -> int:
         from inventory_checkpoint import inventory
         from prepare_inputs import run_cpu_tool
         from snapshot_files import load_snapshot, verify_files
-        lock = read_json(a.tools / "source_lock.json")
+        lock_path = (a.lock or a.tools / "source_lock.json").resolve()
+        ok("lock_in_pinned_tools", lock_path.is_relative_to(a.tools.resolve()) and lock_path.is_file(), lock=str(lock_path))
+        lock = read_json(lock_path)
+        report["lock"] = {"path": str(lock_path), "sha256": file_sha256(lock_path),
+                          "checkpoint": {k: lock["checkpoint"][k] for k in ("repository", "revision")},
+                          "original": {k: lock["original"][k] for k in ("repository", "revision")}}
 
         mpath = a.bundle / "inputs_manifest.json"
         msha = file_sha256(mpath)
