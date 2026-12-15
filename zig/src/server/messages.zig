@@ -14,13 +14,12 @@ const roles = [_][]const u8{ "system", "developer", "user", "assistant", "tool" 
 /// written from it, which renders what those rules let through block by block as the encoder does: text parts joined
 /// by a blank line, the ``latest_reminder`` role, ``tool_result`` parts in a user message, an empty conversation (BOS
 /// alone), every system message its own block (leading ones are not merged), null content as the encoder writes it,
-/// call arguments decoded up to twice, and the image placeholder refused in text.
+/// call arguments decoded up to twice, and the image placeholder in text escaped, not refused (``deepseek_image``).
 pub const Dialect = enum { generic, deepseek_v41 };
 
-/// DeepSeek-V4.1's image placeholder (``IMAGE_PLACEHOLDER``): one special token, so text holding it would put an
-/// image token into a text-only prompt.
+/// DeepSeek-V4.1's image placeholder (``IMAGE_PLACEHOLDER``), one special token: message text holding it is escaped
+/// (``escape``) where the encoder refuses it, as a refusal fails every later turn of a chat that quoted it.
 pub const deepseek_image = "<\u{ff5c}deepseek_image\u{ff5c}>";
-pub const deepseek_image_refusal = "message text must not contain the image placeholder <\u{ff5c}deepseek_image\u{ff5c}> (images are content parts, and this server accepts text only)";
 
 /// The dialect a chat template asks for: DeepSeek-V4.1's when it renders that encoder's latest_reminder token and its
 /// DSML invoke tags.
@@ -41,41 +40,60 @@ fn hasImageToken(s: []const u8) bool {
     return std.mem.indexOf(u8, s, deepseek_image) != null;
 }
 
-/// A text part's text: the part's ``text`` string, the image placeholder refused (``_process_image_blocks``).
+/// A text part's text: the part's ``text`` string, the image placeholder escaped (see ``deepseek_image``).
 fn dsv41PartText(cx: *Cx, part: Value) errors.Refused![]const u8 {
     const t = part.get("text") orelse return cx.refuse("a text content part must contain a text string");
     if (t != .string) return cx.refuse("a text content part must contain a text string");
-    if (hasImageToken(t.string)) return cx.refuse(deepseek_image_refusal);
-    return t.string;
+    return try escape(cx, t.string, deepseek_image);
+}
+
+/// `parts[k]` replaced by `v` in `copy`, the parts' copy made on the first replacement.
+fn replacePart(cx: *Cx, copy: *?[]Value, parts: []const Value, k: usize, v: Value) error{OutOfMemory}!void {
+    if (copy.* == null) copy.* = try cx.a.dupe(Value, parts);
+    copy.*.?[k] = v;
 }
 
 /// A ``tool_result`` part of a user message as ``render_message`` reads it: its content text, or a list whose text parts
-/// it joins and whose other parts it shows as ``[Unsupported type]``; images refused (text only), the placeholder
-/// refused in text parts. Its string content is not checked for the placeholder, as the encoder does not check it.
-/// Returns whether its content is null, which the encoder writes as the text None.
-fn dsv41ToolResult(cx: *Cx, part: Value) errors.Refused!bool {
-    const content = part.get("content") orelse return false;
-    if (content == .null) return true;
-    if (content != .array) return false;
-    for (content.array) |inner| {
-        if (inner != .object) return cx.refuse("each content part must be an object");
-        if (isImagePart(inner) or fields.hasMedia(inner)) return cx.refuse(text_only_refusal);
-        const t = inner.get("type");
-        if (t != null and t.? == .string and std.mem.eql(u8, t.?.string, "text")) _ = try dsv41PartText(cx, inner);
+/// it joins and whose other parts it shows as ``[Unsupported type]``; images refused (text only). Returns the part to
+/// render, null for the part itself: the placeholder escaped in its text, a null content the text None (the encoder's).
+fn dsv41ToolResult(cx: *Cx, part: Value) errors.Refused!?Value {
+    const content = part.get("content") orelse return null;
+    switch (content) {
+        .null => return .{ .object = try withField(cx, part.object, "content", .{ .string = "None" }) },
+        .string => |s| {
+            if (!hasImageToken(s)) return null;
+            return .{ .object = try withField(cx, part.object, "content", .{ .string = try escape(cx, s, deepseek_image) }) };
+        },
+        .array => |inner_parts| {
+            var copy: ?[]Value = null;
+            for (inner_parts, 0..) |inner, k| {
+                if (inner != .object) return cx.refuse("each content part must be an object");
+                if (isImagePart(inner) or fields.hasMedia(inner)) return cx.refuse(text_only_refusal);
+                const t = inner.get("type");
+                if (t == null or t.? != .string or !std.mem.eql(u8, t.?.string, "text")) continue;
+                const text = try dsv41PartText(cx, inner);
+                if (hasImageToken(inner.get("text").?.string)) try replacePart(cx, &copy, inner_parts, k, .{ .object = try withField(cx, inner.object, "text", .{ .string = text }) });
+            }
+            const c = copy orelse return null;
+            return .{ .object = try withField(cx, part.object, "content", .{ .array = c }) };
+        },
+        else => return null,
     }
-    return false;
 }
 
-/// One message as ``encode_messages`` takes it on a text-only request. The image placeholder is refused in its content
-/// and reasoning_content text (``_validate_no_image_sp_tokens``) and in text parts. A list of parts becomes its text
+/// One message as ``encode_messages`` takes it on a text-only request, the image placeholder escaped in its content,
+/// reasoning_content, text parts and tool results (``deepseek_image``). A list of parts becomes its text
 /// parts joined by a blank line (``process_image_messages``), except that a user or tool message holding other parts
 /// (tool results, unsupported types) keeps its list for the template, which renders it block by block as
 /// ``render_message`` does; other roles' non-text parts are dropped, as the encoder's join drops them. Null and absent
 /// content as the encoder writes them: a user message's null content is refused (the encoder's join fails on it); a
 /// tool result's null content and a reminder's null or absent content are the text None (``str.format`` of None);
 /// anything else is an empty string.
-fn dsv41Message(cx: *Cx, obj: *json.Object, role: []const u8) errors.Refused!*json.Object {
-    if (obj.get("reasoning_content")) |r| if (r == .string and hasImageToken(r.string)) return cx.refuse(deepseek_image_refusal);
+fn dsv41Message(cx: *Cx, message: *json.Object, role: []const u8) errors.Refused!*json.Object {
+    var obj = message;
+    if (obj.get("reasoning_content")) |r| if (r == .string and hasImageToken(r.string)) {
+        obj = try withField(cx, obj, "reasoning_content", .{ .string = try escape(cx, r.string, deepseek_image) });
+    };
     const reminder = std.mem.eql(u8, role, "latest_reminder");
     const content = obj.get("content") orelse return withField(cx, obj, "content", .{ .string = if (reminder) "None" else "" });
     switch (content) {
@@ -84,35 +102,36 @@ fn dsv41Message(cx: *Cx, obj: *json.Object, role: []const u8) errors.Refused!*js
             return withField(cx, obj, "content", .{ .string = if (reminder or std.mem.eql(u8, role, "tool")) "None" else "" });
         },
         .string => |s| {
-            if (hasImageToken(s)) return cx.refuse(deepseek_image_refusal);
-            return obj;
+            if (!hasImageToken(s)) return obj;
+            return withField(cx, obj, "content", .{ .string = try escape(cx, s, deepseek_image) });
         },
         .array => |parts| {
             const blocks = std.mem.eql(u8, role, "user") or std.mem.eql(u8, role, "tool");
             var text: std.ArrayList(u8) = .empty;
             var texts: usize = 0;
             var keep = false;
-            var null_results: std.ArrayList(usize) = .empty;
+            // a kept list as the template renders it: escaped text parts and tool results (null: unchanged)
+            var copy: ?[]Value = null;
             for (parts, 0..) |part, k| {
                 if (part != .object) return cx.refuse("each content part must be an object");
                 if (isImagePart(part) or fields.hasMedia(part)) return cx.refuse(text_only_refusal);
                 const t = part.get("type") orelse return cx.refuse("each content part must have a type");
                 if (t != .string) return cx.refuse("each content part must have a type");
                 if (std.mem.eql(u8, t.string, "text")) {
+                    const s = try dsv41PartText(cx, part);
                     if (texts > 0) try text.appendSlice(cx.a, "\n\n");
-                    try text.appendSlice(cx.a, try dsv41PartText(cx, part));
+                    try text.appendSlice(cx.a, s);
                     texts += 1;
+                    if (hasImageToken(part.get("text").?.string)) try replacePart(cx, &copy, parts, k, .{ .object = try withField(cx, part.object, "text", .{ .string = s }) });
                 } else if (blocks) {
-                    if (std.mem.eql(u8, role, "user") and std.mem.eql(u8, t.string, "tool_result") and try dsv41ToolResult(cx, part)) try null_results.append(cx.a, k);
+                    // a tool result's null content is the text None to the encoder; the template would write nothing
+                    if (std.mem.eql(u8, role, "user") and std.mem.eql(u8, t.string, "tool_result")) if (try dsv41ToolResult(cx, part)) |v| try replacePart(cx, &copy, parts, k, v);
                     keep = true;
                 }
             }
             if (keep) {
-                if (null_results.items.len == 0) return obj;
-                // a tool result's null content is the text None to the encoder; the template would write nothing
-                const copy = try cx.a.dupe(Value, parts);
-                for (null_results.items) |k| copy[k] = .{ .object = try withField(cx, parts[k].object, "content", .{ .string = "None" }) };
-                return withField(cx, obj, "content", .{ .array = copy });
+                const c = copy orelse return obj;
+                return withField(cx, obj, "content", .{ .array = c });
             }
             return withField(cx, obj, "content", .{ .string = text.items });
         },
@@ -592,22 +611,33 @@ test "U33 content parts joined by a blank line (corpus: user content parts; syst
     try std.testing.expectEqualStrings("a", dropped[1].get("content").?.string);
 }
 
-test "U34 the image placeholder in text is refused (corpus: literal image placeholder in user text; in reasoning_content)" {
+test "U34 the image placeholder in text is escaped to plain text, not refused (corpus: literal image placeholder in user text; in reasoning_content)" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var cx: Cx = .{ .a = arena.allocator() };
-    const cases = [_][]const u8{
-        "[{\"role\": \"system\", \"content\": \"You are a helpful assistant.\"}, {\"role\": \"user\", \"content\": \"see <\u{ff5c}deepseek_image\u{ff5c}> here\"}]",
-        "[{\"role\": \"user\", \"content\": \"Hello\"}, {\"role\": \"assistant\", \"content\": \"a\", \"reasoning_content\": \"r <\u{ff5c}deepseek_image\u{ff5c}>\"}, {\"role\": \"user\", \"content\": \"q\"}]",
-        "[{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"x <\u{ff5c}deepseek_image\u{ff5c}>\"}]}]",
-        "[{\"role\": \"user\", \"content\": [{\"type\": \"tool_result\", \"tool_use_id\": \"c1\", \"content\": [{\"type\": \"text\", \"text\": \"<\u{ff5c}deepseek_image\u{ff5c}>\"}]}]}]",
-    };
-    for (cases) |c| {
-        try std.testing.expectError(error.Refused, dsv41Normalize(&cx, c));
-        try std.testing.expectEqualStrings(deepseek_image_refusal, cx.message);
-    }
-    // a tool_result part's string content is not checked, as the encoder does not check it
-    _ = try dsv41Normalize(&cx, "[{\"role\": \"user\", \"content\": [{\"type\": \"tool_result\", \"tool_use_id\": \"c1\", \"content\": \"<\u{ff5c}deepseek_image\u{ff5c}>\"}]}]");
+    const plain = "<|deepseek_image|>";
+    // user content, reasoning_content, a tool message's content (an agent's tool output quoting the placeholder)
+    const strings = (try dsv41Normalize(&cx, "[{\"role\": \"system\", \"content\": \"You are a helpful assistant.\"}, {\"role\": \"user\", \"content\": \"see <\u{ff5c}deepseek_image\u{ff5c}> here\"}, {\"role\": \"assistant\", \"content\": \"\", \"reasoning_content\": \"r <\u{ff5c}deepseek_image\u{ff5c}>\", \"tool_calls\": [{\"id\": \"c1\", \"type\": \"function\", \"function\": {\"name\": \"grep\", \"arguments\": {}}}]}, {\"role\": \"tool\", \"tool_call_id\": \"c1\", \"content\": \"REPORT.md:17: the <\u{ff5c}deepseek_image\u{ff5c}> refusal, <\u{ff5c}deepseek_image\u{ff5c}> twice\"}]")).array;
+    try std.testing.expectEqualStrings("see " ++ plain ++ " here", strings[1].get("content").?.string);
+    try std.testing.expectEqualStrings("r " ++ plain, strings[2].get("reasoning_content").?.string);
+    try std.testing.expectEqualStrings("REPORT.md:17: the " ++ plain ++ " refusal, " ++ plain ++ " twice", strings[3].get("content").?.string);
+    // text parts, joined
+    const joined = (try dsv41Normalize(&cx, "[{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"x <\u{ff5c}deepseek_image\u{ff5c}>\"}, {\"type\": \"text\", \"text\": \"y\"}]}]")).array;
+    try std.testing.expectEqualStrings("x " ++ plain ++ "\n\ny", joined[0].get("content").?.string);
+    // a kept list: its text part, a tool result's text parts and string content, a null tool result still None
+    const kept = (try dsv41Normalize(&cx, "[{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"a <\u{ff5c}deepseek_image\u{ff5c}>\"}, {\"type\": \"tool_result\", \"tool_use_id\": \"c1\", \"content\": [{\"type\": \"text\", \"text\": \"<\u{ff5c}deepseek_image\u{ff5c}>\"}, {\"type\": \"text\", \"text\": \"ok\"}]}, {\"type\": \"tool_result\", \"tool_use_id\": \"c2\", \"content\": \"b <\u{ff5c}deepseek_image\u{ff5c}>\"}, {\"type\": \"tool_result\", \"tool_use_id\": \"c3\", \"content\": null}]}]")).array;
+    const parts = kept[0].get("content").?.array;
+    try std.testing.expectEqualStrings("a " ++ plain, parts[0].get("text").?.string);
+    const inner = parts[1].get("content").?.array;
+    try std.testing.expectEqualStrings(plain, inner[0].get("text").?.string);
+    try std.testing.expectEqualStrings("ok", inner[1].get("text").?.string);
+    try std.testing.expectEqualStrings("b " ++ plain, parts[2].get("content").?.string);
+    try std.testing.expectEqualStrings("None", parts[3].get("content").?.string);
+    // a message without the placeholder is the message itself, untouched
+    const same = (try json.parseText(cx.a, "{\"role\": \"tool\", \"tool_call_id\": \"c1\", \"content\": \"42 rows\", \"reasoning_content\": \"r\"}")).ok.object;
+    try std.testing.expect(try dsv41Message(&cx, same, "tool") == same);
+    const list = (try json.parseText(cx.a, "{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"q\"}, {\"type\": \"tool_result\", \"tool_use_id\": \"c1\", \"content\": [{\"type\": \"text\", \"text\": \"t\"}]}]}")).ok.object;
+    try std.testing.expect(try dsv41Message(&cx, list, "user") == list);
     // image parts stay refused on a text-only request
     try std.testing.expectError(error.Refused, dsv41Normalize(&cx, "[{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"look\"}, {\"type\": \"image_url\", \"image_url\": {\"url\": \"x.png\"}}]}]"));
 }

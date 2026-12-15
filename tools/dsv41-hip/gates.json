@@ -1389,7 +1389,8 @@
    "gate": "P2.prompt-parity",
    "evidence": [
     "fixed in 73953b3 (the placeholder refused where encode_messages refuses it); regression test U34; both corpus cases now refused by both sides",
-    "tools/dsv41-hip/chat_parity/gate-1a46d40.json"
+    "tools/dsv41-hip/chat_parity/gate-1a46d40.json",
+    "decision (#99): escape instead of refuse. Under the DeepSeek-V4.1 dialect a text-only request's placeholder is escaped to plain text (fullwidth bars to ASCII '|', messages.escape, as image requests already did) in content and reasoning_content strings, text parts, and tool_result string content and text parts, so no image token reaches a text-only prompt and a chat whose history quotes the placeholder no longer fails every later turn; regression test U34 rewritten; w-ref's 2 literal-placeholder cases now differ from the encoder by this decision (the server answers, the encoder raises)"
    ]
   },
   {
