@@ -757,6 +757,8 @@ def parse_args(argv=None):
     ap.add_argument("--iters", type=int, default=None,
                     help="deprecated alias: if set, overrides --graph-n")
     ap.add_argument("--warmup", type=int, default=1, help="warm-up graph launches per batch")
+    ap.add_argument("--hip-first", action="store_true",
+                    help="time the HIP kernel before Triton's in each cell (repeated runs alternate it: clock and order effects)")
     ap.add_argument("--scrub", action="store_true",
                     help="write a 64 MB buffer between timed launches (untimed) to approximate cold keys")
     ap.add_argument("--fast-pool", action="store_true",
@@ -955,12 +957,17 @@ def main(argv=None):
 
         # ---- timing: pre-packed graph batches for Triton, Order A HIP and optional Order B HIP ----
         # Re-fill output buffers are irrelevant for timing (kernel overwrites outputs).
-        tri_t = time_kernel_batch(packed_tri, args.graph_n, args.reps, args.warmup, scrub_buf)
+        def time_tri():
+            return time_kernel_batch(packed_tri, args.graph_n, args.reps, args.warmup, scrub_buf)
+
+        tri_t = None if args.hip_first else time_tri()
         hip_t = None
         if hip_handle is not None and fma_error is None:
             capture.check(hip_plan)
             packed_hip = DA.prepack_plan(hip_plan)
             hip_t = time_kernel_batch(packed_hip, args.graph_n, args.reps, args.warmup, scrub_buf)
+        if tri_t is None:
+            tri_t = time_tri()
         hip_b_t = None
         hip_b_plan = None
         grid_hip_a = tuple(hip_plan.grid) if hip_plan is not None else None
