@@ -288,19 +288,21 @@ pub fn coverage(w: *const weights.Weights, pf: *const exl3_prefill.Kernels, lg: 
     if (scan(w, pf, lg, xk, true).missing > 0) return error.MissingKernel;
 }
 
-/// TF_DS_DENSE_FUSE: every layer's wo_a and wo_b, the drafter's too, must have their one launch (exl3_linear.pairOf); a
-/// dense wo_b keeps its own.
+/// TF_DS_DENSE_FUSE: every layer (the drafter's too) whose wo_a and wo_b one launch can run must have its kernel in the kit;
+/// the others keep their two launches.
 pub fn densePairs(w: *const weights.Weights, lg: *const exl3_linear.Kernels) !void {
     var n: usize = 0;
+    var two: usize = 0;
     for ([_][]const weights.Layer{ w.layers, if (w.dspark) |ds| ds.blocks else &.{} }) |ls| for (ls) |*lay| {
-        if (lay.wo_b.dense != 0) continue;
-        if (exl3_linear.pairOf(lg, lay.wo_a[0..lay.groups], lay.wo_b) == null) {
-            std.log.err("dsv41: TF_DS_DENSE_FUSE: no exl3.glinear_pair for layer {d}'s wo_a and wo_b (K2 {d}): an older kit, or shapes it does not take", .{ lay.idx, lay.wo_b.k2 });
+        const group = lay.wo_a[0..lay.groups];
+        if (!exl3_linear.pairShape(group, lay.wo_b)) {
+            two += 1;
+        } else if (exl3_linear.pairOf(lg, group, lay.wo_b) == null) {
+            std.log.err("dsv41: TF_DS_DENSE_FUSE: the kit has no exl3.glinear_pair for layer {d}'s K2 {d}", .{ lay.idx, lay.wo_b.k2 });
             return error.MissingKernel;
-        }
-        n += 1;
+        } else n += 1;
     };
-    std.log.info("dsv41: TF_DS_DENSE_FUSE: wo_a and wo_b of {d} layers in one launch, up to {d} rows", .{ n, exl3_linear.pair_rows });
+    std.log.info("dsv41: TF_DS_DENSE_FUSE: wo_a and wo_b of {d} layers in one launch, up to {d} rows ({d} layers keep two)", .{ n, exl3_linear.pair_rows, two });
 }
 
 fn scan(w: *const weights.Weights, pf: *const exl3_prefill.Kernels, lg: *const exl3_linear.Kernels, xk: *const exl3_experts.Kernels, log: bool) Coverage {

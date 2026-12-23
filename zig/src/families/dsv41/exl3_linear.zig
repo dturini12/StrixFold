@@ -238,16 +238,21 @@ pub const pair_ctl_bytes = 64;
 /// own launches would: one K2, 4 warps and split partials throughout, and each K split of `last` spanning whole column
 /// blocks of the group's.
 pub fn pairOf(k: *const Kernels, group: []const weights.Linear, last: weights.Linear) ?gpu.Function {
-    if (group.len == 0 or group.len >= gmax or last.dense != 0 or last.k2 > 16) return null;
+    return if (pairShape(group, last)) k.glinear_pair[last.k2] else null;
+}
+
+/// Whether a pair launch can run these linears, a kit with its kernel given.
+pub fn pairShape(group: []const weights.Linear, last: weights.Linear) bool {
+    if (group.len == 0 or group.len >= gmax or last.dense != 0 or last.k2 > 16) return false;
     const pl = plan(last.k, planN(last));
-    if (pl.wk != 4 or pl.sk < 2 or pl.sk > 8 or last.k % (@as(usize, pl.sk) * 128) != 0) return null;
+    if (pl.wk != 4 or pl.sk < 2 or pl.sk > 8 or last.k % (@as(usize, pl.sk) * 128) != 0) return false;
     var cols: usize = 0;
     for (group) |l| {
         const p = plan(l.k, planN(l));
-        if (l.dense != 0 or l.k2 != last.k2 or p.wk != 4 or p.sk < 2 or l.n % 128 != 0) return null;
+        if (l.dense != 0 or l.k2 != last.k2 or p.wk != 4 or p.sk < 2 or l.n % 128 != 0) return false;
         cols += l.n;
     }
-    return if (cols == last.k) k.glinear_pair[last.k2] else null;
+    return cols == last.k;
 }
 
 /// pairOf for a launch of m rows: at most pair_rows, and calls that rotate exactly the rows `last` reads.

@@ -854,17 +854,22 @@ pub fn groupedRotated(e: *const Engine, ch: *const Chunk, m: usize, calls: []exl
 }
 
 /// groupedRotated of `calls`, then of `last`, which reads the rows they rotate: one launch under TF_DS_DENSE_FUSE where
-/// exl3_linear.pairKernel has it (the same bits), else those two. (Both launches' partials fit ch.gz: at most pair_rows
-/// rows of two groups that each fit it at 128.)
+/// exl3_linear.pairKernel has it (the same bits), else those two; under check those two (round.fuseCheck compares).
 pub fn groupedPair(e: *const Engine, ch: *const Chunk, m: usize, calls: []exl3_linear.Call, last: exl3_linear.Call) !void {
     var l = [_]exl3_linear.Call{last};
-    if (e.dense_fuse != .off and ch.pair_ctl != 0) if (exl3_linear.pairKernel(e.lin, calls, last, m)) |f| {
-        for (calls) |*c| c.counters = try counterOf(ch, c.layer);
-        l[0].counters = try counterOf(ch, last.layer);
-        return exl3_linear.glinearPair(f, e.s, calls, l[0], m, ch.gz, ch.pair_ctl);
-    };
+    if (e.dense_fuse == .split) if (exl3_linear.pairKernel(e.lin, calls, last, m)) |f| return fusedPair(e, ch, f, m, calls, last);
     try groupedRotated(e, ch, m, calls);
     try groupedRotated(e, ch, m, &l);
+}
+
+/// The one launch of pairKernel's f. (Both launches' partials fit ch.gz: at most pair_rows rows of two groups that each
+/// fit it at 128.)
+pub fn fusedPair(e: *const Engine, ch: *const Chunk, f: gpu.Function, m: usize, calls: []exl3_linear.Call, last: exl3_linear.Call) !void {
+    if (ch.pair_ctl == 0) return error.NoPairCtl;
+    var l = last;
+    for (calls) |*c| c.counters = try counterOf(ch, c.layer);
+    l.counters = try counterOf(ch, last.layer);
+    try exl3_linear.glinearPair(f, e.s, calls, l, m, ch.gz, ch.pair_ctl);
 }
 
 /// The pool's compressed-attention caches (model.py PoolCache: comp, index_k, comp_raw), by kv-source layer: the
@@ -2356,7 +2361,7 @@ test "TF_DS_DENSE_FUSE: wo_a and wo_b in one launch, each layer's fields and pro
     const wo_b: weights.Linear = .{ .words = 0x5000, .suh = 0x5100, .svh = 0x5200, .k = 4096, .n = 5120, .k2 = 10 };
     var calls: [4]exl3_linear.Call = undefined;
     var last: exl3_linear.Call = undefined;
-    for ([_]u32{ 10, 12 }) |k2| for ([_]usize{ 1, 5, 8, 16, 17 }) |m| for ([_]index_rows.Mode{ .off, .split }) |mode| {
+    for ([_]u32{ 10, 12 }) |k2| for ([_]usize{ 1, 5, 8, 16, 17 }) |m| for ([_]index_rows.Mode{ .off, .split, .check }) |mode| {
         for (&calls, 0..) |*c, g| {
             const w = 0x1000 * (g + 1);
             ch.counters[g] = .{ .words = w, .ptr = w + 0x800 };
@@ -2374,7 +2379,7 @@ test "TF_DS_DENSE_FUSE: wo_a and wo_b in one launch, each layer's fields and pro
         e.dense_fuse = mode;
         F.n = 0;
         try groupedPair(&e, &ch, m, &calls, last);
-        if (mode == .off or m > 16) {
+        if (mode != .split or m > 16) {
             try std.testing.expectEqual(@as(usize, 2), F.n);
             for (two[0..2], F.l[0..2]) |a, b| try std.testing.expectEqualDeep(a, b);
             continue;
