@@ -923,10 +923,8 @@ pub const Drafter = struct {
             off += R * wo.k;
         }
         try exl3_linear.rotMany(e.lin, e.s, calls[0..lay.groups], R, true);
-        try exl3_linear.glinear(e.lin, e.s, calls[0..lay.groups], R, ch.gz, true, true);
         // (on HIP the attention gather's own block: an in-place gather, Engine.sendOf)
-        var cb = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = dr.xb, .y = e.sendOf(dr.pa, dr.ga, R * c.hidden * 4), .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
-        try prompt.groupedRotated(e, ch, R, &cb);
+        try prompt.groupedPair(e, ch, R, calls[0..lay.groups], .{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = dr.xb, .y = e.sendOf(dr.pa, dr.ga, R * c.hidden * 4), .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 });
     }
 
     /// Model.moe(lay, x, topk) of a pass's rows: the gate's chunk sums (rowmm_gate; past decode_rows rows the gate's fp32

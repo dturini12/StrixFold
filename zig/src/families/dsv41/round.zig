@@ -361,6 +361,7 @@ pub const Round = struct {
     cside: ?gpu.Stream = null,
     cfork: ?gpu.Event = null,
     cjoin: ?gpu.Event = null,
+    fuse_ref: u64 = 0, // TF_DS_DENSE_FUSE=check: fp32 [layers, 2, round rows, D]: wo_b's rows of the fused launch, then of the two
     cgz: u64 = 0, // its split-K partials (the indexer keys' linear: ch.gz is wq_b's meanwhile)
     timer: ?*PhaseTimer = null, // eager rounds' GPU time by phase (a profile)
     // a profile's GPU clocks a round (Model.useClock): at the forward's start, then before and after each stretch
@@ -452,6 +453,7 @@ pub const Round = struct {
             if (e.round_index == .check) rd.cidx_ref = try a.take(n * 2 * R * c.index_topk * 8);
             if (e.index_dec == .check) rd.dec_ref = try a.take(n * 2 * R * c.index_topk * 8 + 2 * R * decPool(c));
         }
+        rd.fuse_ref = if (e.dense_fuse == .check) try a.take(w.layers.len * 2 * R * c.hidden * 4) else 0;
         rd.ktop = try a.take(R * c.index_topk * 8);
         rd.tmax = try a.take(R * (nb_max / tri_index.tile + 1) * 8);
         rd.pbufs = .{ .tpos = try a.take(R * c.index_topk * 8), .cand = try a.take(R * c.index_topk * tri_index.tile * 8), .every = try a.take(R * 8) };
@@ -724,6 +726,10 @@ pub const Round = struct {
         return rd.glue + @as(u64, @backingInt(k)) * max_rows * 8;
     }
 
+    fn fuseRef(rd: *const Round, e: *const Engine, li: usize, which: usize) u64 {
+        return rd.fuse_ref + (2 * li + which) * e.round_rows * e.c.hidden * 4;
+    }
+
     /// g of an own_glue row, from this rank's first row on.
     fn ownG(rd: *const Round, k: Glue) u64 {
         return rd.glue + @as(u64, glue_n + std.mem.indexOfScalar(Glue, &own_glue, k).?) * max_rows * 8;
@@ -991,20 +997,60 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
         col += wo.n;
         off += R * wo.k;
     }
-    try prompt.groupedRotated(e, ch, R, calls[0..lay.groups]);
-    try rd.mark(e, .a_woa);
-    if (two2d(e)) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
-    try rd.mark(e, .a_x);
-    if (dense_wo_b) {
-        try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, false);
+    const wo_b: exl3_linear.Call = .{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.attnOut(e), .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 };
+    if (e.dense_fuse != .off and two2d(e) == null and !dense_wo_b) {
+        // TF_DS_DENSE_FUSE: wo_a and wo_b as one launch (the prefetch above stays ahead of both)
+        if (e.dense_fuse == .check) try fuseCheck(e, rd, ch, li, calls[0..lay.groups], wo_b) else try prompt.groupedPair(e, ch, R, calls[0..lay.groups], wo_b);
+        try rd.mark(e, .a_woa);
+        try rd.mark(e, .a_x);
     } else {
-        var cb_call = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.attnOut(e), .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
-        try prompt.groupedRotated(e, ch, R, &cb_call);
+        try prompt.groupedRotated(e, ch, R, calls[0..lay.groups]);
+        try rd.mark(e, .a_woa);
+        if (two2d(e)) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
+        try rd.mark(e, .a_x);
+        if (dense_wo_b) {
+            try dense.gemv(e.dk orelse return error.NoDenseKernels, e.s, lay.wo_b, rd.u, uw, rd.attnOut(e), c.hidden, R, false);
+        } else {
+            var cb_call = [_]exl3_linear.Call{wo_b};
+            try prompt.groupedRotated(e, ch, R, &cb_call);
+        }
     }
     // an edited wo_b (edit.zig): this rank's partial rows edited in place, before the gather sums them
     if (lay.wo_b_edit) |ed| try dense.edit(e.dk orelse return error.NoDenseKernels, e.s, ed, rd.attnOut(e), c.hidden, rd.attnOut(e), c.hidden, c.hidden, R, false);
     // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
     try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2, true);
+}
+
+/// TF_DS_DENSE_FUSE=check: the fused launch first, on poisoned wo_b inputs (a program that did not wait would read them),
+/// then the two launches, whose rows the round goes on with; both runs' wo_b rows are kept for checkDenseFuse.
+fn fuseCheck(e: *const Engine, rd: *const Round, ch: *const Chunk, li: usize, calls: []exl3_linear.Call, wo_b: exl3_linear.Call) !void {
+    const row = wo_b.layer.n * 4;
+    try prompt.fill(e, rd.xb, 0xff, rd.r * wo_b.layer.k * 2);
+    try prompt.groupedPair(e, ch, rd.r, calls, wo_b);
+    try e.ops.copyRows(e.s, wo_b.y, row, rd.fuseRef(e, li, 0), row, row, rd.r);
+    try prompt.groupedRotated(e, ch, rd.r, calls);
+    var l = [_]exl3_linear.Call{wo_b};
+    try prompt.groupedRotated(e, ch, rd.r, &l);
+    try e.ops.copyRows(e.s, wo_b.y, row, rd.fuseRef(e, li, 1), row, row, rd.r);
+}
+
+/// TF_DS_DENSE_FUSE=check, after a synchronized round: every layer's fused wo_b rows against the two launches'.
+pub fn checkDenseFuse(e: *const Engine, rd: *const Round) !void {
+    const n = rd.r * e.c.hidden * 4;
+    const a = std.heap.page_allocator;
+    const got = try a.alloc(u8, n);
+    defer a.free(got);
+    const want = try a.alloc(u8, n);
+    defer a.free(want);
+    for (e.w.layers, 0..) |lay, li| {
+        if (lay.wo_b.dense != 0) continue;
+        try gpu.copyD2H(e.d, got, rd.fuseRef(e, li, 0));
+        try gpu.copyD2H(e.d, want, rd.fuseRef(e, li, 1));
+        const i = std.mem.indexOfDiff(u8, want, got) orelse continue;
+        std.log.err("dsv41: TF_DS_DENSE_FUSE=check: rank {d} layer {d} row {d} of {d} column {d}: the fused launch differs from wo_a then wo_b", .{ e.comm.rank, li, i / (e.c.hidden * 4), rd.r, i % (e.c.hidden * 4) / 4 });
+        e.comm.abort(.device_fault);
+        return error.DenseFuseMismatch;
+    }
 }
 
 /// Index layer li's ids of every row into rd.cidx (int64 [R, k]), a split round's gathered from both ranks; returns k.

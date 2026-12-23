@@ -92,6 +92,8 @@ pub const Kernels = struct {
     module: gpu.Module,
     rot_many: gpu.Function,
     glinear: [17][3][2]?gpu.Function = @splat(@splat(@splat(null))),
+    /// exl3.glinear_pair by K2 (mul1, 4 warps; HIP): a group and the linear that reads its rotated outputs, one launch.
+    glinear_pair: [17]?gpu.Function = @splat(null),
     /// The functions are the AMD kit's (hip_load.zig): unload leaves its modules alone.
     kit_owned: bool = false,
 
@@ -174,6 +176,32 @@ pub fn rotMany(k: *const Kernels, stream: gpu.Stream, calls: []const Call, m: us
     try gpu.launch.launch(k.rot_many, .{ .grid = .{ .x = @intCast((warps + 3) / 4) }, .block = .{ .x = 128 }, .pdl = pdl and gpu.features.pdl }, stream, &args);
 }
 
+/// A call as the launch's next layer, its blocks after the ones so far and its split-K partials at z + zoff floats.
+fn appendLayer(a: *GArgs, c: Call, sk: u32, m: usize, z: u64, zoff: *u64, blocks: *usize) void {
+    const s = strides(c.layer);
+    const n: usize = @intCast(a.n);
+    a.l[n] = .{ .xh = c.xh, .ldx = @intCast(c.layer.k), .T = c.layer.words, .stride_k = s[0], .stride_nb = s[1], .svh = c.layer.svh, .y = c.y, .y_dtype = @intFromEnum(c.y_dtype), .ldy = c.ldy, .K = @intCast(c.layer.k), .N = @intCast(c.layer.n), .SK = @intCast(sk), .counters = c.counters, .first = @intCast(blocks.*) };
+    if (c.rot) |r| {
+        a.l[n].rsuh = r.suh;
+        a.l[n].rxh = r.xh;
+        a.l[n].ldr = r.ldr;
+        a.l[n].roff = @intCast(r.off);
+    }
+    if (c.rope) |r| {
+        a.l[n].rcos = r.cos;
+        a.l[n].rsin = r.sin;
+        a.l[n].rpos = r.pos;
+        a.l[n].rhd = @intCast(r.hd);
+        a.l[n].rrd = @intCast(r.rd);
+    }
+    if (sk > 1) {
+        a.l[n].Z = z + zoff.* * 4;
+        zoff.* += @as(u64, sk) * m * c.layer.n;
+    }
+    blocks.* += (c.layer.n / 128) * sk;
+    a.n += 1;
+}
+
 /// The glinear launches of a group (Exl3Group.rotated, with each call's folds): each (bits, codebook, warps) set in
 /// first-seen order, its split layers' partials in z (fp32, SK * M * N floats each, in order).
 pub fn glinear(k: *const Kernels, stream: gpu.Stream, calls: []const Call, m: usize, z: u64, pdl: bool, discard: bool) !void {
@@ -189,29 +217,8 @@ pub fn glinear(k: *const Kernels, stream: gpu.Stream, calls: []const Call, m: us
             const pj = plan(c.layer.k, planN(c.layer));
             if (done[j] or c.layer.k2 != first.layer.k2 or pj.wk != pf.wk) continue;
             done[j] = true;
-            const s = strides(c.layer);
-            const n: usize = @intCast(a.n);
-            a.l[n] = .{ .xh = c.xh, .ldx = @intCast(c.layer.k), .T = c.layer.words, .stride_k = s[0], .stride_nb = s[1], .svh = c.layer.svh, .y = c.y, .y_dtype = @intFromEnum(c.y_dtype), .ldy = c.ldy, .K = @intCast(c.layer.k), .N = @intCast(c.layer.n), .SK = @intCast(pj.sk), .counters = c.counters, .first = @intCast(blocks) };
-            if (c.rot) |r| {
-                a.l[n].rsuh = r.suh;
-                a.l[n].rxh = r.xh;
-                a.l[n].ldr = r.ldr;
-                a.l[n].roff = @intCast(r.off);
-            }
-            if (c.rope) |r| {
-                a.l[n].rcos = r.cos;
-                a.l[n].rsin = r.sin;
-                a.l[n].rpos = r.pos;
-                a.l[n].rhd = @intCast(r.hd);
-                a.l[n].rrd = @intCast(r.rd);
-            }
-            if (pj.sk > 1) {
-                a.l[n].Z = z + zoff * 4;
-                zoff += @as(u64, pj.sk) * m * c.layer.n;
-                any_z = true;
-            }
-            blocks += (c.layer.n / 128) * pj.sk;
-            a.n += 1;
+            appendLayer(&a, c, pj.sk, m, z, &zoff, &blocks);
+            any_z = any_z or pj.sk > 1;
         }
         a.discard = @intFromBool(discard and any_z);
         const f = k.glinear[first.layer.k2][codebook_mul1][if (pf.wk == 8) 1 else 0] orelse return error.MissingKernel;
@@ -220,6 +227,55 @@ pub fn glinear(k: *const Kernels, stream: gpu.Stream, calls: []const Call, m: us
         const smem: u32 = @intCast(pf.wk * @min(m, 8) * 128 * 4);
         try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = pf.wk * 32 }, .shared = smem, .pdl = pdl and gpu.features.pdl }, stream, &args);
     }
+}
+
+/// The rows a pair launch takes at most: one pass of the kernel, whose epilogue then runs once a column block.
+pub const pair_rows = 16;
+/// glinear_pair's ctl: int32 [16], zeros, left zero.
+pub const pair_ctl_bytes = 64;
+
+/// The pair kernel of a group and the linear reading its outputs side by side, when one launch can run both as glinear's
+/// own launches would: one K2, 4 warps and split partials throughout, and each K split of `last` spanning whole column
+/// blocks of the group's.
+pub fn pairOf(k: *const Kernels, group: []const weights.Linear, last: weights.Linear) ?gpu.Function {
+    if (group.len == 0 or group.len >= gmax or last.dense != 0 or last.k2 > 16) return null;
+    const pl = plan(last.k, planN(last));
+    if (pl.wk != 4 or pl.sk < 2 or pl.sk > 8 or last.k % (@as(usize, pl.sk) * 128) != 0) return null;
+    var cols: usize = 0;
+    for (group) |l| {
+        const p = plan(l.k, planN(l));
+        if (l.dense != 0 or l.k2 != last.k2 or p.wk != 4 or p.sk < 2 or l.n % 128 != 0) return null;
+        cols += l.n;
+    }
+    return if (cols == last.k) k.glinear_pair[last.k2] else null;
+}
+
+/// pairOf for a launch of m rows: at most pair_rows, and calls that rotate exactly the rows `last` reads.
+pub fn pairKernel(k: *const Kernels, calls: []const Call, last: Call, m: usize) ?gpu.Function {
+    if (m == 0 or m > pair_rows or calls.len >= gmax) return null;
+    var group: [gmax]weights.Linear = undefined;
+    var cols: usize = 0;
+    for (calls, 0..) |c, i| {
+        const r = c.rot orelse return null;
+        if (r.xh != last.xh or r.suh != last.layer.suh or r.ldr != last.layer.k or r.off != cols) return null;
+        group[i] = c.layer;
+        cols += c.layer.n;
+    }
+    return pairOf(k, group[0..calls.len], last.layer);
+}
+
+/// `calls` and the linear that reads their rotated outputs (pairKernel's f) in one launch: every program as glinear's two
+/// launches run it, the last layer's waiting for the column blocks its K range reads. z holds both launches' partials.
+pub fn glinearPair(f: gpu.Function, stream: gpu.Stream, calls: []const Call, last: Call, m: usize, z: u64, ctl: u64) !void {
+    var a: GArgs = .{ .M = @intCast(m), .discard = 1 };
+    var blocks: usize = 0;
+    var zoff: u64 = 0;
+    for (calls) |c| appendLayer(&a, c, plan(c.layer.k, planN(c.layer)).sk, m, z, &zoff, &blocks);
+    appendLayer(&a, last, plan(last.layer.k, planN(last.layer)).sk, m, z, &zoff, &blocks);
+    var args: gpu.Args = .{};
+    args.add(a);
+    args.add(ctl);
+    try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = 128 }, .shared = @intCast(4 * @min(m, 8) * 128 * 4) }, stream, &args);
 }
 
 /// Floats of Z a group needs at m rows (every split layer's SK * M * N).
