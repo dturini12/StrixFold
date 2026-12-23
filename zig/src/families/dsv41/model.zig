@@ -269,6 +269,7 @@ pub const Model = struct {
     prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK_ROWS: 2048 (default) or 4096
     head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: greedy decode rounds' head exchange (HIP TP2; round.HeadMode)
     draft_head: draft.HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS: the drafter's head on the rows its steps read
+    dense_fuse: index_rows.Mode = .off, // TF_DS_DENSE_FUSE: wo_a and wo_b of a decode window in one launch (HIP; rank-local, the same bits)
     round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: decode rounds' index selection split by rows (HIP TP2)
     index_dec: index_rows.Mode = .off, // TF_DS_INDEX_DEC: decode rounds' index scoring on aux.index_dec (HIP)
     index_dec_rows: usize = tri_index.dec_rows_default, // TF_DS_INDEX_DEC_ROWS: from this many rows a rank's call
@@ -460,6 +461,11 @@ pub const Model = struct {
             }
             m.head_argmax = .off;
         }
+        m.dense_fuse = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_DENSE_FUSE")) |v| std.mem.span(v) else null);
+        if (m.dense_fuse != .off and (gpu.backend != .hip or o.world != 2)) {
+            std.log.err("dsv41: TF_DS_DENSE_FUSE needs a TP2 HIP build", .{});
+            return error.BadSetting;
+        }
         m.round_index = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_ROUND_INDEX_ROWS")) |v| std.mem.span(v) else null);
         if (m.round_index != .off and (gpu.backend != .hip or o.world != 2)) {
             std.log.err("dsv41: TF_DS_ROUND_INDEX_ROWS needs a TP2 HIP build", .{});
@@ -620,6 +626,7 @@ pub const Model = struct {
             // every specialization these weights reach, now rather than at its first launch (the sets hold only the
             // kit's functions: the set's errdefer above is all there is to undo)
             try hip_load.coverage(&m.w, &m.pf, &m.lg, &m.exk);
+            if (m.dense_fuse != .off) try hip_load.densePairs(&m.w, &m.lg);
             m.dk = try hip_load.dense(m.kit);
         }
         errdefer m.unloadKernels();
@@ -695,7 +702,7 @@ pub const Model = struct {
             std.log.err("TF_DS_PREFILL_INDEX_ROWS requires DMA-BUF RDMA on both ranks", .{});
             return error.BadSetting;
         }
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys, .round_index = m.round_index, .index_dec = m.index_dec, .round_engram = m.round_engram };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys, .round_index = m.round_index, .index_dec = m.index_dec, .round_engram = m.round_engram, .dense_fuse = m.dense_fuse };
         m.eng.round_rows = o.round_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)
@@ -1983,6 +1990,7 @@ pub const Model = struct {
         // the peer's half missing) fails the round here, before any of its logits are read
         try m.coll.check();
         if (m.rd.head == .check) try m.checkHeadArgmax(R);
+        if (m.dense_fuse == .check) try round.checkDenseFuse(e, &m.rd);
         if (m.round_index == .check) try round.checkIndexRows(e, &m.rd);
         if (m.round_engram == .check) try round.checkEngramRows(e, &m.rd);
         if (m.index_dec == .check) try round.checkIndexDec(e, &m.rd);
