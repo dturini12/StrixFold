@@ -158,6 +158,7 @@ pub const Engine = struct {
     dk: ?*const dense.Kernels = null, // dense.hip's GEMV and swiglu (weights with a dense projection need them)
     index_rows: index_rows.Mode = .off,
     index_min_keys: usize = index_rows.default_min_keys,
+    round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: the ranks split a decode round's index selection by rows
     moe_atomic: bool = false, // opt-in (TF_DS_PREFILL_MOE_ATOMIC=1, default off): fused fp32 atomicAdd in down_atomic (skips combine); not run-to-run deterministic
     // engramHalves' rows exchange (engramPeerLoad), by Engram layer: the peer rank's projection of this rank's column
     // half (colHalf of its linear: its strips' words and svh, and its suh); null: the fp32 projections exchange
