@@ -499,7 +499,7 @@ pub fn handshake(fan: *const Fan, id: *const coll.Identity, extra: []const u8) !
     std.mem.writeInt(u32, hello[4..8], id.rank, .little);
     @memcpy(hello[8..24], &nonce);
     try link.send(&hello);
-    var text_buf: [2048]u8 = undefined; // (the line is printed twice into it; the line itself stays under the peer's 1280)
+    var text_buf: [2560]u8 = undefined; // (the line is printed twice into it; the line itself stays under the peer's 1280)
     const base = try identityText(&text_buf, id, se.settings, se.links);
     const mine = try std.fmt.bufPrint(text_buf[base.len..], "{s} {s}", .{ base, extra });
     // bufPrint into the tail of the same buffer: copy the whole line to the front first
