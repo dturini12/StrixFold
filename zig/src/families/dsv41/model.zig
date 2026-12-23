@@ -976,7 +976,7 @@ pub const Model = struct {
         draft_head: draft.HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS: " draft_head_rows=check" last (the check gathers twice; 1 changes no gather)
     };
 
-    pub const plan_text_max = 640; // the longest planText, every optional setting in it
+    pub const plan_text_max = 768; // the longest planText, every optional setting in it
 
     /// The handshake's plan text (identity), in `buf`.
     pub fn planText(buf: []u8, p: PlanParts) ![]u8 {

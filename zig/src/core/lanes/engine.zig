@@ -379,7 +379,7 @@ pub const Engine = struct {
     /// no graph captured in it, no window forced, copied or cut, no stream's first round or stream without drafts.
     fn observePace(e: *Engine, plans: []const Plan, outcomes: []const Outcome, rows: u64, captured: u64) void {
         if (!e.cfg.rate_blend or e.cfg.frozen_timing or e.capturedGraphs() != captured) return;
-        if (e.cfg.draft_bypass_at != 0 and plans.len >= e.cfg.draft_bypass_at) return;
+        if (e.cfg.draft_bypass_at != 0) return; // a round after a bypassed one can have no drafts at any stream count: today's rule stays
         var landed: u64 = 0;
         for (plans, outcomes) |p, o| {
             if ((p.kind != .head and p.kind != .none) or o.cut != null or p.stream.rounds <= 1 or !p.stream.drafts) return;
