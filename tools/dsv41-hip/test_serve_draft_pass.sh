@@ -1,5 +1,5 @@
 #!/bin/bash
-# test_serve_draft_pass.sh: serve_lib.sh's drafter pass keys (DRAFT_HEAD_ROWS, DRAFT_CLOCK: TF_DS_<key> to both ranks
+# test_serve_draft_pass.sh: serve_lib.sh's drafter pass keys (DRAFT_HEAD_ROWS, DRAFT_PREFETCH, DRAFT_CLOCK: TF_DS_<key> to both ranks
 # when on, nothing when off). Host only: serve.conf with its paths pointed at a scratch deploy (DEPLOY.json and sparse RoPE
 # tables), resolved by serve_load + serve_env in a subshell per case.
 # Run: tools/dsv41-hip/test_serve_draft_pass.sh (exit 0 when every case passes).
@@ -62,6 +62,8 @@ onoff() {
 }
 
 onoff DRAFT_CLOCK
+onoff DRAFT_PREFETCH L2_PREFETCH=1
+check "DRAFT_PREFETCH=1 without L2_PREFETCH refused" 1 ".*DRAFT_PREFETCH=1 needs L2_PREFETCH=1.*" 'ENV .*' 0 DRAFT_PREFETCH=1 L2_PREFETCH=0
 onoff DRAFT_HEAD_ROWS
 check "DRAFT_HEAD_ROWS=check reaches rank 0" 0 'ENV TF_DS_DRAFT_HEAD_ROWS=check' '' 0 DRAFT_HEAD_ROWS=check
 check "DRAFT_HEAD_ROWS=check reaches rank 1" 0 'ENV TF_DS_DRAFT_HEAD_ROWS=check' '' 1 DRAFT_HEAD_ROWS=check

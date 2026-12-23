@@ -7,7 +7,8 @@
 //! the sparse attention over the stream's 128 newest absorbed positions and its own block rows; wo_a's epilogue
 //! rotating wo_b's rows; the MoE at top 3 of the routed experts and the shared one), the Markov loop (markov.py: the
 //! vocabulary split over the ranks, the bias rows of 256 frequent tokens cached, each step's bests gathered) and the
-//! confidence head (one fp32 GEMV as torch issues it). The served L2 prefetch forks move no bytes and are left out; the
+//! confidence head (one fp32 GEMV as torch issues it). The served L2 prefetch forks move no bytes and are left out
+//! unless TF_DS_DRAFT_PREFETCH forks the rounds' prefetch (round.Round.prefetch) under the stages' gathers; the
 //! RDMA gathers are NCCL all-gathers (the same bytes).
 const std = @import("std");
 const gpu = @import("gpu");
@@ -21,10 +22,12 @@ const tri = @import("tri.zig");
 const tri_attn = @import("tri_attn.zig");
 const tri_markov = @import("tri_markov.zig");
 const tri_aux = @import("tri_aux.zig");
+const coll = @import("coll.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const markov_tokens = @import("markov_tokens.zig");
 const draft2d = @import("draft2d.zig");
+const round = @import("round.zig");
 pub const scheduler_costs = @import("scheduler_costs.zig");
 
 const Engine = prompt.Engine;
@@ -328,6 +331,7 @@ pub const Drafter = struct {
     ao: u64,
     apos: u64,
     arows: u64,
+    pf: ?*round.Round = null, // TF_DS_DRAFT_PREFETCH: the rounds' prefetch stream, forked under the stages' gathers
     head_mode: HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS
     head_checked: u64 = 0, // check: the trimmed passes compared so far
     clock: ?Clock = null, // TF_DS_DRAFT_CLOCK: the passes' GPU time by phase
@@ -364,6 +368,7 @@ pub const Drafter = struct {
         dr.graphs = null;
         dr.race_parts = null;
         dr.clock = null;
+        dr.pf = null;
         dr.head_mode = .off;
         dr.head_checked = 0;
         dr.head_rows = 0;
@@ -560,6 +565,38 @@ pub const Drafter = struct {
         } else std.log.warn("dsv41: TF_DS_MARKOV_RACE_PARTS=1: the kit has no aux.markov_race_part, keeping aux.markov_race", .{});
     }
 
+    /// TF_DS_DRAFT_PREFETCH=1, before any pass is captured: needs the rounds' prefetch (`rd`'s stream, TF_DS_L2_PREFETCH).
+    pub fn usePrefetch(dr: *Drafter, e: *const Engine, rd: *round.Round) !void {
+        if (rd.pf == null or two2d(e) != null) return error.BadSetting; // (Model.open names it)
+        dr.pf = rd;
+        std.log.info("dsv41: TF_DS_DRAFT_PREFETCH=1: the drafter's stages prefetch the next weights under their gathers", .{});
+    }
+
+    /// The prefetch under stage j's attention gather: what its MoE half reads first (the rounds' set after wo_b).
+    fn warmMoe(dr: *Drafter, e: *const Engine, j: usize, R: usize) !void {
+        const rd = dr.pf orelse return;
+        const c = e.c;
+        const lay = dr.ds.blocks[j];
+        const gate = @as(u64, lay.experts.count - 1) * c.hidden;
+        // past decode_rows rows the gate reads its fp32 copy (moe)
+        const gw: [2]u64 = if (R <= tri.decode_rows) .{ lay.gate_w, gate * 2 } else .{ dr.gate_f[j], gate * 4 };
+        try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], round.hcFnBytes(c) }, gw, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, round.prefetch_budget / 2, true);
+    }
+
+    /// The prefetch under stage j's MoE gather: the next stage's attention mix and input linears, after the last the head.
+    fn warmNext(dr: *Drafter, e: *const Engine, j: usize) !void {
+        const rd = dr.pf orelse return;
+        if (j + 1 == dr.ds.blocks.len) return rd.prefetch(e, &.{round.linearBytes(e.w.head)}, round.prefetch_budget, true);
+        const nx = dr.ds.blocks[j + 1];
+        try rd.prefetch(e, &.{ .{ nx.hc_attn[0], round.hcFnBytes(e.c) }, round.linearBytes(nx.wq_a), round.linearBytes(nx.wkv), round.linearBytes(nx.wq_b) }, round.prefetch_budget, true);
+    }
+
+    /// A stage's gather, its waiting prefetch forked between the gather's stage and collect.
+    fn gather(dr: *Drafter, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !void {
+        if (dr.pf) |rd| return rd.gatherPf(e, src, dst, count, site);
+        return e.gatherF32(src, dst, count, site);
+    }
+
     /// TF_DS_DRAFT_HEAD_ROWS, before any pass is captured. The check keeps its second head past the whole one's rows and
     /// its second drafts in the later half of `out`: up to 8 streams.
     pub fn useHeadRows(dr: *Drafter, mode: HeadRows, streams: usize) !void {
@@ -654,6 +691,11 @@ pub const Drafter = struct {
         const R = N * n;
         const d = c.hidden;
         try Clock.mark(dr.clock, e, .start);
+        // a failed pass leaves the rounds no prefetch waiting for its gather or its join
+        errdefer if (dr.pf) |rd| {
+            rd.pf_pending = null;
+            rd.pf_out = false;
+        };
         // the streams: every row's token embedding in each stream, pre (1, 0, 0, 0)
         try tri_basic.embedInit(t, e.w.embed, dr.row(0), dr.h, dr.pre, R, d, c.hc);
         // _stages_fused
@@ -670,7 +712,10 @@ pub const Drafter = struct {
             try dr.attention(e, ch, pool, j, R);
             try Clock.mark(dr.clock, e, .attn);
             try Probe.check(probe, .attn_out, j, e.sendOf(dr.pa, dr.ga, R * d * 4));
-            if (two2d(e)) |tw| try tw.pairGather(e, dr.pa, dr.ga, R, d, 4) else try e.gatherF32(e.sendOf(dr.pa, dr.ga, R * d * 4), dr.ga, R * d, .at(.draft_attn, j));
+            if (two2d(e)) |tw| try tw.pairGather(e, dr.pa, dr.ga, R, d, 4) else {
+                try dr.warmMoe(e, j, R);
+                try dr.gather(e, e.sendOf(dr.pa, dr.ga, R * d * 4), dr.ga, R * d, .at(.draft_attn, j));
+            }
             try Clock.mark(dr.clock, e, .gather_attn);
             try Probe.check(probe, .attn_gather, j, dr.ga);
             pending = dr.ga;
@@ -685,14 +730,16 @@ pub const Drafter = struct {
                 pending = dr.gm;
             } else if (j + 1 == dr.ds.blocks.len and probe == null and e.ring == null and e.comm.canFold()) {
                 const own = e.sendOf(dr.pm, dr.gm, R * d * 4);
-                const p = try e.comm.gatherBegin(.at(.draft_moe, j), own, dr.gm, R * d, .f32, e.s);
+                try dr.warmNext(e, j);
+                const p = if (dr.pf) |rd| try rd.gatherBeginPf(e, own, dr.gm, R * d, .at(.draft_moe, j)) else try e.comm.gatherBegin(.at(.draft_moe, j), own, dr.gm, R * d, .f32, e.s);
                 if (!try e.comm.gatherEndHcPost(p, own, h, h, dr.post, dr.comb, R, d, e.s)) {
                     try e.comm.gatherEnd(p, e.s);
                     try tri_basic.hcPost(t, dr.gm, h, dr.post, dr.comb, h, e.world, R, d);
                 }
                 pending = null;
             } else {
-                try e.gatherF32(e.sendOf(dr.pm, dr.gm, R * d * 4), dr.gm, R * d, .at(.draft_moe, j));
+                try dr.warmNext(e, j);
+                try dr.gather(e, e.sendOf(dr.pm, dr.gm, R * d * 4), dr.gm, R * d, .at(.draft_moe, j));
                 try Probe.check(probe, .moe_gather, j, dr.gm);
                 pending = dr.gm;
             }
@@ -753,6 +800,7 @@ pub const Drafter = struct {
         try e.ops.copyRows(e.s, dr.xcf, d * 4, dr.conf_in, w * 4, d * 4, N * steps);
         try e.ops.copyRows(e.s, dr.ef, rank * 4, dr.conf_in + d * 4, w * 4, rank * 4, N * steps);
         try e.blas.xv(dr.conf_in, dr.confw, dr.conf, N * steps, w);
+        if (dr.pf) |rd| try rd.joinPrefetch(e); // (a graph ends with its every stream joined)
         try Clock.mark(dr.clock, e, .conf);
     }
 
@@ -970,6 +1018,147 @@ test "draft depths and pass steps as multi.py takes them" {
     try std.testing.expectEqual(@as(usize, 5), passSteps(2, 4, 5, 16, 5));
     try std.testing.expectEqual(@as(usize, 3), passSteps(3, 4, 5, 16, 5));
     try std.testing.expectEqual(@as(usize, 3), passSteps(4, 4, 5, 16, 5));
+}
+
+test "TF_DS_DRAFT_PREFETCH: each stage's gather forks the next weights between its begin and end; off, the plain gather" {
+    if (gpu.backend != .hip) return error.SkipZigTest; // the fake runtime below is HIP's
+    const F = struct {
+        var log: [32]u8 = undefined;
+        var n: usize = 0;
+        var driver: gpu.Driver = undefined;
+        fn push(k: u8) void {
+            log[n] = k;
+            n += 1;
+        }
+        fn record(_: gpu.abi.Event, _: gpu.abi.Stream) callconv(.c) gpu.abi.Result {
+            push('R');
+            return 0;
+        }
+        fn wait(_: gpu.abi.Stream, _: gpu.abi.Event, _: c_uint) callconv(.c) gpu.abi.Result {
+            push('W');
+            return 0;
+        }
+        fn launch(_: gpu.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: gpu.abi.Stream, _: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
+            push('L');
+            return 0;
+        }
+        fn all(_: *anyopaque, _: gpu.Stream, _: coll.Site, _: u64, _: u64, _: usize) coll.Error!void {
+            push('G');
+        }
+        fn begin(_: *anyopaque, _: gpu.Stream, _: coll.Site, _: u64, _: u64, _: usize) coll.Error!void {
+            push('B');
+        }
+        fn end(_: *anyopaque, _: gpu.Stream) coll.Error!void {
+            push('E');
+        }
+        fn abort(_: *anyopaque, _: coll.Reason) void {}
+        fn close(_: *anyopaque) void {}
+        fn before(_: gpu.Function, _: gpu.Config, _: *const gpu.Args) gpu.Error!void {}
+        fn expect(want: []const u8) !void {
+            defer n = 0;
+            try std.testing.expectEqualStrings(want, log[0..n]);
+        }
+    };
+    const saved = gpu.launch.before;
+    defer gpu.launch.before = saved;
+    gpu.launch.before = F.before;
+    F.driver.api.hipEventRecord = F.record;
+    F.driver.api.hipStreamWaitEvent = F.wait;
+    F.driver.api.hipModuleLaunchKernel = F.launch;
+    const d = &F.driver;
+    var fk: u8 = 0;
+    const vt: coll.Coll.VTable = .{ .all_gather = F.all, .abort = F.abort, .close = F.close, .gather_begin = F.begin, .gather_end = F.end };
+    const cm: coll.Coll = .{ .ptr = &fk, .vtable = &vt, .rank = 0, .world = 2, .capturable = true };
+    var o: @import("ops.zig").Ops = undefined;
+    o.l2_prefetch = .{ .d = d, .handle = @ptrFromInt(0x90) };
+    var c: @import("config.zig").Config = undefined;
+    c.hidden = 5120;
+    c.hc = 4;
+    const lin = struct {
+        fn f(words: u64, k: u32, n: u32) weights.Linear {
+            return .{ .words = words, .suh = 0, .svh = 0, .k = k, .n = n, .k2 = 8 };
+        }
+    }.f;
+    var w: weights.Weights = undefined;
+    w.head = lin(0x9000_0000, 5120, 64640);
+    var blocks: [2]weights.Layer = .{ .{ .idx = 40, .ratio = 0 }, .{ .idx = 41, .ratio = 0 } };
+    for (&blocks, 0..) |*b, i| {
+        const at = 0x1000_0000 * @as(u64, i + 1);
+        b.hc_attn[0] = at;
+        b.hc_ffn[0] = at + 0x100_0000;
+        b.wq_a = lin(at + 0x200_0000, 5120, 1280);
+        b.wkv = lin(at + 0x300_0000, 5120, 512);
+        b.wq_b = lin(at + 0x400_0000, 1280, 16384);
+        b.gate_w = at + 0x500_0000;
+        b.experts.count = 257;
+        b.experts.shared_gate = .{ at + 0x600_0000, 1 << 20 };
+        b.experts.shared_up = .{ at + 0x700_0000, 1 << 20 };
+        b.experts.shared_down = .{ at + 0x800_0000, 1 << 20 };
+    }
+    var e: Engine = undefined;
+    e.s = .{ .d = d, .handle = @ptrFromInt(0x10) };
+    e.comm = &cm;
+    e.ops = &o;
+    e.c = &c;
+    e.w = &w;
+    e.ring = null;
+    e.two = null;
+    var rd: round.Round = undefined;
+    rd.pf = null;
+    rd.pf_out = false;
+    rd.pf_pending = null;
+    var dr: Drafter = undefined;
+    dr.ds.blocks = &blocks;
+    dr.gate_f = @splat(0xf000_0000);
+    dr.pf = null;
+
+    // off: nothing waits, the plain gathers
+    try dr.warmMoe(&e, 0, 5);
+    try dr.gather(&e, 0x5000, 0x6000, 96, .at(.draft_attn, 0));
+    try dr.warmNext(&e, 0);
+    try dr.gather(&e, 0x5000, 0x6000, 96, .at(.draft_moe, 0));
+    try F.expect("GG");
+    // on without the rounds' prefetch: refused
+    try std.testing.expectError(error.BadSetting, dr.usePrefetch(&e, &rd));
+    try std.testing.expect(dr.pf == null);
+
+    rd.pf = .{ .d = d, .handle = @ptrFromInt(0x20) };
+    rd.pf_fork = .{ .d = d, .handle = @ptrFromInt(0x30) };
+    rd.pf_join = .{ .d = d, .handle = @ptrFromInt(0x40) };
+    try dr.usePrefetch(&e, &rd);
+    // the MoE half's weights under the attention gather: the gate as the kernel of that row count reads it
+    for ([_]usize{ 16, 20 }) |R| {
+        try dr.warmMoe(&e, 1, R);
+        const a = rd.pf_pending.?;
+        // (the fp32 gate leaves the 8 MiB no room for all three of the shared expert's)
+        try std.testing.expectEqual(@as(c_int, if (R == 16) 5 else 4), a.n);
+        try std.testing.expectEqual(blocks[1].hc_ffn[0], a.ptr[0]);
+        try std.testing.expectEqual(if (R == 16) blocks[1].gate_w else dr.gate_f[1], a.ptr[1]);
+        try std.testing.expectEqual(@as(u64, 256 * 5120) * @as(u64, if (R == 16) 2 else 4), a.bytes[1]);
+        try std.testing.expectEqual(blocks[1].experts.shared_gate[0], a.ptr[2]);
+        try F.expect("");
+        try dr.gather(&e, 0x5000, 0x6000, 96, .at(.draft_attn, 1));
+        try F.expect("BRWLRE");
+    }
+    // the next stage's under a MoE gather, at most the rounds' budget; the head's first bytes under the last one
+    try dr.warmNext(&e, 0);
+    var sum: u64 = 0;
+    for (rd.pf_pending.?.bytes) |b| sum += b;
+    try std.testing.expect(sum <= round.prefetch_budget);
+    try std.testing.expectEqual(blocks[1].hc_attn[0], rd.pf_pending.?.ptr[0]);
+    try std.testing.expectEqual(blocks[1].wq_a.words, rd.pf_pending.?.ptr[1]);
+    try dr.gather(&e, 0x5000, 0x6000, 96, .at(.draft_moe, 0));
+    try F.expect("BRWLRE");
+    try dr.warmNext(&e, 1);
+    try std.testing.expectEqual(@as(c_int, 1), rd.pf_pending.?.n);
+    try std.testing.expectEqual(w.head.words, rd.pf_pending.?.ptr[0]);
+    try std.testing.expectEqual(round.prefetch_budget, rd.pf_pending.?.bytes[0]);
+    // (the last stage's folded gather begins and ends apart)
+    _ = try rd.gatherBeginPf(&e, 0x5000, 0x6000, 96, .at(.draft_moe, 1));
+    try F.expect("BRWLR");
+    try rd.joinPrefetch(&e);
+    try F.expect("W");
+    try std.testing.expect(!rd.pf_out and rd.pf_pending == null);
 }
 
 test "TF_DS_DRAFT_HEAD_ROWS: the setting, a stream's head rows, and the check's row comparison" {
