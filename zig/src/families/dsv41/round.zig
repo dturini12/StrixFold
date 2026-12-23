@@ -2261,6 +2261,22 @@ test "TF_DS_ROUND_INDEX_ROWS: a split layer launches the full selection's kernel
                 try std.testing.expectEqual(if (li == 0) rd.ownG(.cbase2) else rd.ownG(.cbase1), at.base);
                 try std.testing.expectEqual(if (li == 0) rd.ownG(.vis2) else rd.ownG(.vis1), at.vis);
             }
+            // with both checks on, the full reference is Triton's whatever its rows, then this rank's rows as above
+            var l: tri.Log = .{ .gpa = gpa, .hash_hook = F.variant };
+            defer l.deinit();
+            const dec_aux: tri_aux.Aux = .{ .topk_i64_tiles = aux.topk_i64_tiles, .index_dec = @as(gpu.Function, undefined), .index_dec_rows = 4 };
+            F.log = &l;
+            F.n = 0;
+            e.t = .{ .log = &l, .aux = &dec_aux };
+            e.round_index = .check;
+            e.index_dec = .check;
+            rd.own = own;
+            rd.has_cblk = li == 2;
+            _ = try indexIds(&e, &rd, &cs, li, li, nb);
+            for (full, l.items.items[0..full.len]) |x, y| try std.testing.expect(std.mem.eql(u8, x.name, y.name) and x.grid[0] == y.grid[0]);
+            var hip: usize = 0;
+            for (l.items.items) |x| hip += @intFromBool(std.mem.eql(u8, x.name, "aux.index_dec"));
+            try std.testing.expectEqual(@as(usize, @intFromBool(li != 2 and mine >= 4)), hip);
             e.index_dec = .off;
         }
     };
