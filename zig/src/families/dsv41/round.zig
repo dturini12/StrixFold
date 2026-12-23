@@ -1025,8 +1025,9 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, 
 /// then the two launches, whose rows the round goes on with; both runs' wo_b rows are kept for checkDenseFuse.
 fn fuseCheck(e: *const Engine, rd: *const Round, ch: *const Chunk, li: usize, calls: []exl3_linear.Call, wo_b: exl3_linear.Call) !void {
     const row = wo_b.layer.n * 4;
+    const f = exl3_linear.pairKernel(e.lin, calls, wo_b, rd.r) orelse return prompt.groupedPair(e, ch, rd.r, calls, wo_b);
     try prompt.fill(e, rd.xb, 0xff, rd.r * wo_b.layer.k * 2);
-    try prompt.groupedPair(e, ch, rd.r, calls, wo_b);
+    try prompt.fusedPair(e, ch, f, rd.r, calls, wo_b);
     try e.ops.copyRows(e.s, wo_b.y, row, rd.fuseRef(e, li, 0), row, row, rd.r);
     try prompt.groupedRotated(e, ch, rd.r, calls);
     var l = [_]exl3_linear.Call{wo_b};
@@ -1034,8 +1035,12 @@ fn fuseCheck(e: *const Engine, rd: *const Round, ch: *const Chunk, li: usize, ca
     try e.ops.copyRows(e.s, wo_b.y, row, rd.fuseRef(e, li, 1), row, row, rd.r);
 }
 
-/// TF_DS_DENSE_FUSE=check, after a synchronized round: every layer's fused wo_b rows against the two launches'.
+var fuse_checked: bool = false; // the first round compared has been logged
+
+/// TF_DS_DENSE_FUSE=check, after a synchronized round: every fused layer's wo_b rows against the two launches'.
 pub fn checkDenseFuse(e: *const Engine, rd: *const Round) !void {
+    if (rd.r > exl3_linear.pair_rows) return; // two launches: nothing to compare
+    var layers: usize = 0;
     const n = rd.r * e.c.hidden * 4;
     const a = std.heap.page_allocator;
     const got = try a.alloc(u8, n);
@@ -1043,7 +1048,8 @@ pub fn checkDenseFuse(e: *const Engine, rd: *const Round) !void {
     const want = try a.alloc(u8, n);
     defer a.free(want);
     for (e.w.layers, 0..) |lay, li| {
-        if (lay.wo_b.dense != 0) continue;
+        if (exl3_linear.pairOf(e.lin, lay.wo_a[0..lay.groups], lay.wo_b) == null) continue;
+        layers += 1;
         try gpu.copyD2H(e.d, got, rd.fuseRef(e, li, 0));
         try gpu.copyD2H(e.d, want, rd.fuseRef(e, li, 1));
         const i = std.mem.indexOfDiff(u8, want, got) orelse continue;
@@ -1051,6 +1057,8 @@ pub fn checkDenseFuse(e: *const Engine, rd: *const Round) !void {
         e.comm.abort(.device_fault);
         return error.DenseFuseMismatch;
     }
+    if (!fuse_checked) std.log.info("dsv41: TF_DS_DENSE_FUSE=check: rank {d}: {d} layers of a {d}-row round equal", .{ e.comm.rank, layers, rd.r });
+    fuse_checked = true;
 }
 
 /// Index layer li's ids of every row into rd.cidx (int64 [R, k]), a split round's gathered from both ranks; returns k.
