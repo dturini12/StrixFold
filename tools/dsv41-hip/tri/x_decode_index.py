@@ -91,7 +91,13 @@ LAYOUTS = [
     ("four_4443", (4, 4, 4, 3)),
     (HETERO_LAYOUT, (4, 4, 4, 4)),
 ]
-LAYOUT_NAMES = tuple(n for n, _ in LAYOUTS)
+# One rank's half of a split round (TF_DS_ROUND_INDEX_ROWS), rows by stream: only when --layouts names them (the analyzer's
+# required matrix is LAYOUTS). They set TF_DS_INDEX_DEC_ROWS: 3 rows, and rows of streams that share no keys.
+HALF_LAYOUTS = [
+    ("half_3", (3,)), ("half_5", (5,)), ("half_13", (1, 3)), ("half_22", (2, 2)), ("half_42", (4, 2)),
+    ("half_44", (4, 4)), ("half_143", (1, 4, 3)),
+]
+LAYOUT_NAMES = tuple(n for n, _ in LAYOUTS + HALF_LAYOUTS)
 
 SENTINEL_BYTE = 0x5A
 SENTINEL_U64 = np.uint64(0x5A5A5A5A5A5A5A5A)
@@ -118,7 +124,7 @@ def prunes(n, k=TOPK):
 def stream_contexts_for(layout, context):
     """Per-stream context lengths: same context for controlled layouts; heterogeneous streams in
     the same bucket (fractions of the cell context) for `hetero_4444`."""
-    rps = dict(LAYOUTS)[layout]
+    rps = dict(LAYOUTS + HALF_LAYOUTS)[layout]
     nstreams = len(rps)
     if layout != HETERO_LAYOUT:
         return [int(context)] * nstreams
@@ -195,10 +201,10 @@ def make_spec(case, variant, layout, rows_per_stream, context, context_label, ra
     }
 
 
-def build_cell_specs(overlap=0.7, pad_blocks=0):
+def build_cell_specs(overlap=0.7, pad_blocks=0, layouts=LAYOUTS):
     """All default benchmark cells: 9 layouts x 6 contexts x the engine's layer cases (a, b, c or d)."""
     specs = []
-    for layout, rps in LAYOUTS:
+    for layout, rps in layouts:
         for label, context in CONTEXT_SPECS:
             bucket = bucket_for(context)
             n_a = bucket // 2
@@ -781,7 +787,8 @@ def main(argv=None):
     rng = np.random.default_rng(args.seed)
     launches, launch_path = load_launches()
 
-    specs = build_cell_specs(overlap=args.overlap, pad_blocks=args.pad_blocks)
+    specs = build_cell_specs(overlap=args.overlap, pad_blocks=args.pad_blocks,
+                             layouts=LAYOUTS + HALF_LAYOUTS if args.layouts else LAYOUTS)
     if args.cases:
         want = set(args.cases.split(","))
         specs = [s for s in specs if s["case"] in want]
