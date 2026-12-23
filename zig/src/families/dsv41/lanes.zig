@@ -1583,6 +1583,7 @@ pub const Lanes = struct {
         try m.pass(tokens[0..n], q0[0..n], slots[0..n], steps, if (race) keys[0..n] else null);
         const pass_ms = @as(f64, @floatFromInt(m.now() - t0)) / 1e6;
         for (asked[0..n]) |l| l.tel.draft.add(pass_ms);
+        m.dr.?.logPass(0, depths[0..n], pass_ms);
         if (self.prof) |*p| {
             p.pass += m.now() - t0;
             p.passes += 1;
@@ -2693,7 +2694,10 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
             .pass => {
                 const f = try PassFrame.read(&r);
                 try r.end();
-                m.pass(f.tokens[0..f.n], f.q0[0..f.n], f.slots[0..f.n], f.steps, f.draftKeys()) catch |err| try refused(m, err);
+                const t0 = m.now();
+                if (m.pass(f.tokens[0..f.n], f.q0[0..f.n], f.slots[0..f.n], f.steps, f.draftKeys())) |_| {
+                    m.dr.?.logPass(1, &.{}, @as(f64, @floatFromInt(m.now() - t0)) / 1e6);
+                } else |err| try refused(m, err);
             },
             .fill_images => if (try followImages(gpa, &r, m, &img_spans, &img_rows)) {
                 // rank 0 sets these rows after sending them; refusing here would split the ranks: the follower ends

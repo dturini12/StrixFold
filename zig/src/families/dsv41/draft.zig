@@ -107,6 +107,51 @@ pub const Probe = struct {
     }
 };
 
+/// TF_DS_DRAFT_CLOCK, TF_DS_DRAFT_PREFETCH: unset or "0" off, "1" on, anything else refused.
+pub fn switchSetting(v: ?[]const u8) error{BadSetting}!bool {
+    return tri_markov.racePartsSetting(v);
+}
+
+/// TF_DS_DRAFT_CLOCK=1: each pass's GPU time by phase, from clock kernels on the pass's stream (in its graph too), for
+/// a stderr line a pass. A phase's time runs from the clock before it to its own, summed over the stages.
+pub const Clock = struct {
+    pub const Phase = enum(u8) { start, attn, gather_attn, moe, gather_moe, head, markov, conf };
+    const phases = @typeInfo(Phase).@"enum".field_names;
+    const cap = 4 * max_stages + 8; // the start, four a stage, the head, the Markov loop, the confidences
+    const words = 1 + 2 * cap;
+
+    buf: u64, // u64 [words]: the count, then each clock and its phase (ops.gpuClock)
+    us: [phases.len]f64 = @splat(0), // the last pass's
+
+    fn mark(k: ?Clock, e: *const Engine, ph: Phase) !void {
+        const c = k orelse return;
+        try e.ops.gpuClock(e.s, c.buf, @backingInt(ph), ph == .start, cap);
+    }
+
+    /// The clocks a pass left (a host copy of `buf`) into `us`.
+    fn read(k: *Clock, h: *const [words]u64) void {
+        k.us = @splat(0);
+        for (1..@max(1, @min(h[0], cap))) |i| {
+            const tag = h[2 + 2 * i] & 0xff;
+            if (tag < phases.len) k.us[tag] += @as(f64, @floatFromInt(h[1 + 2 * i] -% h[1 + 2 * (i - 1)])) / 1e3;
+        }
+    }
+
+    pub const line_max = 512;
+
+    /// A pass's line: its streams, Markov steps, rows through the stages and the head, each stream's asked depth (rank 0;
+    /// rank 1 knows the steps alone), the call's wall time and the phases' GPU time.
+    pub fn line(k: *const Clock, buf: []u8, rank: u32, streams: usize, steps: usize, rows: usize, head_rows: usize, asked: []const usize, ms: f64) ![]const u8 {
+        var w: std.Io.Writer = .fixed(buf);
+        try w.print("{{\"draft_pass\": {{\"rank\": {d}, \"streams\": {d}, \"steps\": {d}, \"rows\": {d}, \"head_rows\": {d}, \"asked\": [", .{ rank, streams, steps, rows, head_rows });
+        for (asked, 0..) |a, i| try w.print("{s}{d}", .{ if (i == 0) "" else ", ", a });
+        try w.print("], \"ms\": {d:.3}, \"us\": {{", .{ms});
+        for (phases[1..], k.us[1..], 0..) |name, us, i| try w.print("{s}\"{s}\": {d:.1}", .{ if (i == 0) "" else ", ", name, us });
+        try w.writeAll("}}}");
+        return w.buffered();
+    }
+};
+
 /// An absorb_many item: a drafting stream's slot, its window rows' taps (bf16 [n, taps * D], contiguous rows) and the
 /// window's first position.
 pub const Item = struct { slot: usize, taps: u64, n: usize, start: usize };
@@ -244,11 +289,13 @@ pub const Drafter = struct {
     ao: u64,
     apos: u64,
     arows: u64,
+    clock: ?Clock = null, // TF_DS_DRAFT_CLOCK: the passes' GPU time by phase
     // the pass's graphs (BatchDraftGraph: one a streams and steps; null: eager)
     graphs: ?*PassGraphs = null,
     // the last pass on the host: each stream's drafts and confidences (`steps` of them)
     streams: usize = 0,
     steps: usize = 0,
+    head_rows: usize = 0, // the rows its head ran on
     drafts: [max_streams][max_block]i64 = undefined,
     confs: [max_streams][max_block]f32 = undefined,
 
@@ -275,6 +322,8 @@ pub const Drafter = struct {
         dr.steps = 0;
         dr.graphs = null;
         dr.race_parts = null;
+        dr.clock = null;
+        dr.head_rows = 0;
         dr.rows = try a.take(6 * R * 8);
         dr.bidx = try a.take(R * pick_pad * 8);
         dr.wlo = try a.take(8);
@@ -468,6 +517,21 @@ pub const Drafter = struct {
         } else std.log.warn("dsv41: TF_DS_MARKOV_RACE_PARTS=1: the kit has no aux.markov_race_part, keeping aux.markov_race", .{});
     }
 
+    /// TF_DS_DRAFT_CLOCK=1, before any pass is captured: a kit without the clock kernel runs without the lines.
+    pub fn useClock(dr: *Drafter, e: *const Engine, a: *prompt.Arena) !void {
+        if (e.ops.gpu_clock == null) return std.log.warn("dsv41: TF_DS_DRAFT_CLOCK=1: the kit has no clock kernel, no drafter pass times", .{});
+        dr.clock = .{ .buf = try a.take(Clock.words * 8) };
+        std.log.info("dsv41: TF_DS_DRAFT_CLOCK=1: a line a drafter pass with its GPU time by phase", .{});
+    }
+
+    /// The last pass's TF_DS_DRAFT_CLOCK line on stderr (nothing when off); `asked`: each stream's asked depth.
+    pub fn logPass(dr: *const Drafter, rank: u32, asked: []const usize, ms: f64) void {
+        const k = &(dr.clock orelse return);
+        var b: [Clock.line_max]u8 = undefined;
+        const text = k.line(&b, rank, dr.streams, dr.steps, dr.streams * dr.n, dr.head_rows, asked, ms) catch return;
+        std.debug.print("{s}\n", .{text});
+    }
+
     /// BatchDraftGraph.run for N streams (tokens at positions q0 in slots): each stream's `steps` drafts and their
     /// confidences into drafts / confs; rings hold positions before q0; `keys` (races()) draw each stream's drafts.
     pub fn pass(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, keys: ?[]const SampleKey, probe: ?Probe) !void {
@@ -517,6 +581,12 @@ pub const Drafter = struct {
         };
         dr.streams = N;
         dr.steps = steps;
+        dr.head_rows = R;
+        if (dr.clock) |*k| {
+            var h: [Clock.words]u64 = undefined;
+            try gpu.copyD2H(e.d, std.mem.sliceAsBytes(&h), k.buf);
+            k.read(&h);
+        }
     }
 
     /// The pass's device work for N streams of `steps` drafts, from the rows' embeddings to the confidence head (its
@@ -527,6 +597,7 @@ pub const Drafter = struct {
         const n = dr.n;
         const R = N * n;
         const d = c.hidden;
+        try Clock.mark(dr.clock, e, .start);
         // the streams: every row's token embedding in each stream, pre (1, 0, 0, 0)
         try tri_basic.embedInit(t, e.w.embed, dr.row(0), dr.h, dr.pre, R, d, c.hc);
         // _stages_fused
@@ -541,13 +612,16 @@ pub const Drafter = struct {
             try Probe.check(probe, .attn_in, j, dr.x);
             try Probe.check(probe, .attn_ring, j, pool.rings[j]);
             try dr.attention(e, ch, pool, j, R);
+            try Clock.mark(dr.clock, e, .attn);
             try Probe.check(probe, .attn_out, j, e.sendOf(dr.pa, dr.ga, R * d * 4));
             if (two2d(e)) |tw| try tw.pairGather(e, dr.pa, dr.ga, R, d, 4) else try e.gatherF32(e.sendOf(dr.pa, dr.ga, R * d * 4), dr.ga, R * d, .at(.draft_attn, j));
+            try Clock.mark(dr.clock, e, .gather_attn);
             try Probe.check(probe, .attn_gather, j, dr.ga);
             pending = dr.ga;
             h = try dr.mix(e, h, &spare, &pending, lay.hc_ffn, dr.pre_a, lay.ffn_norm, pre_f, R);
             try Probe.check(probe, .moe_in, j, dr.x);
             try dr.moe(e, j, R);
+            try Clock.mark(dr.clock, e, .moe);
             try Probe.check(probe, .moe_out, j, e.sendOf(dr.pm, dr.gm, R * d * 4));
             if (two2d(e)) |tw| {
                 try tw.pairGather(e, dr.pm, dr.gm, R, d, 4);
@@ -566,6 +640,7 @@ pub const Drafter = struct {
                 try Probe.check(probe, .moe_gather, j, dr.gm);
                 pending = dr.gm;
             }
+            try Clock.mark(dr.clock, e, .gather_moe); // (the last stage's with its fused post)
             std.mem.swap(u64, &pre, &pre_f);
         }
         if (pending) |gp| try tri_basic.hcPost(t, gp, h, dr.post, dr.comb, h, e.world, R, d);
@@ -576,12 +651,14 @@ pub const Drafter = struct {
         try tri_basic.collapse(t, h, pre, dr.xc, R, d);
         try tri_basic.rmsnorm(t, dr.xc, d, dr.ds.norm, dr.xn, d, c.eps, R, d);
         try prompt.grouped(e, ch, R, &.{e.w.head}, &.{dr.xn}, &.{d}, &.{dr.local}, &.{e.w.head.n}, &.{.f32});
+        try Clock.mark(dr.clock, e, .head);
         try Probe.check(probe, .local, S, dr.local);
         // the Markov loop: out [N, steps + 1], each stream's last token first
         const ts = steps + 1;
         var g: MarkovGather = .{ .e = e, .dst = dr.mg };
         const rc: ?tri_markov.Race = if (race) .{ .f = t.aux.?.markov_race.?, .keys = dr.keys, .parts = dr.race_parts } else null;
         try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run }, rc);
+        try Clock.mark(dr.clock, e, .markov);
         try Probe.check(probe, .markov, S, dr.out);
         // the confidence head: [xc (fp32), the embedding rows the steps read (fp32)] @ conf^T, a stream's first steps rows
         const rank = c.markov_rank;
@@ -595,6 +672,7 @@ pub const Drafter = struct {
         try e.ops.copyRows(e.s, dr.xcf, d * 4, dr.conf_in, w * 4, d * 4, N * steps);
         try e.ops.copyRows(e.s, dr.ef, rank * 4, dr.conf_in + d * 4, w * 4, rank * 4, N * steps);
         try e.blas.xv(dr.conf_in, dr.confw, dr.conf, N * steps, w);
+        try Clock.mark(dr.clock, e, .conf);
     }
 
     /// pre_mix of _stages_fused: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare
@@ -779,6 +857,45 @@ test "draft depths and pass steps as multi.py takes them" {
     try std.testing.expectEqual(@as(usize, 5), passSteps(2, 4, 5, 16, 5));
     try std.testing.expectEqual(@as(usize, 3), passSteps(3, 4, 5, 16, 5));
     try std.testing.expectEqual(@as(usize, 3), passSteps(4, 4, 5, 16, 5));
+}
+
+test "TF_DS_DRAFT_CLOCK: a pass's clocks summed by phase, one JSON line a pass" {
+    try std.testing.expect(!try switchSetting(null));
+    try std.testing.expect(!try switchSetting("0"));
+    try std.testing.expect(try switchSetting("1"));
+    try std.testing.expectError(error.BadSetting, switchSetting("yes"));
+    var k: Clock = .{ .buf = 0 };
+    var h: [Clock.words]u64 = @splat(0);
+    // three stages: 100 us attention, 20 gather, 50 experts, 10 gather each; then head 1400, Markov 300, conf 5
+    const P = Clock.Phase;
+    const marks = [_]struct { P, u64 }{
+        .{ .start, 0 },
+        .{ .attn, 100 }, .{ .gather_attn, 20 }, .{ .moe, 50 }, .{ .gather_moe, 10 },
+        .{ .attn, 100 }, .{ .gather_attn, 20 }, .{ .moe, 50 }, .{ .gather_moe, 10 },
+        .{ .attn, 100 }, .{ .gather_attn, 20 }, .{ .moe, 50 }, .{ .gather_moe, 10 },
+        .{ .head, 1400 }, .{ .markov, 300 }, .{ .conf, 5 },
+    };
+    try std.testing.expect(marks.len <= Clock.cap);
+    var t: u64 = 7_000_000;
+    h[0] = marks.len;
+    for (marks, 0..) |m, i| {
+        t += m[1] * 1000;
+        h[1 + 2 * i] = t;
+        h[2 + 2 * i] = @backingInt(m[0]);
+    }
+    k.read(&h);
+    var b: [Clock.line_max]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "{\"draft_pass\": {\"rank\": 0, \"streams\": 4, \"steps\": 4, \"rows\": 20, \"head_rows\": 16, \"asked\": [4, 2, 3, 1], \"ms\": 6.125, " ++
+            "\"us\": {\"attn\": 300.0, \"gather_attn\": 60.0, \"moe\": 150.0, \"gather_moe\": 30.0, \"head\": 1400.0, \"markov\": 300.0, \"conf\": 5.0}}}",
+        try k.line(&b, 0, 4, 4, 20, 16, &.{ 4, 2, 3, 1 }, 6.125),
+    );
+    // no clock written: zeros; every stream of the largest pool and slow phases fit the line
+    h[0] = 0;
+    k.read(&h);
+    try std.testing.expectEqual(@as(f64, 0), k.us[@backingInt(P.head)]);
+    k.us = @splat(9_999_999.9);
+    _ = try k.line(&b, 1, max_streams, 5, max_rows, max_rows, &@as([max_streams]usize, @splat(5)), 99999.999);
 }
 
 /// error.NotPortedYet with its site on stderr (a request that reaches a path the port lacks names it in the log).
