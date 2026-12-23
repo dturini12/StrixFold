@@ -141,6 +141,53 @@ test "a line's pieces, stamped and not" {
     try std.testing.expectEqual(0, rest.len);
 }
 
+/// ``TF_DONE_TIMES=1``, read at each reply's end: the ``done`` lines say where the time went.
+pub fn doneTimes() bool {
+    return log_time.on(if (std.c.getenv("TF_DONE_TIMES")) |v| std.mem.span(v) else null);
+}
+
+/// What a ``done`` line adds under ``TF_DONE_TIMES``: awake-clock ns, the pass's seconds and a token count, no text.
+pub const Times = struct {
+    received: i96, // the parsed request, before its render (as the reply's time_to_first_token counts)
+    submitted: i96, // handed to the engine
+    began: ?i96, // its prompt pass began
+    first: ?i96, // the first token here
+    pass_s: ?f64, // the prompt pass from its placement on, other streams' rounds between its slices included
+    reasoning: usize,
+
+    /// `` wait_ms= pass_ms= first_ms= reasoning=`` (``-``: not reported); empty when off.
+    pub fn text(t: Times, buf: []u8, on: bool) []const u8 {
+        if (!on) return "";
+        const ms = std.time.ns_per_ms;
+        var w: std.Io.Writer = .fixed(buf);
+        const pass: ?i96 = if (t.pass_s) |s| @intFromFloat(@round(s * 1e9)) else null;
+        const wait: ?i96 = if (t.began) |b| b - t.submitted else null;
+        const first: ?i96 = if (t.first) |f| f - t.received else null;
+        for ([_][]const u8{ "wait", "pass", "first" }, [_]?i96{ wait, pass, first }) |name, ns| {
+            if (ns) |v| w.print(" {s}_ms={d}", .{ name, @as(u64, @intCast(@divTrunc(@max(0, v), ms))) }) catch {} else w.print(" {s}_ms=-", .{name}) catch {};
+        }
+        w.print(" reasoning={d}", .{t.reasoning}) catch {};
+        return w.buffered();
+    }
+};
+
+test "the done line's times: nothing when off, else where the wait, the pass and the first token stood" {
+    const ms = std.time.ns_per_ms;
+    var buf: [160]u8 = undefined;
+    const t: Times = .{ .received = 1000 * ms, .submitted = 1010 * ms, .began = 1260 * ms, .first = 1912 * ms, .pass_s = 0.65, .reasoning = 42 };
+    try std.testing.expectEqualStrings("", t.text(&buf, false));
+    // the wait runs from the submit to the pass, the first token's time from the request's arrival
+    try std.testing.expectEqualStrings(" wait_ms=250 pass_ms=650 first_ms=912 reasoning=42", t.text(&buf, true));
+    // a time the engine did not report is "-", never a made-up number
+    const none: Times = .{ .received = 0, .submitted = 0, .began = null, .first = null, .pass_s = null, .reasoning = 0 };
+    try std.testing.expectEqualStrings(" wait_ms=- pass_ms=- first_ms=- reasoning=0", none.text(&buf, true));
+    // times read on two threads never print a negative wait
+    const early: Times = .{ .received = 0, .submitted = 5 * ms, .began = 4 * ms, .first = 10 * ms, .pass_s = 0.006, .reasoning = 0 };
+    try std.testing.expectEqualStrings(" wait_ms=0 pass_ms=6 first_ms=10 reasoning=0", early.text(&buf, true));
+    const long: Times = .{ .received = 0, .submitted = 0, .began = std.math.maxInt(i64), .first = std.math.maxInt(i64), .pass_s = 1, .reasoning = std.math.maxInt(usize) };
+    try std.testing.expect(std.mem.endsWith(u8, long.text(&buf, true), " reasoning=18446744073709551615"));
+}
+
 test "a request's refused and ended lines" {
     var buf: [1400]u8 = undefined;
     const accents: [301][2]u8 = @splat(.{ 0xc3, 0xa9 }); // two bytes a character, so a byte cut would split one

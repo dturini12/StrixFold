@@ -141,13 +141,17 @@ test "a request refused for room while another stream runs is tried again within
         mutex: std.Io.Mutex = .init,
         done: ?Reason = null,
         tokens: usize = 0,
+        stats: api.Stats = .{},
         fn event(ctx: *anyopaque, _: Id, e: *const Event) void {
             const b: *@This() = @ptrCast(@alignCast(ctx));
             b.mutex.lockUncancelable(std.testing.io);
             defer b.mutex.unlock(std.testing.io);
             switch (e.*) {
                 .tokens => |t| b.tokens += t.len,
-                .finished => |f| b.done = f.reason,
+                .finished => |f| {
+                    b.done = f.reason;
+                    b.stats = f.stats;
+                },
                 else => {},
             }
         }
@@ -173,10 +177,14 @@ test "a request refused for room while another stream runs is tried again within
     while (long.state()[1] == 0) std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
     // the second request's prompt pass is refused once for room (error.ContextFull) while the first stream runs on:
     // it goes back to the queue and is tried again within a second, not only when that stream ends
+    const submitted = std.Io.Clock.awake.now(std.testing.io).toNanoseconds();
     try e.submit(2, &.{ .prompt = &prompt, .max_tokens = 8 }, .{ .ctx = &short, .event = Box.event });
     try std.testing.expectEqual(@as(?Reason, Reason.length), short.waitFor(5000));
     try std.testing.expectEqual(@as(usize, 8), short.state()[1]);
     try std.testing.expectEqual(@as(usize, 0), target.refuse_full);
+    // its pass counts from the try that ran, after the wait for the retry
+    try std.testing.expect(short.stats.prefill_began_ns.? - submitted >= 100 * std.time.ns_per_ms);
+    try std.testing.expect(short.stats.prefill_seconds.? < 0.1);
     try std.testing.expect(long.state()[0] == null);
     e.cancel(1);
     try std.testing.expect(long.waitFor(5000) != null);
