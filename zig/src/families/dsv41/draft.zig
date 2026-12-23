@@ -226,6 +226,7 @@ pub const Drafter = struct {
     msc: tri_markov.Scratch,
     mg: u64, // fp32 [world, max_streams, 4]: a step's gathered bests
     keys: u64, // tri_aux.MarkovKey [max_streams]: a sampled pass's keys (aux.markov_race reads them)
+    race_parts: ?tri_markov.RaceParts = null, // TF_DS_MARKOV_RACE_PARTS: a sampled pass's race over a row's tiles
     out: u64, // int64 [max_streams, n + 1]: each stream's last token, then its drafts
     // the confidence head
     embs: u64, // bf16 [max_rows, rank]: the Markov embedding rows of the tokens each step read
@@ -273,6 +274,7 @@ pub const Drafter = struct {
         dr.streams = 0;
         dr.steps = 0;
         dr.graphs = null;
+        dr.race_parts = null;
         dr.rows = try a.take(6 * R * 8);
         dr.bidx = try a.take(R * pick_pad * 8);
         dr.wlo = try a.take(8);
@@ -457,6 +459,15 @@ pub const Drafter = struct {
         return ax.markov_race != null and dr.mk.races();
     }
 
+    /// TF_DS_MARKOV_RACE_PARTS=1, before any pass is captured: a kit without the kernels keeps aux.markov_race.
+    pub fn useRaceParts(dr: *Drafter, e: *const Engine) void {
+        const ax: tri_aux.Aux = if (e.t.aux) |x| x.* else .{};
+        if (ax.markov_race_part != null and ax.markov_race_finish != null) {
+            dr.race_parts = .{ .part = ax.markov_race_part.?, .finish = ax.markov_race_finish.? };
+            std.log.info("dsv41: TF_DS_MARKOV_RACE_PARTS=1: the drafter's sampled Markov step runs over a row's tiles", .{});
+        } else std.log.warn("dsv41: TF_DS_MARKOV_RACE_PARTS=1: the kit has no aux.markov_race_part, keeping aux.markov_race", .{});
+    }
+
     /// BatchDraftGraph.run for N streams (tokens at positions q0 in slots): each stream's `steps` drafts and their
     /// confidences into drafts / confs; rings hold positions before q0; `keys` (races()) draw each stream's drafts.
     pub fn pass(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, keys: ?[]const SampleKey, probe: ?Probe) !void {
@@ -569,7 +580,7 @@ pub const Drafter = struct {
         // the Markov loop: out [N, steps + 1], each stream's last token first
         const ts = steps + 1;
         var g: MarkovGather = .{ .e = e, .dst = dr.mg };
-        const rc: ?tri_markov.Race = if (race) .{ .f = t.aux.?.markov_race.?, .keys = dr.keys } else null;
+        const rc: ?tri_markov.Race = if (race) .{ .f = t.aux.?.markov_race.?, .keys = dr.keys, .parts = dr.race_parts } else null;
         try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run }, rc);
         try Probe.check(probe, .markov, S, dr.out);
         // the confidence head: [xc (fp32), the embedding rows the steps read (fp32)] @ conf^T, a stream's first steps rows

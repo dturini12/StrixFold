@@ -67,6 +67,7 @@ names the source commit and its author in the message. Thanks to everyone below.
 | ashhart a442ce6b9 | evilpsycho42 | A streamed Anthropic `message_start` carries the prompt's token count |
 | ashhart 30f05c6d4 | ashhart | A failed round, a cancellation or a close ends every job it holds, even when memory runs out |
 | bertholomus cf6aae2b8 | evilpsycho42 | A prompt ending within the window past a kept state resumes an earlier one and keeps it |
+| StrixFold PR #96, 78a14fae0 (part) | Oren Aksakal | `MARKOV_RACE_PARTS`: the drafter's sampled Markov step over a row's tiles, then their reduce, in place of one workgroup a row (off by default) |
 | bertholomus a6fed17ee | bertholomus | A kept state the lanes would refuse is passed over for an earlier one; each refusal says why |
 | bertholomus 33b521d7d | bertholomus | A follower whose GPU failed for good stops at once, so rank 0 stops too (rewritten for HIP) |
 | ashhart 4ded1802d (part) | Jay Leaton | `SCHEMA_PROMPT`: a request's `response_format` schema shown in its prompt as DeepSeek's encoder writes it, "## Response Format" (off by default) |

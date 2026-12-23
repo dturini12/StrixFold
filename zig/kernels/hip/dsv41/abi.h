@@ -445,6 +445,19 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_args, n_cols) == 92, "n_cols");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_args, id0) == 96, "id0");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_args, step) == 100, "step");
 
+// aux.markov_race_part and _finish: tri_aux.MarkovRacePartsArgs; pv / pi [n_rows, n_part] hold the tiles' bests
+typedef struct {
+    tf_ds_aux_markov_race_args a;
+    uint64_t pv, pi;
+    int32_t n_part, pad0;
+} tf_ds_aux_markov_race_parts_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_markov_race_parts_args) == 128, "tf_ds_aux_markov_race_parts_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_parts_args, a) == 0, "a");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_parts_args, pv) == 104, "pv");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_parts_args, pi) == 112, "pi");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_parts_args, n_part) == 120, "n_part");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_parts_args, pad0) == 124, "pad0");
+
 /* exl3.rot_in_batch and exl3.gemm_batch (exl3.hip, exl3_prefill.zig): up to 4 prompt-chunk dense linears per launch. */
 #define TF_DS_EXL3_PBATCH_MAX 4
 

@@ -17,7 +17,13 @@
  * bit) as (value, token id, 0, 0) fp32 into send[r], what _finish hands the ranks' gather and _pick reads.
  * g is fp32: the host's u (the double nearest ((bits >> 11) + 0.5) 2^-53), -log(u) from u below a half and from
  * 1 - u above it, within a few fp32 ulps of the host's double (a difference decides only near ties).
- * Work: a row a block (1024 threads, 32 waves), a thread every 1024th column. */
+ * Work: a row a block (1024 threads, 32 waves), a thread every 1024th column.
+ *
+ * tf_ds_aux_markov_race_part and tf_ds_aux_markov_race_finish are the same race spread over the compute units
+ * (TF_DS_MARKOV_RACE_PARTS; from Oren Aksakal's 78a14fae0, StrixFold PR #96): a block a tile of 1024 columns, then a
+ * reduce of the row's tiles. A column's value is the same fp32 operations on the same bytes, and better() on distinct
+ * ids is a strict total order, so any split of the columns has the same best: send is bit for bit
+ * tf_ds_aux_markov_race's. */
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <stdint.h>
@@ -53,6 +59,12 @@ __device__ inline float gumbel(uint64_t bits) {
 __device__ inline bool better(float v, int i, float bv, int bi) {
     const bool n1 = v != v, n2 = bv != bv;
     return (n1 && (!n2 || i < bi)) || (!n1 && !n2 && (v > bv || (v == bv && i < bi)));
+}
+
+// a column's value as tf_ds_aux_markov_race's loop computes it (written out there: that kernel's code stays as it was)
+__device__ inline float race_value(float lg, uint16_t bias, bool sampled, float inv_t, uint64_t h, int id) {
+    const float score = lg + __half2float(__ushort_as_half(bias));
+    return sampled ? score * inv_t + gumbel(mix64(h ^ (uint64_t)id)) : score;
 }
 }  // namespace
 
@@ -116,4 +128,123 @@ extern "C" __global__ __launch_bounds__(1024) void tf_ds_aux_markov_race(tf_ds_a
         send[2] = 0.0f;
         send[3] = 0.0f;
     }
+}
+
+// The best of row blockIdx.y's columns [tile * 1024, tile * 1024 + 1024) into pv / pi [r, tile]: a thread 4 columns.
+extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_markov_race_part(tf_ds_aux_markov_race_parts_args p) {
+    const tf_ds_aux_markov_race_args& a = p.a;
+    const int tile = blockIdx.x;
+    const int r = blockIdx.y;
+    if (r >= a.n_rows || tile >= p.n_part) return;
+    const float ninf = -__int_as_float(0x7f800000);
+    const int64_t tok = gp<const int64_t>(a.tok)[(int64_t)r * a.t_stride];
+    const int32_t slot = gp<const int32_t>(a.slot)[tok];
+    const TF_GLOBAL uint16_t* bias =
+        slot >= 0 ? gp<const uint16_t>(a.cache) + (int64_t)slot * a.c_row : gp<const uint16_t>(a.stage) + (int64_t)r * a.s_row;
+    const TF_GLOBAL float* lg = gp<const float>(a.lg) + (int64_t)r * a.l_row;
+    const TF_GLOBAL tf_ds_markov_key* kp = gp<const tf_ds_markov_key>(a.keys) + r;
+    const float inv_t = kp->inv_t;
+    const bool sampled = inv_t > 0.0f;
+    const uint64_t h = mix64(mix64(kp->seed + 0x9E3779B97F4A7C15ull) ^ ((kp->position + (uint64_t)a.step) * 0xD1B54A32D192ED03ull));
+    float bv = ninf;
+    int bi = 0x7fffffff;
+    const int c0 = tile * 1024 + (int)threadIdx.x * 4;
+    if (c0 + 3 < a.n_cols && ((uintptr_t)(lg + c0) & 15) == 0 && ((uintptr_t)(bias + c0) & 7) == 0) {
+        const float4 l4 = *(const TF_GLOBAL float4*)(lg + c0);
+        const uint2 b4 = *(const TF_GLOBAL uint2*)(bias + c0);
+        const float ls[4] = {l4.x, l4.y, l4.z, l4.w};
+        const uint16_t bs[4] = {(uint16_t)b4.x, (uint16_t)(b4.x >> 16), (uint16_t)b4.y, (uint16_t)(b4.y >> 16)};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int id = a.id0 + c0 + j;
+            const float v = race_value(ls[j], bs[j], sampled, inv_t, h, id);
+            if (better(v, id, bv, bi)) {
+                bv = v;
+                bi = id;
+            }
+        }
+    } else {
+        for (int c = c0; c < c0 + 4 && c < a.n_cols; ++c) {
+            const int id = a.id0 + c;
+            const float v = race_value(lg[c], bias[c], sampled, inv_t, h, id);
+            if (better(v, id, bv, bi)) {
+                bv = v;
+                bi = id;
+            }
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down(bv, off, 32);
+        const int oi = __shfl_down(bi, off, 32);
+        if (better(ov, oi, bv, bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) {
+        sv[warp] = bv;
+        si[warp] = bi;
+    }
+    __syncthreads();
+    if (warp != 0) return;
+    bv = lane < 8 ? sv[lane] : ninf;
+    bi = lane < 8 ? si[lane] : 0x7fffffff;
+    for (int off = 4; off > 0; off >>= 1) {
+        const float ov = __shfl_down(bv, off, 32);
+        const int oi = __shfl_down(bi, off, 32);
+        if (better(ov, oi, bv, bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    if (lane == 0) {
+        gp<float>(p.pv)[(int64_t)r * p.n_part + tile] = bv;
+        gp<int32_t>(p.pi)[(int64_t)r * p.n_part + tile] = bi;
+    }
+}
+
+// The best of row r's tiles as tf_ds_aux_markov_race's (value, token id, 0, 0) into send[r].
+extern "C" __global__ __launch_bounds__(64) void tf_ds_aux_markov_race_finish(tf_ds_aux_markov_race_parts_args p) {
+    const int r = blockIdx.x;
+    if (r >= p.a.n_rows) return;
+    const TF_GLOBAL float* pv = gp<const float>(p.pv) + (int64_t)r * p.n_part;
+    const TF_GLOBAL int32_t* pi = gp<const int32_t>(p.pi) + (int64_t)r * p.n_part;
+    float bv = -__int_as_float(0x7f800000);
+    int bi = 0x7fffffff;
+    for (int t = threadIdx.x; t < p.n_part; t += 64) {
+        if (better(pv[t], pi[t], bv, bi)) {
+            bv = pv[t];
+            bi = pi[t];
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down(bv, off, 32);
+        const int oi = __shfl_down(bi, off, 32);
+        if (better(ov, oi, bv, bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    __shared__ float sv[2];
+    __shared__ int si[2];
+    const int warp = threadIdx.x >> 5;
+    if ((threadIdx.x & 31) == 0) {
+        sv[warp] = bv;
+        si[warp] = bi;
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    if (better(sv[1], si[1], bv, bi)) {
+        bv = sv[1];
+        bi = si[1];
+    }
+    TF_GLOBAL float* send = gp<float>(p.a.send) + 4 * (int64_t)r;
+    send[0] = bv;
+    send[1] = (float)(bi == 0x7fffffff ? p.a.id0 : bi);
+    send[2] = 0.0f;
+    send[3] = 0.0f;
 }

@@ -692,6 +692,10 @@ fn markovRace(r: *Receipt, e: *const Env) !void {
     const tri_aux = dsv41.tri_aux;
     const ax = try hip_load.aux(e.kit, tri_aux.Which.triton);
     const f = ax.markov_race orelse return r.expect(false, "the kit has no aux.markov_race", .{});
+    const parts: tri_markov.RaceParts = .{
+        .part = ax.markov_race_part orelse return r.expect(false, "the kit has no aux.markov_race_part", .{}),
+        .finish = ax.markov_race_finish orelse return r.expect(false, "the kit has no aux.markov_race_finish", .{}),
+    };
     const t: dsv41.tri.Tri = .{ .stream = e.s };
     const nc = 64640; // a TP2 rank's vocabulary columns
     const rows = 6;
@@ -715,8 +719,16 @@ fn markovRace(r: *Receipt, e: *const Env) !void {
     for ([_]usize{ 2 * block + 1, 3 * block + 3 }) |q| for ([_]usize{ 40_000, 123, 64_000 }) |c| {
         lg[q * nc + c] = std.math.nan(f32);
     };
+    // step 4: a sampled (cached) and a greedy (staged) row all -inf, a sampled row all NaN
+    for ([_]usize{ 4, 5 }) |row| @memset(lg[(row * block + 4) * nc ..][0..nc], -std.math.inf(f32));
+    @memset(lg[(0 * block + 4) * nc ..][0..nc], std.math.nan(f32));
     for (cache, 0..) |*v, i| v.* = @floatCast(@as(f32, @floatFromInt(@as(i64, @intCast(mix(i + 7) % 4001)) - 2000)) / 1000.0);
     for (stage, 0..) |*v, i| v.* = @floatCast(@as(f32, @floatFromInt(@as(i64, @intCast(mix(i + 11) % 4001)) - 2000)) / 1000.0);
+    // the greedy row 5's best at step i, tied across tiles, threads and waves from column i * 1000 + 23 on
+    for (0..4) |i| for ([_]usize{ 1023, 1024, 2047, 5000, 5001, nc - 1 }) |c| {
+        stage[5 * nc + c] = 0;
+        if (c >= i * 1000 + 23) lg[(5 * block + i) * nc + c] = 20.0;
+    };
     @memset(slot, -1);
     // each row's previous token at every step: rows 1 and 4 read cached bias rows, the others their staging rows
     var tok: [rows * ts]i64 = undefined;
@@ -749,6 +761,11 @@ fn markovRace(r: *Receipt, e: *const Env) !void {
     defer dkeys.free();
     var dsend = try gpu.DeviceBuffer.alloc(e.d, rows * 4 * 4);
     defer dsend.free();
+    const n_part = (nc + 1023) / 1024;
+    var dpv = try gpu.DeviceBuffer.alloc(e.d, rows * n_part * 4);
+    defer dpv.free();
+    var dpi = try gpu.DeviceBuffer.alloc(e.d, rows * n_part * 4);
+    defer dpi.free();
     var cases: usize = 0;
     var near: usize = 0;
     var nans: usize = 0;
@@ -789,7 +806,7 @@ fn markovRace(r: *Receipt, e: *const Env) !void {
             const gi: u32 = @intFromFloat(got[row * 4 + 1]);
             try r.expect(got[row * 4 + 2] == 0 and got[row * 4 + 3] == 0, "id0 {d} step {d} row {d}: send[2..] not 0", .{ id0, i, row });
             if (key.inv_t > 0) {
-                try r.expect(@abs(gv - want[0]) <= 1e-4 * @max(1.0, @abs(want[0])), "id0 {d} step {d} row {d}: value {d}, host {d}", .{ id0, i, row, gv, want[0] });
+                try r.expect(gv == want[0] or @abs(gv - want[0]) <= 1e-4 * @max(1.0, @abs(want[0])), "id0 {d} step {d} row {d}: value {d}, host {d}", .{ id0, i, row, gv, want[0] });
                 if (want[0] - second < 1e-4) {
                     near += 1;
                     continue;
@@ -798,6 +815,27 @@ fn markovRace(r: *Receipt, e: *const Env) !void {
             } else {
                 try r.expect(gi == want[1] and gv == want[0], "id0 {d} step {d} row {d} (greedy): ({d}, {d}), host ({d}, {d})", .{ id0, i, row, gv, gi, want[0], want[1] });
             }
+        }
+    };
+    // the race over a row's tiles writes the same bytes, also at a width that ends inside a tile
+    var same: usize = 0;
+    for ([_]usize{ nc, 1153 }) |cols| for ([_]usize{ 1, 4, rows }) |n| for ([_]u32{ 0, nc }) |id0| for (0..block) |i| {
+        const a: tri_aux.MarkovRaceArgs = .{
+            .lg = dlg.ptr + 4 * i * nc, .tok = dtok.ptr + 8 * i, .slot = dslot.ptr, .cache = dcache.ptr, .stage = dstage.ptr, .keys = dkeys.ptr, .send = dsend.ptr,
+            .l_row = block * nc, .t_stride = ts, .c_row = nc, .s_row = nc, .n_rows = @intCast(n), .n_cols = @intCast(cols), .id0 = @intCast(id0), .step = @intCast(i),
+        };
+        var got: [2][rows * 4]u32 = undefined;
+        for (&got, 0..) |*g, k| {
+            const sentinel: [rows * 4]f32 = @splat(-7.5);
+            try dsend.upload(0, std.mem.sliceAsBytes(sentinel[0..]));
+            if (k == 0) try tri_markov.race(t, f, a) else try tri_markov.raceParts(t, parts, .{ .a = a, .pv = dpv.ptr, .pi = dpi.ptr, .n_part = @intCast((cols + 1023) / 1024) });
+            try download(e, dsend, 0, g[0..]);
+        }
+        for (0..rows) |row| {
+            const w = got[0][row * 4 ..][0..4];
+            const g = got[1][row * 4 ..][0..4];
+            try r.expect(std.mem.eql(u32, w, g), "tiles, {d} columns, {d} rows, id0 {d} step {d} row {d}: {any}, one workgroup {any}", .{ cols, n, id0, i, row, g.*, w.* });
+            same += 1;
         }
     };
     // its time a launch: 200 steps of four rows queued, then one wait
@@ -811,8 +849,15 @@ fn markovRace(r: *Receipt, e: *const Env) !void {
     for (0..200) |_| try tri_markov.race(t, f, a4);
     try e.s.synchronize();
     const us = @as(f64, @floatFromInt(nowNs() - t0)) / 200.0 / 1000.0;
-    r.note("{d} rows of {d} columns (both vocabulary halves, steps 0-{d}, cached and staged bias rows, keys at inv_t 1, 1/0.7, 4, 0.5 and two greedy rows): greedy rows equal the host's (value, token); sampled rows' values within 1e-4 and their tokens the host's ({d} within 1e-4 of the runner-up, not compared); {d} rows with NaNs give the first NaN, _score's order; {d:.1} us a four-row launch", .{ cases, nc, block - 1, near, nans, us });
-    try r.expect(nans == 4, "{d} rows with NaNs, 4 placed", .{nans});
+    const p4: tri_aux.MarkovRacePartsArgs = .{ .a = a4, .pv = dpv.ptr, .pi = dpi.ptr, .n_part = n_part };
+    for (0..20) |_| try tri_markov.raceParts(t, parts, p4);
+    try e.s.synchronize();
+    const t1 = nowNs();
+    for (0..200) |_| try tri_markov.raceParts(t, parts, p4);
+    try e.s.synchronize();
+    const us_parts = @as(f64, @floatFromInt(nowNs() - t1)) / 200.0 / 1000.0;
+    r.note("{d} rows of {d} columns (both vocabulary halves, steps 0-{d}, cached and staged bias rows, keys at inv_t 1, 1/0.7, 4, 0.5 and two greedy rows): greedy rows equal the host's (value, token); sampled rows' values within 1e-4 and their tokens the host's ({d} within 1e-4 of the runner-up, not compared); {d} rows with NaNs give the first NaN, _score's order; {d:.1} us a four-row launch; over a row's tiles {d} rows of the same bytes, {d:.1} us", .{ cases, nc, block - 1, near, nans, us, same, us_parts });
+    try r.expect(nans == 6, "{d} rows with NaNs, 6 placed", .{nans});
 }
 
 // ---- the profile clock

@@ -43,11 +43,32 @@ pub const Gather = struct {
 };
 
 /// A sampled pass's draws (HIP): aux.markov_race and the rows' keys (tri_aux.MarkovKey [rows], on the device).
-pub const Race = struct { f: gpu.Function, keys: u64 };
+pub const Race = struct {
+    f: gpu.Function,
+    keys: u64,
+    parts: ?RaceParts = null, // the race over a row's tiles instead (TF_DS_MARKOV_RACE_PARTS), the same bits
+};
+
+/// aux.markov_race_part and aux.markov_race_finish.
+pub const RaceParts = struct { part: gpu.Function, finish: gpu.Function };
+
+/// TF_DS_MARKOV_RACE_PARTS: unset or "0" off, "1" on, anything else refused.
+pub fn racePartsSetting(v: ?[]const u8) error{BadSetting}!bool {
+    const s = v orelse return false;
+    if (std.mem.eql(u8, s, "0")) return false;
+    if (std.mem.eql(u8, s, "1")) return true;
+    return error.BadSetting;
+}
 
 /// aux.markov_race's launch: a row a workgroup.
 pub fn race(t: Tri, f: gpu.Function, a: tri_aux.MarkovRaceArgs) !void {
     return t.runHipBlock("aux.markov_race", f, .{ @intCast(a.n_rows), 1, 1 }, tri_aux.markov_race_block, a);
+}
+
+/// aux.markov_race over the compute units: a workgroup a tile of a row (its best into pv / pi), then a workgroup a row.
+pub fn raceParts(t: Tri, f: RaceParts, a: tri_aux.MarkovRacePartsArgs) !void {
+    try t.runHipBlock("aux.markov_race_part", f.part, .{ @intCast(a.n_part), @intCast(a.a.n_rows), 1 }, tri_aux.markov_race_part_block, a);
+    try t.runHipBlock("aux.markov_race_finish", f.finish, .{ @intCast(a.a.n_rows), 1, 1 }, tri_aux.markov_race_finish_block, a);
 }
 
 extern "c" fn logf(x: f32) f32;
@@ -185,12 +206,13 @@ pub const Markov = struct {
         const nc = m.n_cols;
         const tok = out + 8 * i;
         try m.bias(t, tok, ts, m.slot, sc.stage, m.cols, n);
-        try race(t, rc.f, .{
+        const a: tri_aux.MarkovRaceArgs = .{
             .lg = lg + 4 * i * nc,          .tok = tok,                  .slot = m.slot,              .cache = m.cache,
             .stage = sc.stage,              .keys = rc.keys,             .send = sc.send,             .l_row = @intCast(block * nc),
             .t_stride = @intCast(ts),       .c_row = @intCast(m.cols),   .s_row = @intCast(m.cols),   .n_rows = @intCast(n),
             .n_cols = @intCast(nc),         .id0 = @intCast(m.seg0 * nc), .step = @intCast(i),
-        });
+        };
+        if (rc.parts) |f| try raceParts(t, f, .{ .a = a, .pv = sc.pv, .pi = sc.pi, .n_part = @intCast(m.n_part) }) else try race(t, rc.f, a);
         return sc.send;
     }
 
@@ -405,6 +427,50 @@ test "a sampled pass's steps: each step's bias, the race at its position, then t
     // a single rank (no gather to hand the bests to) keeps the Triton steps
     const one = try Markov.init(cfg, .{ .rank = 0, .world = 1 }, elsewhere, elsewhere, elsewhere);
     try std.testing.expect(!one.races());
+}
+
+test "TF_DS_MARKOV_RACE_PARTS: values 0 and 1 only, unset off" {
+    try std.testing.expect(!try racePartsSetting(null));
+    try std.testing.expect(!try racePartsSetting("0"));
+    try std.testing.expect(try racePartsSetting("1"));
+    for ([_][]const u8{ "", "2", "on" }) |v| try std.testing.expectError(error.BadSetting, racePartsSetting(v));
+}
+
+test "a sampled step over a row's tiles: the race's own arguments, the tiles' bests in the scratch, then their reduce" {
+    var one: tri.Log = .{ .gpa = std.testing.allocator };
+    defer one.deinit();
+    var log: tri.Log = .{ .gpa = std.testing.allocator };
+    defer log.deinit();
+    const cfg = try modelConfig();
+    var m = try Markov.init(cfg, .{ .rank = 1, .world = tp }, elsewhere, elsewhere, 0x7a00_0000_0000);
+    m.cache = 0x7a00_0000_1000;
+    const Ranks = struct {
+        fn run(_: *anyopaque, send: u64, _: usize, _: usize) anyerror!u64 {
+            return send;
+        }
+    };
+    var ranks: u8 = 0;
+    const gather: Gather = .{ .ctx = &ranks, .run = Ranks.run };
+    const sc: Scratch = .{ .pv = 0x7c00_0000_0000, .pi = 0x7c00_0000_0100, .send = 0x7c00_0000_0200, .stage = 0x7c00_0000_0300 };
+    const f: gpu.Function = undefined; // the log takes the launch
+    try m.steps(.{ .log = &one }, 0x7900_0000_0000, 0x7b00_0000_0000, 4, 3, cfg.dspark_block, 3, sc, gather, .{ .f = f, .keys = 0x7800_0000_0000 });
+    try m.steps(.{ .log = &log }, 0x7900_0000_0000, 0x7b00_0000_0000, 4, 3, cfg.dspark_block, 3, sc, gather, .{ .f = f, .keys = 0x7800_0000_0000, .parts = .{ .part = f, .finish = f } });
+    try std.testing.expectEqual(@as(usize, 12), log.items.items.len);
+    // the tiles cover the rank's columns
+    try std.testing.expect(m.n_part * bc >= m.n_cols and (m.n_part - 1) * bc < m.n_cols);
+    const names = [_][]const u8{ "_bias", "aux.markov_race_part", "aux.markov_race_finish", "_pick" };
+    for (log.items.items, 0..) |k, j| {
+        try std.testing.expectEqualStrings(names[j % 4], k.name);
+        if (j % 4 != 1 and j % 4 != 2) continue;
+        const part = j % 4 == 1;
+        try std.testing.expectEqual(if (part) [3]u32{ @intCast(m.n_part), 3, 1 } else [3]u32{ 3, 1, 1 }, k.grid);
+        try std.testing.expectEqual(@as(u32, if (part) tri_aux.markov_race_part_block else tri_aux.markov_race_finish_block), k.block);
+        const a = log.hipArgs(tri_aux.MarkovRacePartsArgs, j);
+        try std.testing.expectEqual(one.hipArgs(tri_aux.MarkovRaceArgs, j / 4 * 3 + 1), a.a);
+        try std.testing.expectEqual(sc.pv, a.pv);
+        try std.testing.expectEqual(sc.pi, a.pi);
+        try std.testing.expectEqual(@as(i32, @intCast(m.n_part)), a.n_part);
+    }
 }
 
 test "raceGumbel is the sampler's draw of the same key bits" {
