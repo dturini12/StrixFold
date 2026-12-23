@@ -287,6 +287,7 @@ pub const Round = struct {
     has_cblk: bool = false,
     cidx: u64, // int64 [R rounded up to even, index_topk]
     own: ?index_rows.Plan = null, // this round's split of the index selection (indexSplit)
+    dec_ref: u64 = 0, // TF_DS_INDEX_DEC=check: int64 [index layers, 2, R, index_topk], then the pools [2, R, dec_pool] (decRef)
     cidx_ref: u64 = 0, // TF_DS_ROUND_INDEX_ROWS=check: int64 [index layers, 2, R, index_topk] (cidxRef)
     kk: usize = 0,
     ktop: u64, // int64 [R, index_topk]: torch's top-k values
@@ -443,10 +444,12 @@ pub const Round = struct {
         rd.cidx = try a.take(evenRows(R) * c.index_topk * 8);
         rd.own = null;
         rd.cidx_ref = 0;
-        if (e.round_index == .check) {
+        rd.dec_ref = 0;
+        if (e.round_index == .check or e.index_dec == .check) {
             var n: usize = 0;
             for (w.layers) |lay| n += @intFromBool(lay.idx_wq_b != null);
-            rd.cidx_ref = try a.take(n * 2 * R * c.index_topk * 8);
+            if (e.round_index == .check) rd.cidx_ref = try a.take(n * 2 * R * c.index_topk * 8);
+            if (e.index_dec == .check) rd.dec_ref = try a.take(n * 2 * R * c.index_topk * 8 + 2 * R * decPool(c));
         }
         rd.ktop = try a.take(R * c.index_topk * 8);
         rd.tmax = try a.take(R * (nb_max / tri_index.tile + 1) * 8);
@@ -725,6 +728,18 @@ pub const Round = struct {
         return rd.glue + @as(u64, glue_n + std.mem.indexOfScalar(Glue, &own_glue, k).?) * max_rows * 8;
     }
 
+    /// Index layer li's block `which` of dec_ref (0: Triton's ids of this rank's rows, 1: aux.index_dec's).
+    fn decRef(rd: *const Round, e: *const Engine, li: usize, which: usize) u64 {
+        var n: usize = 0;
+        for (e.w.layers[0..li]) |lay| n += @intFromBool(lay.idx_wq_b != null);
+        return rd.dec_ref + (2 * n + which) * e.round_rows * e.c.index_topk * 8;
+    }
+
+    /// The candidate source's pools of the same two runs, after the ids.
+    fn decPoolRef(rd: *const Round, e: *const Engine, which: usize) u64 {
+        return rd.decRef(e, e.w.layers.len, 0) + which * e.round_rows * decPool(e.c);
+    }
+
     /// Index layer li's block `which` of cidx_ref (0: every row selected here, 1: the round's cidx).
     fn cidxRef(rd: *const Round, e: *const Engine, li: usize, which: usize) u64 {
         var n: usize = 0;
@@ -996,13 +1011,44 @@ fn indexIds(e: *const Engine, rd: *Round, cs: *const Caches, li: usize, src: usi
     const R = rd.r;
     const vis: Glue = if (e.w.layers[li].ratio == 1) .vis1 else .vis2;
     const cbase: Glue = if (e.w.layers[li].ratio == 1) .cbase1 else .cbase2;
-    const own = rd.own orelse return indexSelect(e, rd, cs, li, src, nb, rd.g(vis), rd.g(cbase), 0, R, rd.cidx);
+    const own = rd.own orelse return indexSelectOwn(e, rd, cs, li, src, nb, rd.g(vis), rd.g(cbase), 0, R, rd.cidx);
     if (e.round_index == .check) _ = try indexSelect(e, rd, cs, li, src, nb, rd.g(vis), rd.g(cbase), 0, R, rd.cidxRef(e, li, 0));
     const row = @min(e.c.index_topk, nb) * 8;
     const mine = rd.cidx + own.first * row;
-    const kk = try indexSelect(e, rd, cs, li, src, nb, rd.ownG(vis), rd.ownG(cbase), own.first, own.end - own.first, mine);
+    const kk = try indexSelectOwn(e, rd, cs, li, src, nb, rd.ownG(vis), rd.ownG(cbase), own.first, own.end - own.first, mine);
     try e.comm.allGather(.at(.round_index, li), mine, rd.cidx, own.wire_rows * kk, .i64, e.s);
     if (e.round_index == .check) try e.ops.copyRows(e.s, rd.cidx, row, rd.cidxRef(e, li, 1), row, row, R);
+    return kk;
+}
+
+/// Bytes a row of the candidate source's pool: its block ids, or the block mask of a bucket the pool covers.
+fn decPool(c: *const @import("config.zig").Config) usize {
+    return c.candidate_blocks * 4;
+}
+
+/// Whether aux.index_dec scores index layer li's `rows` rows over nb keys: the layers after the candidate source read its
+/// pool, which Triton keeps.
+fn decLayer(e: *const Engine, li: usize, rows: usize, nb: usize) bool {
+    return li <= e.c.candidate_source and tri_index.decTakes(e.t, rows, nb);
+}
+
+/// indexSelect; under TF_DS_INDEX_DEC=check a layer aux.index_dec takes runs on Triton first, both runs' ids (and the
+/// candidate source's pools) kept for checkIndexDec.
+fn indexSelectOwn(e: *const Engine, rd: *Round, cs: *const Caches, li: usize, src: usize, nb: usize, vis: u64, cbase: u64, first: usize, rows: usize, out: u64) !usize {
+    if (e.index_dec != .check or !decLayer(e, li, rows, nb)) return indexSelect(e, rd, cs, li, src, nb, vis, cbase, first, rows, out);
+    var aux = e.t.aux.?.*;
+    aux.index_dec = null;
+    var et = e.*;
+    et.t.aux = &aux;
+    var kk: usize = 0;
+    for ([_]*const Engine{ &et, e }, 0..) |x, which| {
+        kk = try indexSelect(x, rd, cs, li, src, nb, vis, cbase, first, rows, out);
+        try e.ops.copyRows(e.s, out, kk * 8, rd.decRef(e, li, which), kk * 8, kk * 8, rows);
+        if (li != e.c.candidate_source) continue;
+        const pool = if (rd.has_cblk) decPool(e.c) else nb / e.c.candidate_block;
+        const at = if (rd.has_cblk) rd.cblk else rd.cand;
+        try e.ops.copyRows(e.s, at + first * pool, pool, rd.decPoolRef(e, which), pool, pool, rows);
+    }
     return kk;
 }
 
@@ -1086,6 +1132,34 @@ pub fn checkIndexRows(e: *const Engine, rd: *const Round) !void {
         e.comm.abort(.device_fault);
         return error.IndexRowsMismatch;
     }
+}
+
+/// TF_DS_INDEX_DEC=check, after a synchronized round: aux.index_dec's ids and candidate pools against Triton's.
+pub fn checkIndexDec(e: *const Engine, rd: *const Round) !void {
+    const rows = if (rd.own) |o| o.end - o.first else rd.r;
+    const a = std.heap.page_allocator;
+    for (e.w.layers, 0..) |lay, li| {
+        if (lay.idx_wq_b == null) continue;
+        const nb = rd.bucket / lay.ratio;
+        if (!decLayer(e, li, rows, nb)) continue;
+        try sameRows(e, a, li, "id", rd.decRef(e, li, 0), rd.decRef(e, li, 1), rows, e.c.index_topk * 8, 8);
+        if (li != e.c.candidate_source) continue;
+        const ids = nb > e.c.candidate_blocks * e.c.candidate_block;
+        try sameRows(e, a, li, "pool", rd.decPoolRef(e, 0), rd.decPoolRef(e, 1), rows, if (ids) decPool(e.c) else nb / e.c.candidate_block, if (ids) 4 else 1);
+    }
+}
+
+fn sameRows(e: *const Engine, a: std.mem.Allocator, li: usize, what: []const u8, want_at: u64, got_at: u64, rows: usize, row: usize, item: usize) !void {
+    const want = try a.alloc(u8, rows * row);
+    defer a.free(want);
+    const got = try a.alloc(u8, rows * row);
+    defer a.free(got);
+    try gpu.copyD2H(e.d, want, want_at);
+    try gpu.copyD2H(e.d, got, got_at);
+    const i = std.mem.indexOfDiff(u8, want, got) orelse return;
+    std.log.err("dsv41: TF_DS_INDEX_DEC=check: rank {d} layer {d} row {d} of its {d}: {s} {d} differs between aux.index_dec and Triton", .{ e.comm.rank, li, i / row, rows, what, i % row / item });
+    e.comm.abort(.device_fault);
+    return error.IndexDecMismatch;
 }
 
 /// A compressed layer's kv source (compressor latent, indexer keys) rotated and stored to the FP4 caches, on e's stream
@@ -2013,6 +2087,9 @@ test "TF_DS_ROUND_INDEX_ROWS: a split layer launches the full selection's kernel
             recv = b;
             bytes = len;
         }
+        fn variant(_: []const u8, _: []const gpu.aot.Arg, _: []const gpu.aot.Const) ?[]const u8 {
+            return "5c6113a3773f4480b662656be757dcdbcf95c7cc730de6613c88ab4b08b0d560"; // one the side table has
+        }
         fn abort(_: *anyopaque, _: coll.Reason) void {}
         fn close(_: *anyopaque) void {}
     };
@@ -2052,7 +2129,7 @@ test "TF_DS_ROUND_INDEX_ROWS: a split layer launches the full selection's kernel
     var rd: Round = undefined;
     // 16-byte aligned buffers, 1 GiB apart
     var next: u64 = 1 << 40;
-    inline for (.{ "glue", "iq4", "iw", "keys", "score", "cand", "bmax", "pidx", "cblk", "cidx", "cidx_ref", "ktop", "tmax" }) |name| {
+    inline for (.{ "glue", "iq4", "iw", "keys", "score", "cand", "bmax", "pidx", "cblk", "cidx", "cidx_ref", "dec_ref", "ktop", "tmax" }) |name| {
         @field(rd, name) = next;
         next += 1 << 30;
     }
@@ -2080,6 +2157,7 @@ test "TF_DS_ROUND_INDEX_ROWS: a split layer launches the full selection's kernel
                 F.gathers = 0;
                 e.t = .{ .log = l, .aux = &aux };
                 e.round_index = mode;
+                e.index_dec = .off;
                 rd.own = try indexSplit(&e, rows, bucket);
                 rd.has_cand = false;
                 rd.has_cblk = li == 2;
@@ -2129,6 +2207,41 @@ test "TF_DS_ROUND_INDEX_ROWS: a split layer launches the full selection's kernel
             try std.testing.expectEqual(full.len + half.len, logs[2].items.items.len);
             try std.testing.expectEqual(ns[0] + ns[1] + 1, ns[2]);
             try std.testing.expect(ops[2][ns[2] - 1].col and ops[2][ns[2] - 1].rows == rows);
+            // TF_DS_INDEX_DEC on the split round: aux.index_dec by this rank's rows, not the round's; the pool's layer never
+            for ([_]index_rows.Mode{ .split, .check }) |dec| {
+                var l: tri.Log = .{ .gpa = gpa, .hash_hook = F.variant };
+                defer l.deinit();
+                const dec_aux: tri_aux.Aux = .{ .topk_i64_tiles = aux.topk_i64_tiles, .index_dec = @as(gpu.Function, undefined), .index_dec_rows = 4 };
+                F.log = &l;
+                F.n = 0;
+                F.gathers = 0;
+                e.t = .{ .log = &l, .aux = &dec_aux };
+                e.round_index = .split;
+                e.index_dec = dec;
+                rd.own = own;
+                rd.has_cand = false;
+                rd.has_cblk = li == 2;
+                try std.testing.expectEqual(@as(usize, 512), try indexIds(&e, &rd, &cs, li, li, nb));
+                const takes = li != 2 and mine >= 4;
+                const twice = takes and dec == .check;
+                const got = l.items.items;
+                try std.testing.expectEqual(half.len * (if (twice) @as(usize, 2) else 1), got.len);
+                const last = got[got.len - half.len ..];
+                for (half, last, 0..) |x, y, j| try std.testing.expectEqualStrings(if (j == 0 and takes) "aux.index_dec" else x.name, y.name);
+                if (twice) for (half, got[0..half.len]) |x, y| try std.testing.expectEqualStrings(x.name, y.name);
+                try std.testing.expectEqual(@as(usize, 1), F.gathers);
+                // check: each run's ids kept, and the source's pool
+                const copies: usize = if (!twice) 0 else if (li == 1) 4 else 2;
+                try std.testing.expectEqual(ns[1] * (if (twice) @as(usize, 2) else 1) + copies, F.n);
+                if (!takes) continue;
+                const at = l.hipArgs(tri_aux.DecIndexArgs, got.len - half.len);
+                try std.testing.expectEqual(@as(i32, @intCast(mine)), at.rows);
+                try std.testing.expectEqual(rd.iq4 + own.first * 32 * 128 * 2, at.q);
+                try std.testing.expectEqual(rd.iw + own.first * 32 * 2, at.w);
+                try std.testing.expectEqual(if (li == 0) rd.ownG(.cbase2) else rd.ownG(.cbase1), at.base);
+                try std.testing.expectEqual(if (li == 0) rd.ownG(.vis2) else rd.ownG(.vis1), at.vis);
+            }
+            e.index_dec = .off;
         }
     };
 }

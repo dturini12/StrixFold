@@ -24,6 +24,14 @@ pub const Tri = struct {
         try t.set.?.run(t.stream, name, grid, args, consts);
     }
 
+    /// The full hash of the exact Triton variant `find` would pick for this launch: the Log test hook in log
+    /// mode, the kit set's exactHash in production (never a non-strict "assumes less" fallback), else null.
+    pub fn variantHash(t: Tri, name: []const u8, args: []const aot.Arg, consts: []const aot.Const) ?[]const u8 {
+        if (t.log) |l| return if (l.hash_hook) |h| h(name, args, consts) else null;
+        if (t.set) |s| return s.exactHash(name, args, consts);
+        return null;
+    }
+
     /// One of tri_aux.zig's kernels (`id` its kit id), its by-value argument struct `args`, blocks of 256 threads.
     pub fn runHip(t: Tri, id: []const u8, f: gpu.Function, grid: [3]u32, args: anytype) !void {
         return t.runHipBlock(id, f, grid, 256, args);
@@ -63,10 +71,16 @@ pub fn pow2(n: usize) usize {
     return std.math.ceilPowerOfTwo(usize, @max(n, 1)) catch unreachable;
 }
 
+/// What a test Log returns for the full Triton variant hash `find` would pick (null: none, as when `find` has no
+/// exact variant; the dispatch then takes its Triton launch).
+pub const VariantHashHook = *const fn (name: []const u8, args: []const aot.Arg, consts: []const aot.Const) ?[]const u8;
+
 /// A test log of launches: each one's function, grid, arguments and constexprs, copied.
 pub const Log = struct {
     gpa: std.mem.Allocator,
     items: std.ArrayList(Kept) = .empty,
+    /// Test hook: the exact Triton variant's full hash for the launch being dispatched to HIP (null: Triton).
+    hash_hook: ?VariantHashHook = null,
 
     /// `hip`: a HIP kernel's argument struct (its name the kit id, no Triton arguments or constexprs), `block` its threads
     pub const Kept = struct { name: []const u8, grid: [3]u32, args: []aot.Arg, consts: []aot.Const, hip: []const u8 = &.{}, block: u32 = 0 };

@@ -15,6 +15,8 @@ pub const TritonConst = struct { int: ?i64 = null, f32: ?u32 = null };
 /// A Triton variant's own facts (the fields aot.json carries today), for kernels with abi "triton".
 pub const Triton = struct {
     @"fn": []const u8,
+    /// The variant's full SHA-256 (aot.json's `hash`); "" in an older manifest that lacked it.
+    hash: []const u8 = "",
     params: []const TritonParam,
     consts: std.json.ArrayHashMap(TritonConst) = .{},
     num_warps: u32,

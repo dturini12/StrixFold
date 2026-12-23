@@ -9,7 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define TF_DS_HIP_ABI_VERSION 1
+#define TF_DS_HIP_ABI_VERSION 2
 
 #ifdef __cplusplus
 #define TF_DS_ASSERT(c, m) static_assert(c, m)
@@ -305,6 +305,64 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, rows) == 56, "rows");
 TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, n) == 60, "n");
 TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, nt) == 64, "nt");
 TF_DS_ASSERT(offsetof(tf_ds_aux_index_args, flags) == 68, "flags");
+
+/* w-tri: the decode indexer's scores/keys/tile maxima/candidate masks (aux_index_dec.hip,
+ * tf_ds_aux_index_dec_h32_d128) and the candidate-block keys (tf_ds_aux_index_dec_cand_h32_d128).
+ * Device addresses:
+ *   q    bf16 [rows, 32, 128]
+ *   k    FP4 codes u8 [pool_rows, 64]   (byte j = element j and element j+64; E8M0 scale per 32 elements)
+ *   ks   E8M0 scales u8 [pool_rows, 4]
+ *   w    bf16 [rows, 32]
+ *   vis  int64 [rows]  (visible key count per row)
+ *   base int64 [rows]  (each row's first pool row; read when flags bit 5)
+ *   out  fp32 [rows, n] (scores) or int64 [rows, n] (keys) in score/keys modes;
+ *        int64 [rows, nout] keys in CBLK mode
+ *   tmax int64 [rows, nt] (flags bit 1, with keys; nt = ceil(n/64)); unused in CBLK mode
+ *   cand u8 block mask [rows, >= cs bytes] (flags bit 2; CAND[r*cs + t/8], row stride cs bytes)
+ *   cblk int32 [rows, >= cbs] block ids, -1 none (flags bit 4; row stride cbs elements)
+ * Scalars:
+ *   rows  1..16 (one wave per row, RT=8 rows per 256-thread workgroup)
+ *   n     pool scan width in keys (score/keys modes; in CBLK mode the pool's visible-key bound)
+ *   nt    tile count for the mode: ceil(n/64) in score/keys modes, ceil(nout/64) in CBLK mode
+ *   flags bit 0 KEYS (int64 keys instead of fp32 scores), bit 1 TMAX (tile maxima; implies KEYS),
+ *         bit 2 CAND (candidate mask at cand, stride cs bytes), bit 3 DEAD_PAD (with TMAX: dead tiles
+ *         leave out untouched and write INT64_MIN maxima), bit 4 CBLK (candidate-block mode: output
+ *         [rows, nout] keys, nout = nblk*cb), bit 5 HAS_BASE (base [rows] is read; clear: base 0).
+ *         bits 6-7 reserved, must be zero. bits 8..15 FMA_SIDE mask: bit 8+e selects the deployed Triton
+ *         epilogue side for WMMA accumulator element e (key positions t mod 16 in {2e, 2e+1}): 0 = lo-fma
+ *         v_mul_f32(relu_hi, w_hi) + v_fmac_f32(relu_lo, w_lo, p), 1 = hi-fma v_mul_f32(relu_lo, w_lo) +
+ *         v_fmac_f32(relu_hi, w_hi, p). bits 16..31 reserved, must be zero. The Order B comparison build
+ *         ignores bits 8..15.
+ *   cs    cand row stride in bytes (u8 block mask per block; 0 without CAND)
+ *   cb    candidate block size; kernel supports 8 only (dispatch passes 8 and falls back otherwise)
+ *   cbs   cblk row stride in int32 elements (CBLK only)
+ *   nout  CBLK output width in slots = nblk * cb (CBLK only; slots j >= nout untouched)
+ * Grid (ceil(rows/8), splits, 1), block 256; grid y splits the mode's nt tiles into consecutive ranges
+ * (per = ceil(nt/gridDim.y); blockIdx.y*per .. min(+per, nt); about 240 workgroups in all).
+ */
+typedef struct {
+    uint64_t q, k, ks, w, vis, base, out, tmax, cand, cblk;
+    int32_t rows, n, nt, flags, cs, cb, cbs, nout;
+} tf_ds_aux_index_dec_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_index_dec_args) == 112, "tf_ds_aux_index_dec_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, q) == 0, "q");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, k) == 8, "k");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, ks) == 16, "ks");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, w) == 24, "w");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, vis) == 32, "vis");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, base) == 40, "base");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, out) == 48, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, tmax) == 56, "tmax");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, cand) == 64, "cand");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, cblk) == 72, "cblk");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, rows) == 80, "rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, n) == 84, "n");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, nt) == 88, "nt");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, flags) == 92, "flags");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, cs) == 96, "cs");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, cb) == 100, "cb");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, cbs) == 104, "cbs");
+TF_DS_ASSERT(offsetof(tf_ds_aux_index_dec_args, nout) == 108, "nout");
 
 /* w-tri: the mHC posted streams and mixes of a prompt chunk (aux_hc.hip, tf_ds_aux_hc_mix_pf_d5120). Device addresses:
  * x bf16 [rows, 4, 5120]; xo bf16 [rows, 4, 5120] (flags bit 0, posted); g fp32 [world, rows, 5120], rank q at
