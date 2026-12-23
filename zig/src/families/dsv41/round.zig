@@ -226,6 +226,15 @@ fn setOwnGlue(hg: []i64, own: index_rows.Plan) void {
     }
 }
 
+/// The fewest rows a round exchanges its Engram rows at: a 1-row round saves 70 KB a layer, about what the second gather
+/// costs, and keeps the projections' gather.
+const engram_rows_min = 2;
+
+/// Whether a round of `rows` rows runs its Engram layers by engramByRows: one answer for both ranks, from Graphs.Key's rows.
+fn engramRowsOn(e: *const Engine, rows: usize) bool {
+    return e.round_engram != .off and rows >= engram_rows_min;
+}
+
 /// R rounded up to even: a row of R int64 at that stride starts 16-byte aligned.
 fn evenRows(r: usize) usize {
     return (r + 1) & ~@as(usize, 1);
@@ -317,6 +326,7 @@ pub const Round = struct {
     ek: u64, // fp32 [R, engram_wkv.n]
     ekg: u64, // fp32 [world, R, engram_wkv.n]
     ekv: u64, // bf16 [R, engram_wkv.n]
+    ekv_ref: u64 = 0, // TF_DS_ROUND_ENGRAM_ROWS=check: bf16 [Engram layers, 2, R, engram_wkv.n] (ekvRef)
     // the head and the taps
     xc: u64, // bf16 [R, D]
     hl: u64, // fp32 [R, columns]
@@ -497,6 +507,7 @@ pub const Round = struct {
         rd.ek = 0;
         rd.ekg = 0;
         rd.ekv = 0;
+        rd.ekv_ref = 0;
         for (w.layers) |lay| {
             const ew = lay.engram_wkv orelse continue;
             rd.e_in = try a.take(R * ew.k * 2);
@@ -504,6 +515,7 @@ pub const Round = struct {
             rd.ek = try a.take(R * ew.n * 4);
             rd.ekg = try a.take(e.world * R * en * 4);
             rd.ekv = try a.take(R * en * 2);
+            if (e.round_engram == .check) rd.ekv_ref = try a.take(c.engram_layers.slice().len * 2 * R * en * 2);
             break;
         }
         rd.xc = try a.take(R * d * 2);
@@ -718,6 +730,20 @@ pub const Round = struct {
         var n: usize = 0;
         for (e.w.layers[0..li]) |lay| n += @intFromBool(lay.idx_wq_b != null);
         return rd.cidx_ref + (2 * n + which) * e.round_rows * e.c.index_topk * 8;
+    }
+
+    /// Engram layer li's block `which` of ekv_ref (0: the projections' gather's sum, 1: the rows exchange's).
+    fn ekvRef(rd: *const Round, e: *const Engine, li: usize, which: usize) !u64 {
+        const j = std.mem.indexOfScalar(u16, e.c.engram_layers.slice(), @intCast(li)) orelse return error.NotAnEngramLayer;
+        return rd.ekv_ref + (2 * j + which) * e.round_rows * e.w.layers[li].engram_wkv.?.n * 2;
+    }
+
+    /// Where an Engram layer's own rows are read into: engramByRows gathers them in place, so straight into this rank's
+    /// block of ekg; the projections' gather takes them from e_in (the check mode, which runs both, reads them into both).
+    fn engramIn(rd: *const Round, e: *const Engine, li: usize, k: usize) !u64 {
+        if (!engramRowsOn(e, rd.r)) return rd.e_in;
+        if (k != e.w.layers[li].engram_wkv.?.k) return error.EngramShape;
+        return rd.ekg + e.comm.rank * rd.r * k * 2;
     }
 };
 
@@ -1129,7 +1155,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
     if (li + 1 < e.w.layers.len) {
         const nx = e.w.layers[li + 1];
         if (nx.engram_wkv) |ew| {
-            try rd.prefetch(e, &.{linearBytes(ew)}, prefetch_budget / 4, true);
+            try rd.prefetch(e, &.{if (engramRowsOn(e, R)) prompt.halfWords(ew, e.comm.rank) else linearBytes(ew)}, prefetch_budget / 4, true);
         } else {
             try rd.prefetch(e, &.{ .{ nx.hc_attn[0], hcFnBytes(c) }, linearBytes(nx.wq_a), linearBytes(nx.wkv), if (nx.comp_wkv) |x| linearBytes(x) else .{ 0, 0 }, if (nx.comp_wgate) |x| linearBytes(x) else .{ 0, 0 }, linearBytes(nx.wq_b) }, prefetch_budget, true);
         }
@@ -1236,6 +1262,7 @@ pub const Graphs = struct {
     /// (0: never), the check that the eager path leaves the state the graphs do.
     eager_every: u64 = 0,
     split: u64 = 0, // rounds whose index selection the ranks split (TF_DS_ROUND_INDEX_ROWS), since open
+    engram_rows: u64 = 0, // rounds that exchanged their Engram rows (TF_DS_ROUND_ENGRAM_ROWS), since open
 
     pub const Key = struct { rows: u32, bucket: u64, stretch: u32, head: u8 = 0, want: u8 = 0 };
     const Entry = struct { exec: gpu.graph.Exec, start: Carry, end: Carry };
@@ -1324,6 +1351,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
     const eager = if (graphs) |g| g.eager_every > 0 and g.rounds % g.eager_every == g.eager_every - 1 else false;
     if (graphs) |g| g.rounds += 1;
     if (graphs) |g| g.split += @intFromBool(rd.own != null);
+    if (graphs) |g| g.engram_rows += @intFromBool(engramRowsOn(e, R));
     while (li < w.layers.len) : (sn += 1) {
         var end = li + 1;
         while (end < w.layers.len and w.layers[end].engram_wkv == null) end += 1;
@@ -1355,7 +1383,7 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
 }
 
 /// Layers li .. end of a round (the first stretch starts with the rows' streams, the last ends with the head), from
-/// what the stretch before left (cy), which it updates. No host step: the Engram rows are in rd.e_in already.
+/// what the stretch before left (cy), which it updates. No host step: the Engram rows are uploaded already (Round.engramIn).
 fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, cy: *Carry, li: usize, end: usize, probe: ?Probe) !void {
     const c = e.c;
     const w = e.w;
@@ -1392,26 +1420,15 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
                 try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
                 pending = null;
             }
-            const ek = e.sendOf(rd.ek, rd.ekg, R * ew.n * 4);
-            try prompt.grouped(e, ch, R, &.{ew}, &.{rd.e_in}, &.{ew.k}, &.{ek}, &.{ew.n}, &.{.f32});
-            try Probe.check(probe, .engram_proj, l, ek);
-            const en = if (two2d(e)) |tw| tw.engramWidth() else ew.n;
-            if (two2d(e)) |tw| {
-                try tw.quarters(e, ek, rd.ekg, R, tw.ew, 4);
-                try Probe.check(probe, .engram_gather, l, rd.ekg);
-                if (e.world != 2) return notPorted(@src());
-                try e.ops.add2Bf16(e.s, rd.ekg, rd.ekg + R * en * 4, rd.ekv, R * en);
-            } else if (can_fold) {
-                const p = try e.comm.gatherBegin(.at(.round_engram, l), ek, rd.ekg, R * ew.n, .f32, e.s);
-                if (!try e.comm.gatherEndAdd2Bf16(p, ek, rd.ekv, R * en, e.s)) {
-                    try e.comm.gatherEnd(p, e.s);
-                    try e.ops.add2Bf16(e.s, rd.ekg, rd.ekg + R * en * 4, rd.ekv, R * en);
-                }
+            if (!engramRowsOn(e, R)) {
+                try engramWhole(e, rd, ch, l, ew, rd.ekv, can_fold, probe);
             } else {
-                try e.gatherF32(ek, rd.ekg, R * ew.n, .at(.round_engram, l));
-                try Probe.check(probe, .engram_gather, l, rd.ekg);
-                if (e.world != 2) return notPorted(@src());
-                try e.ops.add2Bf16(e.s, rd.ekg, rd.ekg + R * en * 4, rd.ekv, R * en);
+                try engramByRows(e, rd, ch, l, ew);
+                if (e.round_engram == .check) {
+                    // the round goes on with ekv; the projections' gather reuses ekg, which nothing reads any more
+                    try e.ops.copyRows(e.s, rd.ekv, ew.n * 2, try rd.ekvRef(e, l, 1), ew.n * 2, ew.n * 2, R);
+                    try engramWhole(e, rd, ch, l, ew, try rd.ekvRef(e, l, 0), can_fold, null);
+                }
             }
             try tri_basic.engramGate(t, h, rd.ekv, lay.engram_qk, spare, c.eps, R, d);
             std.mem.swap(u64, &h, &spare);
@@ -1516,6 +1533,86 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     if (ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
 }
 
+/// Engram layer l's sum of the ranks' projections into out (bf16 [R, N]): this rank's rows through its whole projection,
+/// the fp32 projections gathered (N fp32 a row), added in rank order and rounded.
+fn engramWhole(e: *const Engine, rd: *Round, ch: *const Chunk, l: usize, ew: weights.Linear, out: u64, can_fold: bool, probe: ?Probe) !void {
+    const R = rd.r;
+    const ek = e.sendOf(rd.ek, rd.ekg, R * ew.n * 4);
+    try prompt.grouped(e, ch, R, &.{ew}, &.{rd.e_in}, &.{ew.k}, &.{ek}, &.{ew.n}, &.{.f32});
+    try Probe.check(probe, .engram_proj, l, ek);
+    const en = if (two2d(e)) |tw| tw.engramWidth() else ew.n;
+    if (two2d(e)) |tw| {
+        try tw.quarters(e, ek, rd.ekg, R, tw.ew, 4);
+        try Probe.check(probe, .engram_gather, l, rd.ekg);
+        if (e.world != 2) return notPorted(@src());
+        try e.ops.add2Bf16(e.s, rd.ekg, rd.ekg + R * en * 4, out, R * en);
+    } else if (can_fold) {
+        const p = try e.comm.gatherBegin(.at(.round_engram, l), ek, rd.ekg, R * ew.n, .f32, e.s);
+        if (!try e.comm.gatherEndAdd2Bf16(p, ek, out, R * en, e.s)) {
+            try e.comm.gatherEnd(p, e.s);
+            try e.ops.add2Bf16(e.s, rd.ekg, rd.ekg + R * en * 4, out, R * en);
+        }
+    } else {
+        try e.gatherF32(ek, rd.ekg, R * ew.n, .at(.round_engram, l));
+        try Probe.check(probe, .engram_gather, l, rd.ekg);
+        if (e.world != 2) return notPorted(@src());
+        try e.ops.add2Bf16(e.s, rd.ekg, rd.ekg + R * en * 4, out, R * en);
+    }
+}
+
+/// engramWhole's sum into ekv by the prompt pass's scheme (prompt.engramHalves with engramPeerLoad): the ranks' rows
+/// gathered (K bf16 a row), each rank's column half of both ranks' projections computed here and summed in rank order, the
+/// halves of the sum gathered (N / 2 bf16 a row). The same kernels on the same bytes, so the same bits. ekg [2, R, N] fp32
+/// holds it all: the rows of both ranks and the peer's projection in its first half, the sums' gather in its second.
+/// This rank's rows are in its block of the rows' gather already (Round.engramIn).
+fn engramByRows(e: *const Engine, rd: *Round, ch: *const Chunk, l: usize, ew: weights.Linear) !void {
+    if (e.world != 2) return notPorted(@src());
+    const R = rd.r;
+    const r: usize = e.comm.rank;
+    const half: usize = ew.n / 2;
+    const row = ew.k * 2; // bytes
+    const mine = rd.ekg + r * R * row;
+    const other = rd.ekg + std.mem.alignForward(usize, 2 * R * row, 256);
+    const sums = rd.ekg + R * ew.n * 4;
+    if (other + R * half * 4 > sums) return error.EngramShape;
+    // the rows cross while this rank projects its own
+    const p = try e.comm.gatherBegin(.at(.round_engram_rows, l), mine, rd.ekg, R * ew.k, .bf16, e.s);
+    prompt.engramHalfRows(e, ch, R, l, r, mine, rd.ek) catch |err| {
+        std.log.warn("round: a launch inside {s} {d}'s begun gather failed ({s}); collectives aborted", .{ @tagName(p.site.phase), l, @errorName(err) });
+        e.comm.abort(.device_fault);
+        return error.CollectiveFailed;
+    };
+    try e.comm.gatherEnd(p, e.s);
+    try prompt.engramHalfRows(e, ch, R, l, 1 - r, rd.ekg + (1 - r) * R * row, other);
+    const own = sums + r * R * half * 2;
+    if (r == 0) try e.ops.add2Bf16(e.s, rd.ek, other, own, R * half) else try e.ops.add2Bf16(e.s, other, rd.ek, own, R * half);
+    // the halves side by side a row, folded into the gather's end where the transport can (COLL_FOLD)
+    const q = try e.comm.gatherBegin(.at(.round_engram_sums, l), own, sums, R * half, .bf16, e.s);
+    if (!try e.comm.gatherEndHeadRows(q, own, rd.ekv, R, half * 2, e.s)) {
+        try e.comm.gatherEnd(q, e.s);
+        for (0..2) |k| try e.ops.copyRows(e.s, sums + k * R * half * 2, half * 2, rd.ekv + k * half * 2, ew.n * 2, half * 2, R);
+    }
+}
+
+/// TF_DS_ROUND_ENGRAM_ROWS=check, after a synchronized round: the rows exchange's sums against the projections' gather's.
+pub fn checkEngramRows(e: *const Engine, rd: *const Round) !void {
+    if (!engramRowsOn(e, rd.r)) return;
+    const a = std.heap.page_allocator;
+    for (e.c.engram_layers.slice()) |li| {
+        const n: usize = e.w.layers[li].engram_wkv.?.n;
+        const want = try a.alloc(u16, rd.r * n);
+        defer a.free(want);
+        const got = try a.alloc(u16, rd.r * n);
+        defer a.free(got);
+        try gpu.copyD2H(e.d, std.mem.sliceAsBytes(want), try rd.ekvRef(e, li, 0));
+        try gpu.copyD2H(e.d, std.mem.sliceAsBytes(got), try rd.ekvRef(e, li, 1));
+        const i = std.mem.indexOfDiff(u16, want, got) orelse continue;
+        std.log.err("dsv41: TF_DS_ROUND_ENGRAM_ROWS=check: rank {d} layer {d} row {d} of {d} column {d}: the rows exchange gives 0x{x:0>4}, the projections' gather 0x{x:0>4}", .{ e.comm.rank, li, i / n, rd.r, i % n, got[i], want[i] });
+        e.comm.abort(.device_fault);
+        return error.CollectiveFailed; // (lanes.broken: this rank ends, and its peer with it)
+    }
+}
+
 /// rounds.py pre_mix: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare buffer,
 /// which becomes the streams), the Sinkhorn half deferred to the side stream (this one); returns the streams.
 fn mix(e: *const Engine, rd: *Round, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
@@ -1578,7 +1675,7 @@ fn engramAhead(e: *const Engine, eh: *prompt.EngramHost, seq: []const i32, rows:
 
 /// Layer li's Engram rows of the round's rows (Engram.hashes of each row's stream's ids through the row, this rank's
 /// columns, the tables' FP8 rows decoded to bf16 as Engram._decode does) into rd.e_in: their reads landed (or made
-/// now), decoded, uploaded.
+/// now), decoded, uploaded (Round.engramIn).
 fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *const Ahead, li: usize) !void {
     const c = e.c;
     const j = std.mem.indexOfScalar(u16, c.engram_layers.slice(), @intCast(li)) orelse return error.NotAnEngramLayer;
@@ -1595,7 +1692,8 @@ fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *const A
     const s0 = f0 * tbl.row_s;
     for (0..m) |i| engram.decodeRow(eh.w[w0 + i * tbl.row_w ..][0..tbl.row_w], eh.s[s0 + i * tbl.row_s ..][0..tbl.row_s], eh.rows[w0 + i * tbl.row_w ..][0..tbl.row_w]);
     const t3 = stamp(eh);
-    try prompt.upload(e, rd.e_in, eh.rows[w0..].ptr, m * tbl.row_w * 2);
+    try prompt.upload(e, try rd.engramIn(e, li, m * tbl.row_w / rd.r), eh.rows[w0..].ptr, m * tbl.row_w * 2);
+    if (e.round_engram == .check and engramRowsOn(e, rd.r)) try prompt.upload(e, rd.e_in, eh.rows[w0..].ptr, m * tbl.row_w * 2);
     if (eh.io != null) {
         eh.t_read += t2 - t1;
         eh.t_decode += t3 - t2;
@@ -2033,4 +2131,343 @@ test "TF_DS_ROUND_INDEX_ROWS: a split layer launches the full selection's kernel
             try std.testing.expect(ops[2][ns[2] - 1].col and ops[2][ns[2] - 1].rows == rows);
         }
     };
+}
+
+test "TF_DS_ROUND_ENGRAM_ROWS: the rows exchange from 2 rows on, its own rows read straight into the gather" {
+    const li = 1;
+    var c: @import("config.zig").Config = undefined;
+    c.engram_layers = .{};
+    c.engram_layers.items[0] = li;
+    c.engram_layers.len = 1;
+    var layers: [2]weights.Layer = undefined;
+    layers[li].engram_wkv = .{ .words = 0x1000, .suh = 0x2000, .svh = 0x3000, .k = 3072, .n = 25600, .k2 = 12 };
+    var w: weights.Weights = undefined;
+    w.layers = &layers;
+    var e: Engine = undefined;
+    e.c = &c;
+    e.w = &w;
+    e.round_rows = default_rows;
+    var rd: Round = undefined;
+    rd.e_in = 0x10000;
+    rd.ekg = 0x20000;
+    rd.ekv_ref = 0x30000;
+    var cm: coll.Coll = undefined;
+    e.comm = &cm;
+    for ([_]index_rows.Mode{ .off, .split, .check }) |mode| for (0..2) |rank| for (1..default_rows + 1) |rows| {
+        e.round_engram = mode;
+        cm.rank = @intCast(rank);
+        rd.r = rows;
+        const on = mode != .off and rows >= 2;
+        try std.testing.expectEqual(on, engramRowsOn(&e, rows));
+        const at = if (on) rd.ekg + rank * rows * 3072 * 2 else rd.e_in;
+        try std.testing.expectEqual(at, try rd.engramIn(&e, li, 3072));
+    };
+    try std.testing.expectEqual(rd.ekv_ref + default_rows * 25600 * 2, try rd.ekvRef(&e, li, 1));
+    // the rank's own half of the words, which the prefetch before the layer touches
+    const whole = linearBytes(layers[li].engram_wkv.?);
+    try std.testing.expectEqual([2]u64{ whole[0], whole[1] / 2 }, prompt.halfWords(layers[li].engram_wkv.?, 0));
+    try std.testing.expectEqual([2]u64{ whole[0] + whole[1] / 2, whole[1] / 2 }, prompt.halfWords(layers[li].engram_wkv.?, 1));
+}
+
+/// Two ranks' Engram layer on host memory: each rank's launches and gathers are recorded as its calls make them, then run
+/// in lockstep by stand-ins of the kernels that read and write exactly the arguments' addresses. A begun gather leaves
+/// the peer's block of recv poisoned until its end.
+const EngramSim = struct {
+    const Op = union(enum) {
+        kernel: struct { f: usize, y: u32, args: gpu.Args },
+        begin: struct { site: coll.Site, send: u64, recv: u64, bytes: usize },
+        end,
+        end_add: struct { own: u64, out: u64, count: usize },
+        end_rows: struct { own: u64, out: u64, rows: usize, row_bytes: usize },
+    };
+    const rot = 0x100;
+    const lin = 0x200;
+    const add = 0x300;
+    const copy = 0x400;
+    const strided = 0x500;
+    var ops: [2]std.ArrayList(Op) = .{ .empty, .empty };
+    var rank: usize = 0;
+    var fold = false;
+    var wire: usize = 0; // a rank's bytes sent
+    var aborts: usize = 0;
+    var driver: gpu.Driver = undefined;
+
+    fn accept(_: gpu.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: gpu.abi.Stream, _: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
+        return 0;
+    }
+    fn push(o: Op) void {
+        ops[rank].append(std.testing.allocator, o) catch @panic("out of memory");
+    }
+    fn launch(f: gpu.Function, cfg: gpu.launch.Config, a: *const gpu.Args) gpu.Error!void {
+        push(.{ .kernel = .{ .f = @intFromPtr(f.handle.?), .y = cfg.grid.y, .args = a.* } });
+    }
+    fn begin(_: *anyopaque, _: gpu.Stream, s: coll.Site, send: u64, recv: u64, bytes: usize) coll.Error!void {
+        push(.{ .begin = .{ .site = s, .send = send, .recv = recv, .bytes = bytes } });
+    }
+    fn end(_: *anyopaque, _: gpu.Stream) coll.Error!void {
+        push(.end);
+    }
+    fn gather(p: *anyopaque, s: gpu.Stream, site: coll.Site, send: u64, recv: u64, bytes: usize) coll.Error!void {
+        try begin(p, s, site, send, recv, bytes);
+        try end(p, s);
+    }
+    fn endAdd(_: *anyopaque, _: gpu.Stream, own: u64, out: u64, count: usize) coll.Error!bool {
+        if (fold) push(.{ .end_add = .{ .own = own, .out = out, .count = count } });
+        return fold;
+    }
+    fn endRows(_: *anyopaque, _: gpu.Stream, own: u64, out: u64, rows: usize, row_bytes: usize) coll.Error!bool {
+        if (fold) push(.{ .end_rows = .{ .own = own, .out = out, .rows = rows, .row_bytes = row_bytes } });
+        return fold;
+    }
+    fn abort(_: *anyopaque, _: coll.Reason) void {
+        aborts += 1;
+    }
+    fn close(_: *anyopaque) void {}
+    const vt: coll.Coll.VTable = .{ .all_gather = gather, .abort = abort, .close = close, .gather_begin = begin, .gather_end = end, .gather_end_add2_bf16 = endAdd, .gather_end_head_rows = endRows };
+
+    fn at(comptime T: type, p: u64) [*]T {
+        return @ptrFromInt(p);
+    }
+    fn arg(comptime T: type, a: *const gpu.Args) *align(8) const T {
+        return @ptrCast(@alignCast(&a.storage));
+    }
+    fn addRows(a: [*]const f32, b: [*]const f32, out: [*]u16, n: usize) void {
+        for (0..n) |i| {
+            const u: u32 = @bitCast(a[i] + b[i]);
+            out[i] = @truncate((u +% 0x7fff +% (u >> 16 & 1)) >> 16); // (finite values: nearest, ties to even)
+        }
+    }
+    /// A kernel's stand-in: an output depends on every input it should, and on its own column block's words alone.
+    fn kernel(f: usize, a: *const gpu.Args) !void {
+        switch (f) {
+            rot => {
+                const g = arg(exl3_linear.RArgs, a);
+                for (g.l[0..@intCast(g.n)]) |l| for (0..@intCast(g.M)) |r| for (0..@intCast(l.K)) |k| {
+                    at(u16, l.xh)[r * @as(usize, @intCast(l.K)) + k] = (at(u16, l.x)[r * @as(usize, @intCast(l.ldx)) + k] ^ at(u16, l.suh)[k]) *% 0x6255;
+                };
+            },
+            lin => {
+                const g = arg(exl3_linear.GArgs, a);
+                for (g.l[0..@intCast(g.n)]) |l| {
+                    try std.testing.expect(l.SK == 1 and l.counters != 0);
+                    const n: usize = @intCast(l.N);
+                    const words: usize = @intCast(l.stride_nb);
+                    for (0..@intCast(g.M)) |r| {
+                        const row = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(at(u16, l.xh)[r * @as(usize, @intCast(l.ldx)) ..][0..@intCast(l.K)]));
+                        for (0..n / 128) |nb| {
+                            const t = at(u32, l.T)[nb * words ..][0..words];
+                            const tile = std.hash.Wyhash.hash(row, std.mem.sliceAsBytes(t[0..16])) ^ std.hash.Wyhash.hash(row, std.mem.sliceAsBytes(t[words - 16 ..]));
+                            for (0..128) |j| {
+                                const h = (tile +% at(u16, l.svh)[nb * 128 + j]) *% (0x9e3779b97f4a7c15 +% 2 * j);
+                                const v: f32 = @floatFromInt(@as(i32, @truncate(@as(i64, @bitCast(h)) >> 32)));
+                                at(f32, l.y)[r * @as(usize, @intCast(l.ldy)) + nb * 128 + j] = std.math.ldexp(v, -@as(i32, @intCast(h & 31)));
+                            }
+                        }
+                    }
+                }
+            },
+            add => {
+                const g = arg([4]u64, a);
+                addRows(at(f32, g[0]), at(f32, g[1]), at(u16, g[2]), g[3]);
+            },
+            else => return error.UnexpectedKernel,
+        }
+    }
+
+    /// Both ranks' recorded work: each up to a gather's end, then the two ends.
+    fn run() !void {
+        const gpa = std.testing.allocator;
+        defer for (&ops) |*l| l.clearRetainingCapacity();
+        var i: [2]usize = .{ 0, 0 };
+        wire = 0;
+        while (true) {
+            var sent: [2][]u8 = undefined;
+            var begun: [2]@FieldType(Op, "begin") = undefined;
+            var n: usize = 0;
+            defer for (sent[0..n]) |s| gpa.free(s);
+            for (0..2) |k| {
+                var open = false;
+                while (i[k] < ops[k].items.len) : (i[k] += 1) switch (ops[k].items[i[k]]) {
+                    .kernel => |x| if (x.f == copy) {
+                        // copy_rows16: (src, src stride, dst, dst stride, words of 16 bytes), a row a grid y
+                        const g = arg([5]u64, &x.args);
+                        for (0..x.y) |r| @memcpy(at(u8, g[2] + r * g[3] * 16)[0 .. g[4] * 16], at(u8, g[0] + r * g[1] * 16)[0 .. g[4] * 16]);
+                    } else try kernel(x.f, &x.args),
+                    .begin => |b| {
+                        try std.testing.expect(!open);
+                        open = true;
+                        begun[k] = b;
+                        sent[k] = try gpa.dupe(u8, at(u8, b.send)[0..b.bytes]);
+                        n = k + 1;
+                        if (k == 0) wire += b.bytes;
+                        @memcpy(at(u8, b.recv + k * b.bytes)[0..b.bytes], sent[k]);
+                        @memset(at(u8, b.recv + (1 - k) * b.bytes)[0..b.bytes], 0xa5);
+                    },
+                    else => break,
+                };
+                try std.testing.expectEqual(open, i[k] < ops[k].items.len);
+            }
+            if (i[0] == ops[0].items.len) return std.testing.expectEqual(ops[1].items.len, i[1]);
+            try std.testing.expect(i[1] < ops[1].items.len);
+            // the two ranks at one site with one size
+            try std.testing.expect(std.meta.eql(begun[0].site, begun[1].site) and begun[0].bytes == begun[1].bytes);
+            for (0..2) |k| {
+                const peer = sent[1 - k];
+                switch (ops[k].items[i[k]]) {
+                    .end => @memcpy(at(u8, begun[k].recv + (1 - k) * peer.len)[0..peer.len], peer),
+                    .end_add => |x| {
+                        try std.testing.expectEqual(peer.len, x.count * 4);
+                        const p = @intFromPtr(peer.ptr);
+                        const buf = try gpa.alloc(f32, x.count);
+                        defer gpa.free(buf);
+                        @memcpy(std.mem.sliceAsBytes(buf), at(u8, p)[0..peer.len]);
+                        if (k == 0) addRows(at(f32, x.own), buf.ptr, at(u16, x.out), x.count) else addRows(buf.ptr, at(f32, x.own), at(u16, x.out), x.count);
+                    },
+                    .end_rows => |x| {
+                        try std.testing.expect(peer.len == x.rows * x.row_bytes and x.row_bytes % 16 == 0 and (x.own | x.out) % 16 == 0);
+                        for (0..x.rows) |r| for (0..2) |q| {
+                            const from = if (q == k) at(u8, x.own)[0..peer.len] else peer;
+                            @memcpy(at(u8, x.out + (2 * r + q) * x.row_bytes)[0..x.row_bytes], from[r * x.row_bytes ..][0..x.row_bytes]);
+                        };
+                    },
+                    else => unreachable,
+                }
+                i[k] += 1;
+            }
+        }
+    }
+};
+
+test "TF_DS_ROUND_ENGRAM_ROWS: both ranks' rows exchange gives the projections' gather's bytes at 2 to 16 rows" {
+    if (gpu.backend != .hip) return error.SkipZigTest; // the kernels' stand-ins hook HIP launches
+    const S = EngramSim;
+    const saved = gpu.launch.before;
+    defer gpu.launch.before = saved;
+    gpu.launch.before = S.launch;
+    defer for (&S.ops) |*l| {
+        l.deinit(std.testing.allocator);
+        l.* = .empty;
+    };
+    S.driver.api.hipModuleLaunchKernel = S.accept;
+    const d = &S.driver;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var rng = std.Random.DefaultPrng.init(20261223);
+    const li = 1;
+    const K = 1024;
+    const N = 8192;
+    const k2 = 12;
+    const R = default_rows;
+    var c: @import("config.zig").Config = undefined;
+    c.engram_layers = .{};
+    c.engram_layers.items[0] = li;
+    c.engram_layers.len = 1;
+    var kernels: exl3_linear.Kernels = .{ .module = undefined, .rot_many = .{ .d = d, .handle = @ptrFromInt(S.rot) }, .kit_owned = true };
+    kernels.glinear[k2][exl3_linear.codebook_mul1][1] = .{ .d = d, .handle = @ptrFromInt(S.lin) };
+    var o: ops_mod.Ops = undefined;
+    o.add2_bf16 = .{ .d = d, .handle = @ptrFromInt(S.add) };
+    o.copy16 = .{ .d = d, .handle = @ptrFromInt(S.copy) };
+    o.strided = .{ .d = d, .handle = @ptrFromInt(S.strided) };
+    var fk: u8 = 0;
+    const guard = 4096;
+    const canary: u8 = 0x5c;
+    var layers: [2][2]weights.Layer = undefined;
+    var ws: [2]weights.Weights = undefined;
+    var comms: [2]coll.Coll = undefined;
+    var e: [2]Engine = undefined;
+    var rd: [2]Round = undefined;
+    const ch = try a.alloc(Chunk, 2);
+    var ekg: [2][]u8 = undefined;
+    var ins: [2][]u8 = undefined;
+    for (0..2) |k| {
+        // the rank's K slice of the layer: every byte its own
+        const st = exl3_linear.strides(.{ .words = 0, .suh = 0, .svh = 0, .k = K, .n = N, .k2 = k2 });
+        const words = try a.alignedAlloc(u8, .fromByteUnits(256), N / 128 * @as(usize, @intCast(st[1])) * 4);
+        const suh = try a.alignedAlloc(u8, .fromByteUnits(256), K * 2);
+        const svh = try a.alignedAlloc(u8, .fromByteUnits(256), N * 2);
+        for ([_][]u8{ words, suh, svh }) |b| rng.random().bytes(b);
+        layers[k][li].engram_wkv = .{ .words = @intFromPtr(words.ptr), .suh = @intFromPtr(suh.ptr), .svh = @intFromPtr(svh.ptr), .k = K, .n = N, .k2 = k2 };
+        ws[k] = undefined;
+        ws[k].layers = &layers[k];
+        comms[k] = .{ .ptr = &fk, .vtable = &S.vt, .rank = @intCast(k), .world = 2, .capturable = true };
+        const x = &e[k];
+        x.* = undefined;
+        x.d = d;
+        x.s = .{ .d = d, .handle = null };
+        x.c = &c;
+        x.w = &ws[k];
+        x.world = 2;
+        x.two = null;
+        x.comm = &comms[k];
+        x.lin = &kernels;
+        x.ops = &o;
+        x.round_rows = R;
+        ch[k].gxh = @intFromPtr((try a.alignedAlloc(u8, .fromByteUnits(256), R * K * 2)).ptr);
+        ch[k].gz = 0;
+        ch[k].counters[0] = .{ .words = @intFromPtr(words.ptr), .ptr = 0x40 };
+        ch[k].n_counters = 1;
+        rd[k] = undefined;
+        ins[k] = try a.alignedAlloc(u8, .fromByteUnits(256), R * K * 2);
+        rng.random().bytes(ins[k]);
+        ekg[k] = try a.alignedAlloc(u8, .fromByteUnits(256), 2 * R * N * 4 + guard);
+        rd[k].e_in = @intFromPtr(ins[k].ptr);
+        rd[k].ek = @intFromPtr((try a.alignedAlloc(u8, .fromByteUnits(256), R * N * 4)).ptr);
+        rd[k].ekg = @intFromPtr(ekg[k].ptr);
+        rd[k].ekv = @intFromPtr((try a.alignedAlloc(u8, .fromByteUnits(256), R * N * 2)).ptr);
+    }
+    // what engramPeerLoad leaves: the peer's strips and svh of this rank's columns, with the peer's suh
+    for (0..2) |k| {
+        const pl = layers[1 - k][li].engram_wkv.?;
+        const half = prompt.halfWords(pl, k);
+        e[k].engram_peer = .{ .{ .words = half[0], .suh = pl.suh, .svh = pl.svh + k * N, .k = K, .n = N / 2, .k2 = k2, .plan_n = N }, null };
+        try std.testing.expect(prompt.engramRoundRows(&e[k], li));
+    }
+    const want = try a.alloc(u8, R * N * 2);
+    for ([_]bool{ false, true }) |fold| for (2..R + 1) |rows| {
+        S.fold = fold;
+        for (0..2) |k| {
+            rd[k].r = rows;
+            e[k].round_engram = .off;
+            S.rank = k;
+            @memset(ekg[k], canary);
+            try engramWhole(&e[k], &rd[k], &ch[k], li, layers[k][li].engram_wkv.?, rd[k].ekv, fold, null);
+        }
+        try S.run();
+        try std.testing.expectEqual(rows * N * 4, S.wire);
+        const got = [2][]const u8{ S.at(u8, rd[0].ekv)[0 .. rows * N * 2], S.at(u8, rd[1].ekv)[0 .. rows * N * 2] };
+        try std.testing.expectEqualSlices(u8, got[0], got[1]);
+        @memcpy(want[0..got[0].len], got[0]);
+        for (0..2) |k| {
+            e[k].round_engram = .split;
+            S.rank = k;
+            @memset(ekg[k], canary);
+            @memset(@constCast(got[k]), 0);
+            @memcpy(S.at(u8, try rd[k].engramIn(&e[k], li, K))[0 .. rows * K * 2], ins[k][0 .. rows * K * 2]);
+            try engramByRows(&e[k], &rd[k], &ch[k], li, layers[k][li].engram_wkv.?);
+        }
+        try S.run();
+        try std.testing.expectEqual(rows * (K * 2 + N / 2 * 2), S.wire);
+        for (0..2) |k| {
+            try std.testing.expectEqualSlices(u8, want[0..got[k].len], got[k]);
+            for (ekg[k][2 * rows * N * 4 ..][0..guard]) |b| try std.testing.expectEqual(canary, b);
+        }
+    };
+    // a launch that fails inside the rows' begun gather aborts the collectives: the peer is not left waiting
+    kernels.glinear[k2][exl3_linear.codebook_mul1][1] = null;
+    S.aborts = 0;
+    S.rank = 0;
+    try std.testing.expectError(error.CollectiveFailed, engramByRows(&e[0], &rd[0], &ch[0], li, layers[0][li].engram_wkv.?));
+    try std.testing.expectEqual(@as(usize, 1), S.aborts);
+    // no peer projection, a dense layer or one with split-K partials: refused, never projected with the wrong words
+    const peer = e[0].engram_peer;
+    e[0].engram_peer = .{ null, null };
+    try std.testing.expect(!prompt.engramRoundRows(&e[0], li));
+    try std.testing.expectError(error.NoEngramPeer, prompt.engramHalfRows(&e[0], &ch[0], 2, li, 1, rd[0].ekg, rd[0].ek));
+    e[0].engram_peer = peer;
+    e[0].engram_peer[0].?.plan_n = 1024;
+    try std.testing.expect(!prompt.engramRoundRows(&e[0], li));
+    e[0].engram_peer = peer;
+    layers[0][li].engram_wkv.?.dense = 1;
+    try std.testing.expect(!prompt.engramRoundRows(&e[0], li));
 }
