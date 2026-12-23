@@ -122,6 +122,9 @@ serve_load() {
     die "REPLY_STATES=1 needs PROMPT_CACHE_GIB > 0 (the prompt cache holds the states)"
   HEAD_ARGMAX=${HEAD_ARGMAX:-}
   case "$HEAD_ARGMAX" in ""|0|1|check) ;; *) die "HEAD_ARGMAX must be empty, 0, 1, or check, not $HEAD_ARGMAX";; esac
+  DRAFT_HEAD_ROWS=${DRAFT_HEAD_ROWS:-0}
+  case "$DRAFT_HEAD_ROWS" in 0|1|check) ;; *) die "DRAFT_HEAD_ROWS must be 0, 1, or check, not $DRAFT_HEAD_ROWS";; esac
+  [ "$DRAFT_HEAD_ROWS" != check ] || [ "$STREAMS" -le 8 ] || die "DRAFT_HEAD_ROWS=check takes at most 8 STREAMS, not $STREAMS"
   ROUND_INDEX_ROWS=${ROUND_INDEX_ROWS:-}
   case "$ROUND_INDEX_ROWS" in ""|0|1|check) ;; *) die "ROUND_INDEX_ROWS must be empty, 0, 1, or check, not $ROUND_INDEX_ROWS";; esac
   ROUND_ENGRAM_ROWS=${ROUND_ENGRAM_ROWS:-}
@@ -344,6 +347,9 @@ serve_env() {
   if [ "$HC_INLINE" = 1 ]; then SERVE_ENV+=(TF_DS_HC_INLINE=1); fi
   # the drafter's sampled Markov step over a row's tiles, both ranks (the same bits either way: not in the handshake)
   if [ "$MARKOV_RACE_PARTS" = 1 ]; then SERVE_ENV+=(TF_DS_MARKOV_RACE_PARTS=1); fi
+  # the drafter's head on the rows its steps read, both ranks (the same bits and gathers: 1 is not in the handshake's
+  # plan; check is, its gathers run twice)
+  if [ "$DRAFT_HEAD_ROWS" != 0 ]; then SERVE_ENV+=(TF_DS_DRAFT_HEAD_ROWS="$DRAFT_HEAD_ROWS"); fi
   # a line a drafter pass with its GPU time by phase, each rank its own (a profile); nothing at all when off
   if [ "$DRAFT_CLOCK" = 1 ]; then SERVE_ENV+=(TF_DS_DRAFT_CLOCK=1); fi
   # the states inside replies, both ranks alike (the handshake's plan says reply_states=1); nothing at all when off

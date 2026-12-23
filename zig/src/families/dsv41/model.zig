@@ -267,6 +267,7 @@ pub const Model = struct {
     split_zip: bool = true, // TF_DS_PREFILL_SPLIT_ZIP=0: the halves one after the other (fillWhole), to compare with
     prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK_ROWS: 2048 (default) or 4096
     head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: greedy decode rounds' head exchange (HIP TP2; round.HeadMode)
+    draft_head: draft.HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS: the drafter's head on the rows its steps read
     round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: decode rounds' index selection split by rows (HIP TP2)
     round_engram: index_rows.Mode = .off, // TF_DS_ROUND_ENGRAM_ROWS: decode rounds exchange the Engram rows, not their projections (HIP TP2)
     moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC (opt-in, default off): fused fp32 atomicAdd in down_atomic; NOT bit-exact with the combine path and NOT run-to-run deterministic (the workgroups' add order varies)
@@ -470,6 +471,7 @@ pub const Model = struct {
         _ = try resolveHcInline();
         m.phase_timer = o.phase_timer;
         const race_parts = try tri_markov.racePartsSetting(if (std.c.getenv("TF_DS_MARKOV_RACE_PARTS")) |v| std.mem.span(v) else null);
+        m.draft_head = try draft.HeadRows.parse(if (std.c.getenv("TF_DS_DRAFT_HEAD_ROWS")) |v| std.mem.span(v) else null);
         const draft_clock = try draft.switchSetting(if (std.c.getenv("TF_DS_DRAFT_CLOCK")) |v| std.mem.span(v) else null);
         m.image_rows = o.image_rows;
         m.snap_reuse = o.reply_states;
@@ -706,6 +708,7 @@ pub const Model = struct {
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
             m.dr = try draft.Drafter.init(&m.eng, &m.arena, sp);
             if (race_parts) m.dr.?.useRaceParts(&m.eng);
+            try m.dr.?.useHeadRows(m.draft_head, m.streams);
             if (draft_clock) try m.dr.?.useClock(&m.eng, &m.arena);
             if (o.graphs) {
                 m.pgraphs = draft.PassGraphs.init(gpa);
@@ -926,6 +929,7 @@ pub const Model = struct {
             .head_argmax = m.head_argmax,
             .round_index = m.round_index,
             .round_engram = m.round_engram,
+            .draft_head = m.draft_head,
         });
         return id;
     }
@@ -963,7 +967,8 @@ pub const Model = struct {
         reply_states: bool = false, // TF_DS_REPLY_STATES: " reply_states=1" before head_argmax, only when on
         head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: " head_argmax=0|check" after it, only when not the default
         round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: " round_index_rows=1|check" after it, only when on
-        round_engram: index_rows.Mode = .off, // TF_DS_ROUND_ENGRAM_ROWS: " round_engram_rows=1|check" last, only when on
+        round_engram: index_rows.Mode = .off, // TF_DS_ROUND_ENGRAM_ROWS: " round_engram_rows=1|check" after it, only when on
+        draft_head: draft.HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS: " draft_head_rows=check" last (the check gathers twice; 1 changes no gather)
     };
 
     pub const plan_text_max = 640; // the longest planText, every optional setting in it
@@ -994,7 +999,7 @@ pub const Model = struct {
             .split => " round_engram_rows=1",
             .check => " round_engram_rows=check",
         };
-        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+        return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
             kv_format,      p.strict, if (p.disk) " disk=1" else "", if (p.edit.len > 0) " edit=" else "", p.edit,
@@ -1005,6 +1010,7 @@ pub const Model = struct {
             ha,
             ri,
             re,
+            if (p.draft_head == .check) " draft_head_rows=check" else "",
         });
     }
 
@@ -2181,6 +2187,12 @@ test "TF_DS_HEAD_ARGMAX: unset/1 is the default (stock plan), 0 and check change
     p.round_index = .off;
     p.round_engram = .check;
     try std.testing.expectEqualStrings(stock ++ " round_engram_rows=check", try Model.planText(&buf, p));
+    // TF_DS_DRAFT_HEAD_ROWS: only the check orders gathers of its own
+    p.round_engram = .off;
+    p.draft_head = .on;
+    try std.testing.expectEqualStrings(stock, try Model.planText(&buf, p));
+    p.draft_head = .check;
+    try std.testing.expectEqualStrings(stock ++ " draft_head_rows=check", try Model.planText(&buf, p));
 }
 
 test "the handshake's plan text is the stock one with sf-disk off, and says disk=1, edit= and image_tokens= only when set" {
@@ -2257,8 +2269,9 @@ test "the longest plan text, every optional setting in it, fits Model.open's buf
         .head_argmax = .check,
         .round_index = .check,
         .round_engram = .check,
+        .draft_head = .check,
     });
-    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 head_argmax=check round_index_rows=check round_engram_rows=check"));
+    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 head_argmax=check round_index_rows=check round_engram_rows=check draft_head_rows=check"));
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {

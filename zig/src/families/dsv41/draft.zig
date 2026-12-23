@@ -107,6 +107,44 @@ pub const Probe = struct {
     }
 };
 
+/// TF_DS_DRAFT_HEAD_ROWS: the pass's collapse, norm and head on the rows the Markov loop and the confidence head read
+/// (each stream's first `steps` of its block) in place of every block row. Each row's bits are the whole head's: no
+/// kernel of the three mixes rows, and a pass whose whole head takes exl3.glinear's wide blocks (another accumulation)
+/// keeps it. So the drafts and confidences are the same too. `check` runs both heads and both Markov loops and compares
+/// the logits' and drafts' bytes.
+pub const HeadRows = enum {
+    off,
+    on,
+    check,
+
+    pub fn parse(value: ?[]const u8) error{BadSetting}!HeadRows {
+        const v = value orelse return .off;
+        if (std.mem.eql(u8, v, "0")) return .off;
+        if (std.mem.eql(u8, v, "1")) return .on;
+        if (std.mem.eql(u8, v, "check")) return .check;
+        return error.BadSetting;
+    }
+
+    /// exl3.hip EXL3_WIDE_MIN: from this many rows glinear sums a row by WMMA, below it by dot products (other bits).
+    const wide_min = 64;
+
+    /// A stream's rows in the head of a pass of `steps` steps over N blocks of n rows; n: the whole head.
+    fn block(m: HeadRows, N: usize, n: usize, steps: usize) usize {
+        return if (m == .off or N * n >= wide_min) n else @min(n, steps);
+    }
+};
+
+/// The first (stream, step) row that differs between a whole head's rows [N, n] and the trimmed ones [N, block], both
+/// rows of `bytes` bytes; null: none.
+fn headRowDiff(whole: []const u8, trimmed: []const u8, bytes: usize, N: usize, n: usize, block: usize) ?[2]usize {
+    for (0..N) |i| for (0..block) |j| {
+        const w = whole[(i * n + j) * bytes ..][0..bytes];
+        const t = trimmed[(i * block + j) * bytes ..][0..bytes];
+        if (!std.mem.eql(u8, w, t)) return .{ i, j };
+    };
+    return null;
+}
+
 /// TF_DS_DRAFT_CLOCK, TF_DS_DRAFT_PREFETCH: unset or "0" off, "1" on, anything else refused.
 pub fn switchSetting(v: ?[]const u8) error{BadSetting}!bool {
     return tri_markov.racePartsSetting(v);
@@ -171,8 +209,9 @@ const MarkovGather = struct {
 /// A drafting stream's sampling key (tri_aux.MarkovKey); a pass given keys draws with aux.markov_race.
 pub const SampleKey = tri_aux.MarkovKey;
 
-/// The drafter pass's CUDA graphs (BatchDraftGraph), one a (streams, steps, race): every pointer it reads is fixed
-/// and every per-pass value (ids, positions, slots, the pick lists, the keys) is uploaded ahead of the replay.
+/// The drafter pass's CUDA graphs (BatchDraftGraph), one a (streams, steps, race), which fix its head's
+/// rows too: every pointer it reads is fixed and every per-pass value (ids, positions, slots, the pick lists, the
+/// keys) is uploaded ahead of the replay.
 pub const PassGraphs = struct {
     gpa: std.mem.Allocator,
     map: std.AutoHashMapUnmanaged(Key, gpu.graph.Exec) = .empty,
@@ -289,6 +328,8 @@ pub const Drafter = struct {
     ao: u64,
     apos: u64,
     arows: u64,
+    head_mode: HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS
+    head_checked: u64 = 0, // check: the trimmed passes compared so far
     clock: ?Clock = null, // TF_DS_DRAFT_CLOCK: the passes' GPU time by phase
     // the pass's graphs (BatchDraftGraph: one a streams and steps; null: eager)
     graphs: ?*PassGraphs = null,
@@ -323,6 +364,8 @@ pub const Drafter = struct {
         dr.graphs = null;
         dr.race_parts = null;
         dr.clock = null;
+        dr.head_mode = .off;
+        dr.head_checked = 0;
         dr.head_rows = 0;
         dr.rows = try a.take(6 * R * 8);
         dr.bidx = try a.take(R * pick_pad * 8);
@@ -517,6 +560,17 @@ pub const Drafter = struct {
         } else std.log.warn("dsv41: TF_DS_MARKOV_RACE_PARTS=1: the kit has no aux.markov_race_part, keeping aux.markov_race", .{});
     }
 
+    /// TF_DS_DRAFT_HEAD_ROWS, before any pass is captured. The check keeps its second head past the whole one's rows and
+    /// its second drafts in the later half of `out`: up to 8 streams.
+    pub fn useHeadRows(dr: *Drafter, mode: HeadRows, streams: usize) !void {
+        if (mode == .check and streams > max_streams / 2) {
+            std.log.err("dsv41: TF_DS_DRAFT_HEAD_ROWS=check takes at most {d} streams, not {d}", .{ max_streams / 2, streams });
+            return error.BadSetting;
+        }
+        dr.head_mode = mode;
+        if (mode != .off) std.log.info("dsv41: TF_DS_DRAFT_HEAD_ROWS={s}: the drafter's head runs on the rows its Markov steps read", .{if (mode == .check) "check" else "1"});
+    }
+
     /// TF_DS_DRAFT_CLOCK=1, before any pass is captured: a kit without the clock kernel runs without the lines.
     pub fn useClock(dr: *Drafter, e: *const Engine, a: *prompt.Arena) !void {
         if (e.ops.gpu_clock == null) return std.log.warn("dsv41: TF_DS_DRAFT_CLOCK=1: the kit has no clock kernel, no drafter pass times", .{});
@@ -569,6 +623,7 @@ pub const Drafter = struct {
         var ho: [max_streams * (max_block + 1)]i64 = @splat(0);
         for (0..N) |i| ho[i * ts] = tokens[i];
         try prompt.upload(e, dr.out, &ho, N * ts * 8);
+        const block = if (probe == null) dr.head_mode.block(N, n, steps) else n; // a probe reads the whole head
         if (dr.graphs != null and probe == null) try dr.graphs.?.run(dr, e, ch, pool, N, steps, race) else try dr.body(e, ch, pool, N, steps, race, probe);
         // one host read: the drafts and the confidences
         try e.s.synchronize();
@@ -581,7 +636,8 @@ pub const Drafter = struct {
         };
         dr.streams = N;
         dr.steps = steps;
-        dr.head_rows = R;
+        dr.head_rows = N * block;
+        if (dr.head_mode == .check and block < n) try dr.checkHead(e, N, block, ts);
         if (dr.clock) |*k| {
             var h: [Clock.words]u64 = undefined;
             try gpu.copyD2H(e.d, std.mem.sliceAsBytes(&h), k.buf);
@@ -647,17 +703,42 @@ pub const Drafter = struct {
         const S = dr.ds.blocks.len;
         try Probe.check(probe, .stages_h, S, h);
         try Probe.check(probe, .stages_pre, S, pre);
-        // the head on every row (this rank's columns: the Markov loop scores them without a gather)
-        try tri_basic.collapse(t, h, pre, dr.xc, R, d);
-        try tri_basic.rmsnorm(t, dr.xc, d, dr.ds.norm, dr.xn, d, c.eps, R, d);
-        try prompt.grouped(e, ch, R, &.{e.w.head}, &.{dr.xn}, &.{d}, &.{dr.local}, &.{e.w.head.n}, &.{.f32});
+        // the head on every row (this rank's columns: the Markov loop scores them without a gather), or on each stream's
+        // first `steps` rows alone (TF_DS_DRAFT_HEAD_ROWS; its check: on both, the trimmed rows after the whole ones)
+        const block = if (probe == null) dr.head_mode.block(N, n, steps) else n;
+        const check = block < n and dr.head_mode == .check;
+        if (block == n or check) {
+            try tri_basic.collapse(t, h, pre, dr.xc, R, d);
+            try tri_basic.rmsnorm(t, dr.xc, d, dr.ds.norm, dr.xn, d, c.eps, R, d);
+            try prompt.grouped(e, ch, R, &.{e.w.head}, &.{dr.xn}, &.{d}, &.{dr.local}, &.{e.w.head.n}, &.{.f32});
+        }
+        const at: usize = if (check) R else 0; // the first row of the head the steps and the confidences read
+        const xc = dr.xc + at * d * 2;
+        const local = dr.local + at * e.w.head.n * 4;
+        if (block < n) {
+            const xn = dr.xn + at * d * 2;
+            if (N == 1) {
+                try tri_basic.collapse(t, h, pre, xc, block, d);
+            } else {
+                // every row collapsed (one small launch) into the norm's buffer, then the streams' rows packed
+                try tri_basic.collapse(t, h, pre, xn, R, d);
+                try e.ops.copyRows(e.s, xn, n * d * 2, xc, block * d * 2, block * d * 2, N);
+            }
+            try tri_basic.rmsnorm(t, xc, d, dr.ds.norm, xn, d, c.eps, N * block, d);
+            try prompt.grouped(e, ch, N * block, &.{e.w.head}, &.{xn}, &.{d}, &.{local}, &.{e.w.head.n}, &.{.f32});
+        }
         try Clock.mark(dr.clock, e, .head);
         try Probe.check(probe, .local, S, dr.local);
         // the Markov loop: out [N, steps + 1], each stream's last token first
         const ts = steps + 1;
         var g: MarkovGather = .{ .e = e, .dst = dr.mg };
         const rc: ?tri_markov.Race = if (race) .{ .f = t.aux.?.markov_race.?, .keys = dr.keys, .parts = dr.race_parts } else null;
-        try dr.mk.steps(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run }, rc);
+        if (check) {
+            // the whole head's drafts beside them, from the same last tokens
+            try e.ops.copyRows(e.s, dr.out, N * ts * 8, dr.wholeOut(), N * ts * 8, N * ts * 8, 1);
+            try dr.mk.steps(t, dr.local, dr.wholeOut(), ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run }, rc);
+        }
+        try dr.mk.steps(t, local, dr.out, ts, N, block, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run }, rc);
         try Clock.mark(dr.clock, e, .markov);
         try Probe.check(probe, .markov, S, dr.out);
         // the confidence head: [xc (fp32), the embedding rows the steps read (fp32)] @ conf^T, a stream's first steps rows
@@ -666,13 +747,45 @@ pub const Drafter = struct {
         try gpu.fill8Async(e.d, e.s.handle, ch.invalid, 0, 4);
         for (0..N) |i| {
             try e.ops.gatherRows(e.s, dr.ds.markov_embed, c.vocab, dr.out + i * ts * 8, dr.embs + i * steps * rank * 2, rank * 2, steps, ch.invalid);
-            try e.ops.toF32(e.s, dr.xc + i * n * d * 2, dr.xcf + i * steps * d * 4, steps * d);
+            try e.ops.toF32(e.s, xc + i * block * d * 2, dr.xcf + i * steps * d * 4, steps * d);
         }
         try e.ops.toF32(e.s, dr.embs, dr.ef, N * steps * rank);
         try e.ops.copyRows(e.s, dr.xcf, d * 4, dr.conf_in, w * 4, d * 4, N * steps);
         try e.ops.copyRows(e.s, dr.ef, rank * 4, dr.conf_in + d * 4, w * 4, rank * 4, N * steps);
         try e.blas.xv(dr.conf_in, dr.confw, dr.conf, N * steps, w);
         try Clock.mark(dr.clock, e, .conf);
+    }
+
+    /// check: where the whole head's drafts go, the later half of `out`.
+    fn wholeOut(dr: *const Drafter) u64 {
+        return dr.out + max_streams / 2 * (max_block + 1) * 8;
+    }
+
+    /// check, after a synchronized pass: the trimmed head's logits (this rank's columns) and the drafts are the whole
+    /// one's bytes, else the pair ends (either rank can find it: the collectives aborted).
+    fn checkHead(dr: *Drafter, e: *const Engine, N: usize, block: usize, ts: usize) !void {
+        const R = N * dr.n;
+        const row_bytes: usize = @as(usize, e.w.head.n) * 4;
+        const gpa = std.heap.page_allocator;
+        const host = try gpa.alloc(u8, (R + N * block) * row_bytes);
+        defer gpa.free(host);
+        try gpu.copyD2H(e.d, host, dr.local);
+        if (headRowDiff(host[0 .. R * row_bytes], host[R * row_bytes ..], row_bytes, N, dr.n, block)) |x| {
+            std.log.err("dsv41: TF_DS_DRAFT_HEAD_ROWS=check: {d} streams, {d} steps: stream {d}'s row {d} differs from the whole head's", .{ N, block, x[0], x[1] });
+            e.comm.abort(.device_fault);
+            return error.CollectiveFailed;
+        }
+        var a: [max_streams * (max_block + 1)]i64 = undefined;
+        var b: [max_streams * (max_block + 1)]i64 = undefined;
+        try gpu.copyD2H(e.d, std.mem.sliceAsBytes(a[0 .. N * ts]), dr.out);
+        try gpu.copyD2H(e.d, std.mem.sliceAsBytes(b[0 .. N * ts]), dr.wholeOut());
+        if (!std.mem.eql(i64, a[0 .. N * ts], b[0 .. N * ts])) {
+            std.log.err("dsv41: TF_DS_DRAFT_HEAD_ROWS=check: {d} streams, {d} steps: drafts {any}, the whole head's {any}", .{ N, block, a[0 .. N * ts], b[0 .. N * ts] });
+            e.comm.abort(.device_fault);
+            return error.CollectiveFailed;
+        }
+        dr.head_checked += 1;
+        if (dr.head_checked == 1 or dr.head_checked % 256 == 0) std.log.info("dsv41: TF_DS_DRAFT_HEAD_ROWS=check: {d} trimmed passes equal the whole head's (last: {d} streams, {d} of {d} rows)", .{ dr.head_checked, N, N * block, R });
     }
 
     /// pre_mix of _stages_fused: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare
@@ -857,6 +970,30 @@ test "draft depths and pass steps as multi.py takes them" {
     try std.testing.expectEqual(@as(usize, 5), passSteps(2, 4, 5, 16, 5));
     try std.testing.expectEqual(@as(usize, 3), passSteps(3, 4, 5, 16, 5));
     try std.testing.expectEqual(@as(usize, 3), passSteps(4, 4, 5, 16, 5));
+}
+
+test "TF_DS_DRAFT_HEAD_ROWS: the setting, a stream's head rows, and the check's row comparison" {
+    try std.testing.expectEqual(HeadRows.off, try HeadRows.parse(null));
+    try std.testing.expectEqual(HeadRows.off, try HeadRows.parse("0"));
+    try std.testing.expectEqual(HeadRows.on, try HeadRows.parse("1"));
+    try std.testing.expectEqual(HeadRows.check, try HeadRows.parse("check"));
+    for ([_][]const u8{ "", "2", "on" }) |v| try std.testing.expectError(error.BadSetting, HeadRows.parse(v));
+    for (1..6) |steps| {
+        try std.testing.expectEqual(@as(usize, 5), HeadRows.off.block(4, 5, steps)); // off: every row, whatever the steps
+        for ([_]usize{ 1, 4, 12 }) |N| try std.testing.expectEqual(steps, HeadRows.on.block(N, 5, steps));
+        for ([_]usize{ 13, 16 }) |N| try std.testing.expectEqual(@as(usize, 5), HeadRows.on.block(N, 5, steps)); // 65 rows
+        try std.testing.expectEqual(steps, HeadRows.check.block(4, 5, steps));
+    }
+    // the check's rows and drafts fit beside the whole head's at its most streams
+    try std.testing.expect(max_streams / 2 * (5 + 4) <= max_rows);
+    // 3 streams of 5 rows, 3 bytes a row, 2 of them kept
+    var whole: [45]u8 = undefined;
+    for (&whole, 0..) |*b, i| b.* = @intCast(i);
+    var kept: [18]u8 = undefined;
+    for (0..3) |i| @memcpy(kept[i * 6 ..][0..6], whole[i * 15 ..][0..6]);
+    try std.testing.expectEqual(@as(?[2]usize, null), headRowDiff(&whole, &kept, 3, 3, 5, 2));
+    kept[11] ^= 1; // stream 1's row 1
+    try std.testing.expectEqual(@as(?[2]usize, .{ 1, 1 }), headRowDiff(&whole, &kept, 3, 3, 5, 2));
 }
 
 test "TF_DS_DRAFT_CLOCK: a pass's clocks summed by phase, one JSON line a pass" {

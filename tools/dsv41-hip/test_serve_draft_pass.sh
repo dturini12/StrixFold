@@ -1,6 +1,6 @@
 #!/bin/bash
-# test_serve_draft_pass.sh: serve_lib.sh's drafter pass keys (DRAFT_CLOCK: TF_DS_DRAFT_CLOCK=1 to both ranks when on,
-# nothing when off). Host only: serve.conf with its paths pointed at a scratch deploy (DEPLOY.json and sparse RoPE
+# test_serve_draft_pass.sh: serve_lib.sh's drafter pass keys (DRAFT_HEAD_ROWS, DRAFT_CLOCK: TF_DS_<key> to both ranks
+# when on, nothing when off). Host only: serve.conf with its paths pointed at a scratch deploy (DEPLOY.json and sparse RoPE
 # tables), resolved by serve_load + serve_env in a subshell per case.
 # Run: tools/dsv41-hip/test_serve_draft_pass.sh (exit 0 when every case passes).
 set -u
@@ -62,6 +62,10 @@ onoff() {
 }
 
 onoff DRAFT_CLOCK
+onoff DRAFT_HEAD_ROWS
+check "DRAFT_HEAD_ROWS=check reaches rank 0" 0 'ENV TF_DS_DRAFT_HEAD_ROWS=check' '' 0 DRAFT_HEAD_ROWS=check
+check "DRAFT_HEAD_ROWS=check reaches rank 1" 0 'ENV TF_DS_DRAFT_HEAD_ROWS=check' '' 1 DRAFT_HEAD_ROWS=check
+check "DRAFT_HEAD_ROWS=check refused past 8 streams" 1 '.*DRAFT_HEAD_ROWS=check takes at most 8 STREAMS, not 9' 'ENV .*' 0 DRAFT_HEAD_ROWS=check STREAMS=9
 
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

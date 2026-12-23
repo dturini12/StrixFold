@@ -429,6 +429,41 @@ test "a sampled pass's steps: each step's bias, the race at its position, then t
     try std.testing.expect(!one.races());
 }
 
+test "steps over trimmed head rows (TF_DS_DRAFT_HEAD_ROWS): the row strides alone change, greedy and sampled" {
+    const cfg = try modelConfig();
+    var m = try Markov.init(cfg, .{ .rank = 1, .world = tp }, elsewhere, elsewhere, 0x7a00_0000_0000);
+    m.cache = 0x7a00_0000_1000;
+    const Ranks = struct {
+        fn run(_: *anyopaque, send: u64, _: usize, _: usize) anyerror!u64 {
+            return send;
+        }
+    };
+    var ranks: u8 = 0;
+    const gather: Gather = .{ .ctx = &ranks, .run = Ranks.run };
+    const sc: Scratch = .{ .pv = 0x7c00_0000_0000, .pi = 0x7c00_0000_0100, .send = 0x7c00_0000_0200, .stage = 0x7c00_0000_0300 };
+    const lg: u64 = 0x7900_0000_0000;
+    const nc = cfg.vocab / tp;
+    const f: gpu.Function = undefined; // the log takes the launch
+    for ([_]?Race{ null, .{ .f = f, .keys = 0x7800_0000_0000 } }) |rc| for (1..cfg.dspark_block + 1) |steps_n| for ([_]usize{ cfg.dspark_block, steps_n }) |block| {
+        var log: tri.Log = .{ .gpa = std.testing.allocator };
+        defer log.deinit();
+        try m.steps(.{ .log = &log }, lg, 0x7b00_0000_0000, steps_n + 1, 4, block, steps_n, sc, gather, rc);
+        var i: usize = 0;
+        for (log.items.items, 0..) |k, j| {
+            // stream r's row of step i at [r * block + i], within the head's 4 * block rows
+            const at: u64, const l_row: i64 = if (rc != null and std.mem.eql(u8, k.name, "aux.markov_race")) blk: {
+                const a = log.hipArgs(tri_aux.MarkovRaceArgs, j);
+                break :blk .{ a.lg, a.l_row };
+            } else if (std.mem.eql(u8, k.name, "_score")) .{ k.args[0].value.ptr.addr, k.args[2].value.i32 } else continue;
+            try std.testing.expectEqual(lg + 4 * i * nc, at);
+            try std.testing.expectEqual(@as(i64, @intCast(block * nc)), @as(i64, l_row));
+            try std.testing.expect(3 * block + i < 4 * block);
+            i += 1;
+        }
+        try std.testing.expectEqual(steps_n, i);
+    };
+}
+
 test "TF_DS_MARKOV_RACE_PARTS: values 0 and 1 only, unset off" {
     try std.testing.expect(!try racePartsSetting(null));
     try std.testing.expect(!try racePartsSetting("0"));
