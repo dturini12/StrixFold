@@ -57,6 +57,7 @@ pub const Engine = struct {
                 .plain_guard = cfg.plain_guard,
                 .node_probabilities = cfg.node_probabilities,
                 .batch_rows = cfg.batch_rows,
+                .keep_drafts = cfg.keep_drafts,
             },
         };
     }
@@ -247,6 +248,7 @@ pub const Engine = struct {
     /// One stream's round: verify pending and drafted tokens together, keep drafts to the first mismatch.
     fn familyRound(e: *Engine, s: *Stream, copied: ?[]const u32) !Result {
         e.clock.start();
+        const captured = e.capturedGraphs();
         const priced = s.priced;
         s.priced = null;
         const a = e.arena.allocator();
@@ -289,6 +291,7 @@ pub const Engine = struct {
             // the pick that shaped this round, priced from its own measured rounds next time
             if (priced) |p| s.measured[p.choice].add(e.clock.elapsedMs(.cost) - p.ms);
         }
+        e.observePace(&plans, &.{o}, rows, captured);
         if (plan.kind == .head) {
             const ms = e.clock.elapsedMs(.overhead);
             try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(1)), f("rows", int(rows)), f("ms", ev.bits(ms)) });
@@ -300,6 +303,7 @@ pub const Engine = struct {
     /// The stream windows of a shared round in one forward, then each verified, committed and drafted on its own.
     fn roundStreams(e: *Engine, entries: []*Stream) !void {
         e.clock.start();
+        const captured = e.capturedGraphs();
         const a = e.arena.allocator();
         const plans = try a.alloc(Plan, entries.len);
         for (entries, plans) |s, *p| p.* = try win.plan(e, s, null);
@@ -360,9 +364,28 @@ pub const Engine = struct {
             for (heads.items, budgets) |i, d| try e.draftLate(plans[i].stream, plans[i].position, outcomes[i].follow, outcomes[i].path, d);
         }
         try e.backend.keep(windows, paths);
+        e.observePace(plans, outcomes, total, captured);
         const ms = e.clock.elapsedMs(.overhead);
         try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(plans.len)), f("rows", int(total)), f("ms", ev.bits(ms)) });
         if (!e.cfg.frozen_timing) try e.rule.observeOverhead(@intCast(plans.len), total, ms);
+    }
+
+    fn capturedGraphs(e: *Engine) u64 {
+        const count = e.backend.vtable.captured orelse return 0;
+        return if (e.cfg.rate_blend) count(e.backend.ptr) else 0;
+    }
+
+    /// RATE_BLEND: a finished round's landed tokens and ms go to the long-run rate if it is one the head's drafts sized:
+    /// no graph captured in it, no window forced, copied or cut, no stream's first round or stream without drafts.
+    fn observePace(e: *Engine, plans: []const Plan, outcomes: []const Outcome, rows: u64, captured: u64) void {
+        if (!e.cfg.rate_blend or e.cfg.frozen_timing or e.capturedGraphs() != captured) return;
+        if (e.cfg.draft_bypass_at != 0 and plans.len >= e.cfg.draft_bypass_at) return;
+        var landed: u64 = 0;
+        for (plans, outcomes) |p, o| {
+            if ((p.kind != .head and p.kind != .none) or o.cut != null or p.stream.rounds <= 1 or !p.stream.drafts) return;
+            landed += o.got.len;
+        }
+        e.rule.observePace(@intCast(plans.len), rows, landed, e.clock.elapsedMs(.overhead));
     }
 
     /// Commit the target-sampled path (after the thinking budget's cut); the kept rows and their following tokens.

@@ -527,3 +527,105 @@ test "no head pass before a copy window: replies stay the plain decode's, alone 
         }
     }
 }
+
+test "KEEP_DRAFTS and RATE_BLEND change no reply: mixed requests through joins and unequal endings, greedy and sampled" {
+    const sampling = Sampling{ .seed = 5, .temperature = 0.7, .top_k = 0, .top_p = 0.95 };
+    const cases = [_]Case{
+        .{ .prompt = &p1, .max_new = 900 },
+        .{ .prompt = &p2, .sampling = sampling, .max_new = 700 },
+        .{ .prompt = &p2, .max_new = 150, .think_budget = 60 },
+        .{ .prompt = &p1, .sampling = sampling, .max_new = 90, .drafts = false },
+        .{ .prompt = &p1, .max_new = 660 },
+        .{ .prompt = &p2, .sampling = sampling, .max_new = 33 },
+    };
+    var rows: [4]usize = undefined;
+    for (&rows, 0..) |*count, mask| {
+        var cfg = try servedModel();
+        defer cfg.deinit(gpa);
+        for (1..17) |w| try cfg.shared_costs.put(gpa, @intCast(w), 2.0 + 1.2 * @as(f64, @floatFromInt(w))); // the fixed clock's scale
+        try std.testing.expect(cfg.setDraftRules(mask & 1 != 0, mask & 2 != 0));
+        var target: fake.Fake = .{ .gpa = gpa, .uneven_chances = true };
+        defer target.deinit();
+        var clock: fake.FixedClock = .{};
+        var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+        defer engine.deinit();
+        var streams: [cases.len]sm.Stream = undefined;
+        for (&streams, cases) |*s, c| s.* = try sm.Stream.init(gpa, .{ .id = "s", .prompt = c.prompt, .max_new = c.max_new, .eos = &.{}, .sampling = c.sampling, .drafts = c.drafts, .think_budget = c.think_budget, .think_close = &.{ 90, 91, 92 }, .think_end = 91 });
+        defer for (&streams) |*s| s.deinit(gpa);
+        // two at first, then one more every ninth round; the second pauses for a while
+        var joined: usize = 0;
+        while (joined < 2) : (joined += 1) try engine.addStream(&streams[joined]);
+        var steps: usize = 0;
+        while (engine.activeCount() > 0 or joined < streams.len) : (steps += 1) {
+            if (joined < streams.len and steps % 9 == 8) {
+                try engine.addStream(&streams[joined]);
+                joined += 1;
+            }
+            streams[1].paused = steps >= 20 and steps < 40;
+            try engine.step();
+        }
+        try std.testing.expect(target.max_verify_rows <= 16);
+        count.* = target.verified_rows;
+        for (&streams, cases) |*s, c| {
+            try std.testing.expectEqual(@as(usize, c.max_new), s.emitted().len);
+            if (c.think_budget == 0) try expectFakeHistory(s);
+        }
+        // (the budget's forced close is not the fake's draw: that reply against the plain decode's)
+        const plain = try runWithBypass(&.{.{ .prompt = &p2, .max_new = 150, .think_budget = 60, .drafts = false }}, null);
+        defer free(plain);
+        try std.testing.expectEqualSlices(u32, plain[0], streams[2].emitted()[0..plain[0].len]);
+        // the rate is learned only with its switch, for each count apart
+        try std.testing.expectEqual(mask & 2 != 0, engine.rule.pace.items.len > 1);
+    }
+    // each switch does act here: other rows verified for the same replies
+    try std.testing.expect(rows[1] != rows[0] and rows[2] != rows[0]);
+}
+
+test "KEEP_DRAFTS and RATE_BLEND with shared rounds of requests without drafts" {
+    var cfg = try servedModel();
+    defer cfg.deinit(gpa);
+    _ = cfg.setDraftRules(true, true);
+    var target: fake.Fake = .{ .gpa = gpa };
+    defer target.deinit();
+    var clock: fake.FixedClock = .{};
+    var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer engine.deinit();
+    var streams: [2]sm.Stream = undefined;
+    for (&streams) |*s| s.* = try sm.Stream.init(gpa, .{ .id = "s", .prompt = &p1, .max_new = 20, .eos = &.{}, .drafts = false });
+    defer for (&streams) |*s| s.deinit(gpa);
+    for (&streams) |*s| try engine.addStream(s);
+    while (engine.activeCount() > 0) try engine.step();
+    for (&streams) |*s| try expectFakeHistory(s);
+    try std.testing.expectEqual(@as(usize, 0), engine.rule.pace.items.len);
+}
+
+/// One stream's paces after some rounds under RATE_BLEND, `each` called before every step.
+fn paceRounds(o: struct { frozen: bool = false, capture: bool = false, force: bool = false, drafts: bool = true }) !u64 {
+    var cfg = try servedModel();
+    defer cfg.deinit(gpa);
+    _ = cfg.setDraftRules(false, true);
+    cfg.frozen_timing = o.frozen;
+    var target: fake.Fake = .{ .gpa = gpa, .capture_rounds = o.capture };
+    defer target.deinit();
+    var clock: fake.FixedClock = .{};
+    var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+    defer engine.deinit();
+    var s = try sm.Stream.init(gpa, .{ .id = "s", .prompt = &p1, .max_new = 200, .eos = &.{}, .drafts = o.drafts });
+    defer s.deinit(gpa);
+    try engine.addStream(&s);
+    for (0..11) |_| {
+        if (o.force) try s.force.append(gpa, 7);
+        try engine.step();
+    }
+    var rounds: u64 = 0;
+    for (engine.rule.pace.items) |p| rounds += p.rounds;
+    return rounds;
+}
+
+test "RATE_BLEND learns from drafted rounds only: no first, captured, forced or undrafted round, none with frozen timing" {
+    try std.testing.expectEqual(@as(u64, 10), try paceRounds(.{})); // 11 rounds, the first left out
+    try std.testing.expectEqual(@as(u64, 0), try paceRounds(.{ .capture = true }));
+    try std.testing.expectEqual(@as(u64, 0), try paceRounds(.{ .force = true }));
+    try std.testing.expectEqual(@as(u64, 0), try paceRounds(.{ .drafts = false }));
+    try std.testing.expectEqual(@as(u64, 0), try paceRounds(.{ .frozen = true }));
+}

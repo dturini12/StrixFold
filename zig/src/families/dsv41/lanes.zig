@@ -878,6 +878,7 @@ pub const Lanes = struct {
             .keep = keepFn,
             .draft = draftFn,
             .probabilities = probabilitiesFn,
+            .captured = capturedFn,
             .release = releaseFn,
         } };
     }
@@ -1609,6 +1610,12 @@ pub const Lanes = struct {
         }
         survivals(l.confs[0..out.len], out);
         return true;
+    }
+
+    /// The rounds' stretches and the drafter passes captured as graphs since open.
+    fn capturedFn(ptr: *anyopaque) u64 {
+        const m = of(ptr).m;
+        return (if (m.graphs) |*g| g.captured else 0) + (if (m.pgraphs) |*g| g.count() else 0);
     }
 
     /// Why a kept state does not restore for `len` tokens (null: live, not stale, at a chunk end before the replay).
