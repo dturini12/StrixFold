@@ -269,7 +269,7 @@ fn importTriton(a: std.mem.Allocator, io: std.Io, dir: []const u8, arch: []const
             .lds_dynamic_max = v.shared,
             .owner = "w-tri",
             .allow_scratch = true, // spills cost speed, not correctness: counted here, w-tri's to tune
-            .triton = .{ .@"fn" = v.@"fn", .params = v.params, .consts = v.consts, .num_warps = v.num_warps, .shared = v.shared, .hidden = &manifest.triton_hidden },
+            .triton = .{ .@"fn" = v.@"fn", .hash = v.hash, .params = v.params, .consts = v.consts, .num_warps = v.num_warps, .shared = v.shared, .hidden = &manifest.triton_hidden },
         });
     }
     std.debug.print("triton {s}: {d} variants, {d} refused, {d} spill registers to scratch\n", .{ dir, tk.kernels.len, bad, spills });

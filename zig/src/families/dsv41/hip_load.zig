@@ -51,6 +51,7 @@ pub const params = struct {
     // w-tri's kernels for Triton launches (tri_aux.zig): one by-value struct each
     pub const AuxAttn = extern struct { a: tri_aux.AttnArgs };
     pub const AuxIndex = extern struct { a: tri_aux.IndexArgs };
+    pub const AuxDecIndex = extern struct { a: tri_aux.DecIndexArgs };
     pub const AuxHcMix = extern struct { a: tri_aux.HcMixArgs };
     pub const AuxHcFinish = extern struct { a: tri_aux.HcFinishArgs };
     pub const AuxHcPartial = extern struct { a: tri_aux.HcPartialArgs };
@@ -111,6 +112,7 @@ comptime {
     sameLayout(ops_mod.Prefetch, C.tf_ds_prefetch);
     sameLayout(tri_aux.AttnArgs, C.tf_ds_aux_attn_args);
     sameLayout(tri_aux.IndexArgs, C.tf_ds_aux_index_args);
+    sameLayout(tri_aux.DecIndexArgs, C.tf_ds_aux_index_dec_args);
     sameLayout(tri_aux.HcMixArgs, C.tf_ds_aux_hc_mix_args);
     sameLayout(tri_aux.HcFinishArgs, C.tf_ds_aux_hc_finish_args);
     sameLayout(tri_aux.HcPartialArgs, C.tf_ds_aux_hc_partial_args);
@@ -217,6 +219,8 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
     return .{
         .attn = if (which.attn) (try gpu.Kernel("aux.sparse_attn", p.AuxAttn).bind(kit, &aux_specs.attn)).f else null,
         .index = if (which.index) (try gpu.Kernel("aux.index_rows", p.AuxIndex).bind(kit, &aux_specs.index)).f else null,
+        // a kit without it keeps Triton's (TF_DS_INDEX_DEC refuses such a kit)
+        .index_dec = if (which.index and kit.find("aux.index_dec", &aux_specs.index) != null) (try gpu.Kernel("aux.index_dec", p.AuxDecIndex).bind(kit, &aux_specs.index)).f else null,
         .hc_mix = if (which.hc) (try gpu.Kernel("aux.hc_mix_pf", p.AuxHcMix).bind(kit, &aux_specs.hc)).f else null,
         .hc_finish = if (which.hc and kit.find("aux.hc_finish", &aux_specs.hc) != null) (try gpu.Kernel("aux.hc_finish", p.AuxHcFinish).bind(kit, &aux_specs.hc)).f else null,
         .hc_partial = if (which.hc and kit.find("aux.hc_partial", &aux_specs.hc) != null) (try gpu.Kernel("aux.hc_partial", p.AuxHcPartial).bind(kit, &aux_specs.hc)).f else null,
@@ -249,6 +253,7 @@ test "the aux kernels' specs are registry.json's" {
     const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), reg, .{});
     const want = [_]struct { []const u8, []const gpu.kit.SpecItem, i64 }{
         .{ "aux.sparse_attn", &aux_specs.attn, 256 },                                     .{ "aux.index_rows", &aux_specs.index, 256 },                       .{ "aux.hc_mix_pf", &aux_specs.hc, 256 },
+        .{ "aux.index_dec", &aux_specs.index, 256 },
         .{ "aux.hc_finish", &aux_specs.hc, 256 },                                         .{ "aux.hc_partial", &aux_specs.hc, 256 },                          .{ "aux.topk_i64_tiles", &aux_specs.rope, tri_aux.topk_tiles_block },
         .{ "aux.gate_logits", &aux_specs.gate, 256 },                                     .{ "aux.gate_logits", &aux_specs.gate32, tri_aux.gate32_block },    .{ "aux.rope_heads", &aux_specs.rope, 256 },
         .{ "aux.route_parts", &aux_specs.rope, tri_aux.route_parts_block },               .{ "aux.markov_race", &aux_specs.rope, tri_aux.markov_race_block },
@@ -605,11 +610,12 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(x.hcMean4(s, 16, 32, 5120, 4, 5120), .{.{ x.k_hc_mean4, p.HcMean4 }});
 
     // w-tri's kernels for Triton launches, through the Triton wrappers that hand them over (prompt-chunk shapes)
-    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .hc_mix = fake(&n), .hc_finish = fake(&n), .hc_partial = fake(&n), .topk_i64_tiles = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .rope = fake(&n), .route_parts = fake(&n), .markov_race = fake(&n), .markov_race_part = fake(&n), .markov_race_finish = fake(&n) };
+    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .index_dec = fake(&n), .hc_mix = fake(&n), .hc_finish = fake(&n), .hc_partial = fake(&n), .topk_i64_tiles = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .rope = fake(&n), .route_parts = fake(&n), .markov_race = fake(&n), .markov_race_part = fake(&n), .markov_race_finish = fake(&n) };
     const t: @import("tri.zig").Tri = .{ .stream = s, .aux = &ax };
     const attn = @import("tri_attn.zig");
     try expectPacked(attn.sparseAttn(t, .{ .q = 16, .out = 32, .rows = 2048, .h = 32, .hd = 512, .sink = 48, .wsrc = 64, .wsrc_rows = 2048, .wlo = 80, .ring = false, .comp = .{ .fp4 = .{ .codes = 96, .scales = 112 } }, .idx = 128, .n_idx = 512, .pos = 144, .scale = 0.044194173, .window = 128 }), .{.{ ax.attn.?, p.AuxAttn }});
     try expectPacked(@import("tri_index.zig").indexScore(t, 16, .{ .fp4 = .{ .codes = 32, .scales = 48 } }, 64, 80, 8192, 96, null, true, 112, false, 2048, 32, 128), .{.{ ax.index.?, p.AuxIndex }});
+    try expectPacked(@import("tri_index.zig").launchDec(t, ax.index_dec.?, 0x55, .{ .q = 16, .codes = 32, .scales = 48, .w = 64, .vis = 80, .base = 96, .out = 112, .tmax = 128, .rows = 4, .n = 131072, .keys = true, .dead_pad = true }), .{.{ ax.index_dec.?, p.AuxDecIndex }});
     try expectPacked(dropValue(@import("tri_hc.zig").hcMixPf(t, 16, 32, 48, .{ .gathered = 64, .world = 2, .h_out = 80 }, 96, 112, 2048, 5120)), .{.{ ax.hc_mix.?, p.AuxHcMix }});
     try expectPacked(dropValue(@import("tri_hc.zig").hcPrePf(t, 16, 32, 48, 64, 80, 96, 1e-6, 1e-6, 20, 112, 128, 144, 160, 176, .{ .gathered = 192, .world = 2, .h_out = 208 }, 2048, 5120)), .{ .{ ax.hc_mix.?, p.AuxHcMix }, .{ ax.hc_finish.?, p.AuxHcFinish } });
     try expectPacked(@import("tri_basic.zig").hcPre(t, 16, 32, 48, 64, 80, 96, 1e-6, 1e-6, 20, 112, 128, 144, 160, 176, 2048, 5120), .{ .{ ax.hc_partial.?, p.AuxHcPartial }, .{ ax.hc_finish.?, p.AuxHcFinish } });

@@ -121,6 +121,17 @@ pub const Set = struct {
         return error.MissingTritonVariant;
     }
 
+    /// The full content hash (manifest Triton.hash) of the variant of `function` compiled for exactly these
+    /// constexprs and these arguments' specialization (the `matches` rule `find` tries first), or null when no
+    /// variant matches exactly: a non-strict "assumes less" fallback or a missing variant is never returned.
+    pub fn exactHash(self: *const Set, function: []const u8, args: []const Arg, consts: []const Const) ?[]const u8 {
+        for (self.variants) |*v| {
+            if (!std.mem.eql(u8, v.t.@"fn", function)) continue;
+            if (matches(v.t, args, consts)) return v.t.hash;
+        }
+        return null;
+    }
+
     /// The smallest value of constexpr `name` at or above `at_least` among `function`'s variants.
     pub fn smallestConst(self: *const Set, function: []const u8, name: []const u8, at_least: i64) ?i64 {
         var best: ?i64 = null;
@@ -276,4 +287,19 @@ test "variant selection follows Triton's specialization (the CUDA set's rules)" 
     try std.testing.expect(!matches(exact, &aligned, &.{ci("D", 2048)}));
     // an int of value 1 is a constexpr to Triton
     try std.testing.expect(!matches(general, &.{ ptr("X", "*bf16", 0x1002), int("n", 1) }, &cs));
+    // exactHash returns a hash only for the exact (matches) variant, never the "assumes less" fallback
+    var exact_h = exact;
+    exact_h.hash = "exacthash";
+    var general_h = general;
+    general_h.hash = "generalhash";
+    var vs_exact = [_]Variant{.{ .t = exact_h, .f = undefined, .entry = 0, .wave = 32 }};
+    const set_exact: Set = .{ .gpa = a, .variants = &vs_exact, .strict = false };
+    try std.testing.expectEqualStrings("exacthash", set_exact.exactHash("_k", &aligned, &cs).?);
+    try std.testing.expect(set_exact.exactHash("_k", &odd, &cs) == null);
+    var vs_general = [_]Variant{.{ .t = general_h, .f = undefined, .entry = 0, .wave = 32 }};
+    const set_general: Set = .{ .gpa = a, .variants = &vs_general, .strict = false };
+    // aligned args: find would take the fallback general variant; exactHash refuses it
+    try std.testing.expect(set_general.exactHash("_k", &aligned, &cs) == null);
+    try std.testing.expectEqualStrings("generalhash", set_general.exactHash("_k", &odd, &cs).?);
+    try std.testing.expect(set_general.exactHash("_other", &odd, &cs) == null);
 }

@@ -243,7 +243,7 @@ difference fails `Kit.open` with `AbiMismatch` naming the kernel and field.
 
 ```c
 // zig/kernels/hip/dsv41/abi.h  (included by every .hip file and translated for Zig by the build)
-#define TF_DS_HIP_ABI_VERSION 1
+#define TF_DS_HIP_ABI_VERSION 2
 typedef struct { uint64_t xh, T, svh, bias, y, Z, counters; int64_t ldx, ldy, stride_k, stride_nb;
                  int32_t y_dtype, K, N, SK, first; ... } tf_ds_exl3_glayer;     /* example only: w-exl3 defines it */
 _Static_assert(sizeof(tf_ds_exl3_glayer) == 176, "abi");
@@ -304,7 +304,7 @@ tables, engram.json) is unchanged and no longer needs `cubins/`, `aot/` or `visi
 ```json
 {
   "schema": "tensorfold.dsv41.hip-kit/1",
-  "abi_version": 1,
+  "abi_version": 2,
   "arch": "gfx1151",
   "wave": 32,
   "source": { "git_tree": "<tree of the strix-port commit the kit was built from>", "dirty": false },
@@ -768,7 +768,7 @@ Where the code differs from sections 3-9, and what the GPU runs taught:
   (model.open) and tf-dsv41-layer both read it.
   - It appears in the collectives handshake's plan as `aux=<name>`, so both ranks must agree.
   - The layer gate prints `{"aux": ...}` and grades either path, which gives the per-kernel A/B.
-- The by-value structs are abi.h's (`tf_ds_aux_attn_args`, `tf_ds_aux_index_args`, `tf_ds_aux_hc_mix_args`); hip_load
+- The by-value structs are abi.h's (`tf_ds_aux_attn_args`, `tf_ds_aux_index_args`, `tf_ds_aux_index_dec_args`, `tf_ds_aux_hc_mix_args`); hip_load
   checks their layout at compile time.
 - The three ids are in `required.dsv41.always`, so a kit without them is refused at open.
 - Host tests:

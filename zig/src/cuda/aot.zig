@@ -106,6 +106,18 @@ pub const Set = struct {
         self.* = undefined;
     }
 
+    /// The full hash of the variant `find` takes for exactly these constexprs and this specialization, or null when
+    /// `find` would take a fallback (none matches exactly, or TF_AOT_WEAKEST): the HIP set's exactHash, for the
+    /// family code shared by both backends.
+    pub fn exactHash(self: *const Set, function: []const u8, args: []const Arg, consts: []const Const) ?[]const u8 {
+        if (self.weakest) return null;
+        for (self.variants) |*v| {
+            if (!std.mem.eql(u8, v.spec.@"fn", function)) continue;
+            if (matches(v.spec, args, consts)) return v.spec.hash;
+        }
+        return null;
+    }
+
     /// The variant of `function` compiled for these constexprs and these arguments' specialization; without one, the
     /// fitting variant that assumes least less (fits: the same constexprs, each assumption it makes held by the
     /// launch), named once on stderr.

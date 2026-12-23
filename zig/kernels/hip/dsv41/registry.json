@@ -107,6 +107,15 @@
    ]
   },
   {
+   "source": "aux_index_dec.hip",
+   "owner": "w-tri",
+   "kit": "dsv41",
+   "kernels": [
+    {"id": "aux.index_dec", "symbol": "tf_ds_aux_index_dec_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_triton_bits"},
+    {"id": "aux.index_dec_cand", "symbol": "tf_ds_aux_index_dec_cand_h32_d128", "spec": {"heads": 32, "dim": 128}, "block": [256, 1, 1], "numerics": "index_scores_triton_bits"}
+   ]
+  },
+  {
    "source": "aux_hc.hip",
    "owner": "w-tri",
    "kit": "dsv41",

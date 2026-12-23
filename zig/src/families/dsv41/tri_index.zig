@@ -64,6 +64,82 @@ pub const IndexK = union(enum) {
 /// index_keys' cand: the candidate pool's block mask (bool [R, >= cdiv(n, cand_block)], read as u8) and its row stride.
 pub const Cand = struct { mask: u64, stride: usize };
 
+/// TF_DS_INDEX_DEC's least rows a call (serve.conf INDEX_DEC_ROWS) unset, and its bounds: aux.index_dec costs about the same
+/// from 1 to 4 rows of one stream, so it loses at 1, ties at 2 and takes half of Triton's time at 4 (measured 2026-12-16;
+/// 3 was not measured). A rank's call has its own rows only: half the round's when TF_DS_ROUND_INDEX_ROWS splits it.
+pub const dec_rows_default = 4;
+pub const dec_rows_max = 16;
+/// The least keys a row that take aux.index_dec: the shortest measured width (1.5-1.7 times faster there at 4 rows).
+pub const dec_min_keys = 8192;
+
+pub fn decRowsSetting(v: ?[]const u8) error{BadSetting}!usize {
+    const s = v orelse return dec_rows_default;
+    if (s.len == 0) return dec_rows_default;
+    const n = std.fmt.parseInt(usize, s, 10) catch return error.BadSetting;
+    return if (n >= 2 and n <= dec_rows_max) n else error.BadSetting;
+}
+
+/// Whether a round's call of `rows` rows over n keys without a candidate mask is aux.index_dec's (fp4 keys, the kit's shape).
+pub fn decTakes(t: Tri, rows: usize, n: usize) bool {
+    const x = t.aux orelse return false;
+    return x.index_dec != null and x.index_dec_rows != 0 and rows >= x.index_dec_rows and rows <= dec_rows_max and n >= dec_min_keys;
+}
+
+/// One aux.index_dec call: indexScore's or indexKeys' arguments (base: each row's first pool row).
+pub const Dec = struct { q: u64, codes: u64, scales: u64, w: u64, vis: u64, base: u64, out: u64, tmax: ?u64, rows: usize, n: usize, keys: bool, dead_pad: bool = false };
+
+pub fn launchDec(t: Tri, f: gpu.Function, sides: u8, d: Dec) !void {
+    const nt = tri.cdiv(d.n, tile);
+    const flags = tri_aux.dec_has_base | (if (d.keys) tri_aux.dec_keys else 0) | (if (d.keys and d.tmax != null) tri_aux.dec_tmax else 0) |
+        (if (d.dead_pad) tri_aux.dec_dead_pad else 0) | @as(i32, sides) << tri_aux.dec_sides_shift;
+    return t.runHip("aux.index_dec", f, tri_aux.indexGrid(d.rows, nt), tri_aux.DecIndexArgs{
+        .q = d.q,
+        .k = d.codes,
+        .ks = d.scales,
+        .w = d.w,
+        .vis = d.vis,
+        .base = d.base,
+        .out = d.out,
+        .tmax = d.tmax orelse d.out,
+        .cand = d.vis,
+        .cblk = d.vis,
+        .rows = @intCast(d.rows),
+        .n = @intCast(d.n),
+        .nt = @intCast(nt),
+        .flags = flags,
+    });
+}
+
+/// Which product of each accumulator element Triton's compiler fused, by the variant's SHA-256: tools/dsv41-hip/tri/
+/// fma_sides.py reads it from the kit's code objects. The kernel's bits are Triton's only with its variant's sides.
+const fma_sides = @embedFile("fixtures/index_fma_sides.json");
+
+fn fmaSides(hash: []const u8) ?u8 {
+    // {"_index_score": {"<64 hex>": "0x<2 hex>", ...}, ...}: a hash names one entry of the file
+    if (hash.len != 64) return null;
+    const at = std.mem.indexOf(u8, fma_sides, hash) orelse return null;
+    const v = fma_sides[at + hash.len ..];
+    if (v.len < 9 or !std.mem.startsWith(u8, v, "\": \"0x")) return null;
+    return std.fmt.parseInt(u8, v[6..8], 16) catch null;
+}
+
+var dec_logged: [2]bool = @splat(false);
+
+/// The sides of the exact variant this _index_score launch would take; null (Triton launches) for a variant the table lacks.
+fn decSides(t: Tri, rows: usize, n: usize, args: []const aot.Arg, consts: []const aot.Const) error{UnknownTritonVariant}!?u8 {
+    const hash = t.variantHash("_index_score", args, consts);
+    const sides = if (hash) |h| fmaSides(h) else null;
+    if (t.log == null and !dec_logged[@intFromBool(sides != null)]) {
+        dec_logged[@intFromBool(sides != null)] = true;
+        if (sides) |m|
+            std.log.info("dsv41: TF_DS_INDEX_DEC: aux.index_dec scores {d} rows of {d} keys (fma sides 0x{x:0>2})", .{ rows, n, m })
+        else
+            std.log.warn("dsv41: TF_DS_INDEX_DEC: Triton keeps {d} rows of {d} keys: its variant {s} is not in index_fma_sides.json", .{ rows, n, hash orelse "(no exact one)" });
+    }
+    if (sides == null and t.aux.?.index_dec_check) return error.UnknownTritonVariant;
+    return sides;
+}
+
 /// index_score: q [R, IH, ID], k, w [R, IH], vis [R] -> out [R, n] fp32 scores; `keys`: int64 keys; `tmax`: tile maxima.
 pub fn indexScore(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, out: u64, base: ?u64, keys: bool, tmax: ?u64, rowwise: bool, rows: usize, ih: usize, id: usize) !void {
     const nt = tri.cdiv(n, tile);
@@ -91,14 +167,19 @@ pub fn indexScore(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, out: u6
         // base [R]: each row's first pool row (concurrent rounds); vis stands in for it and for the candidate mask
         // HAS_CAND, CB and DEAD_PAD at the kernel's defaults (index_score passes none of them)
         // SKIP_DEAD: switch "tile_skip" (served on), a tile wholly at or past vis skips its dots
-        return t.run("_index_score", .{ u(rows), nt, 1 }, &.{
+        const args = [_]aot.Arg{
             p("Q", "*bf16", q),     p("K", k.ty(), k.codes()), p("KS", k.ty(), k.scales()), p("Wt", "*bf16", w),
             p("VIS", "*i64", vis),  p("OUT", ot, out),         int("n", n),                 p("KB", "*i64", base orelse vis),
             p("CAND", "*i64", vis), int("cs", 0),              tm,                          int("nt", nt),
-        }, &.{
+        };
+        const consts = [_]aot.Const{
             ci("IH", ih),          ci("ID", id), ci("BN", tile),   cb("PACKED", k == .fp4),               cb("HAS_BASE", base != null), t.pdlConst(),
             cb("HAS_CAND", false), ci("CB", 8),  cb("KEYS", keys), cb("HAS_TMAX", tmax != null and keys), cb("SKIP_DEAD", true),        cb("DEAD_PAD", false),
-        });
+        };
+        if (base != null and !rowwise and k == .fp4 and ih == tri_aux.index_heads and id == tri_aux.index_dim and decTakes(t, rows, n)) {
+            if (try decSides(t, rows, n, &args, &consts)) |sides| return launchDec(t, t.aux.?.index_dec.?, sides, .{ .q = q, .codes = k.codes(), .scales = k.scales(), .w = w, .vis = vis, .base = base.?, .out = out, .tmax = tmax, .rows = rows, .n = n, .keys = keys });
+        }
+        return t.run("_index_score", .{ u(rows), nt, 1 }, &args, &consts);
     }
     std.debug.assert(base == null);
     try t.run("_index_score_rows", .{ tri.cdiv(rows, idx_rb), nt, 1 }, &.{
@@ -120,14 +201,20 @@ pub fn indexKeys(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, base: ?u
     // the mask as u8 (cand.view(torch.uint8)), its row stride; without one vis stands in, stride 0
     const cv = if (cand) |m| p("CAND", "*u8", m.mask) else p("CAND", "*i64", vis);
     const cs: usize = if (cand) |m| m.stride else 0;
-    try t.run("_index_score", .{ u(rows), nt, 1 }, &.{
+    const args = [_]aot.Arg{
         p("Q", "*bf16", q),    p("K", k.ty(), k.codes()), p("KS", k.ty(), k.scales()),        p("Wt", "*bf16", w),
         p("VIS", "*i64", vis), p("OUT", "*i64", out),     int("n", n),                        p("KB", "*i64", base orelse vis),
         cv,                    int("cs", cs),             p("TMAX", "*i64", tmax orelse out), int("nt", nt),
-    }, &.{
+    };
+    const dead_pad = skip and tmax != null and prunes(n, pruned_k);
+    const consts = [_]aot.Const{
         ci("IH", ih),                 ci("ID", id),         ci("BN", tile),   cb("PACKED", k == .fp4),      cb("HAS_BASE", base != null), t.pdlConst(),
-        cb("HAS_CAND", cand != null), ci("CB", cand_block), cb("KEYS", true), cb("HAS_TMAX", tmax != null), cb("SKIP_DEAD", skip),        cb("DEAD_PAD", skip and tmax != null and prunes(n, pruned_k)),
-    });
+        cb("HAS_CAND", cand != null), ci("CB", cand_block), cb("KEYS", true), cb("HAS_TMAX", tmax != null), cb("SKIP_DEAD", skip),        cb("DEAD_PAD", dead_pad),
+    };
+    if (base != null and cand == null and k == .fp4 and ih == tri_aux.index_heads and id == tri_aux.index_dim and decTakes(t, rows, n)) {
+        if (try decSides(t, rows, n, &args, &consts)) |sides| return launchDec(t, t.aux.?.index_dec.?, sides, .{ .q = q, .codes = k.codes(), .scales = k.scales(), .w = w, .vis = vis, .base = base.?, .out = out, .tmax = tmax, .rows = rows, .n = n, .keys = true, .dead_pad = dead_pad });
+    }
+    try t.run("_index_score", .{ u(rows), nt, 1 }, &args, &consts);
 }
 
 /// index_keys_cand: the keys of the pool's blocks only, cblk [R, nblk] i32 (-1: none; row stride cbs) -> out [R, nblk * CB].
@@ -317,4 +404,87 @@ test "aux.index_rows takes the scores without a base at any row count, and leave
     try std.testing.expectEqualStrings("_index_score", it[2].name);
     try std.testing.expectEqualStrings("_index_score_rows", it[3].name);
     try std.testing.expectEqualStrings("_index_score_rows", it[4].name);
+}
+
+fn testVariant(name: []const u8, _: []const aot.Arg, consts: []const aot.Const) ?[]const u8 {
+    if (!std.mem.eql(u8, name, "_index_score")) return null;
+    // two of the kit's variants with different sides: keys' and scores'
+    for (consts) |c| if (std.mem.eql(u8, c.name, "KEYS")) return if (c.int.? != 0)
+        "5c6113a3773f4480b662656be757dcdbcf95c7cc730de6613c88ab4b08b0d560"
+    else
+        "f4c422302b6630d993bc73417183c71469576cfe10adf8a20bfc76f168cafebd";
+    return null;
+}
+
+fn noVariant(_: []const u8, _: []const aot.Arg, _: []const aot.Const) ?[]const u8 {
+    return "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+}
+
+test "TF_DS_INDEX_DEC_ROWS: 2 to 16, 4 when unset or empty" {
+    try std.testing.expectEqual(@as(usize, 4), try decRowsSetting(null));
+    try std.testing.expectEqual(@as(usize, 4), try decRowsSetting(""));
+    for ([_]usize{ 2, 3, 16 }, [_][]const u8{ "2", "3", "16" }) |n, v| try std.testing.expectEqual(n, try decRowsSetting(v));
+    for ([_][]const u8{ "0", "1", "17", "x", " 4" }) |v| try std.testing.expectError(error.BadSetting, decRowsSetting(v));
+}
+
+test "the fma side table: every entry reads back, an unknown variant has none" {
+    const v = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, fma_sides, .{});
+    defer v.deinit();
+    const t = v.value.object.get("_index_score").?.object;
+    try std.testing.expect(t.count() > 0);
+    var it = t.iterator();
+    while (it.next()) |en| try std.testing.expectEqual(try std.fmt.parseInt(u8, en.value_ptr.string[2..], 16), fmaSides(en.key_ptr.*).?);
+    try std.testing.expect(fmaSides(noVariant("", &.{}, &.{}).?) == null and fmaSides("") == null and fmaSides("_index_score") == null);
+}
+
+test "aux.index_dec takes a round's keys and scores from its least rows and keys on, Triton everything else" {
+    const f: gpu.Function = undefined; // a logging Tri launches nothing
+    const k: IndexK = .{ .fp4 = .{ .codes = 0x200, .scales = 0x300 } };
+    for ([_]usize{ 0, 2, 3, 4, 16 }) |least| for (1..18) |rows| for ([_]usize{ 4096, 8192, 65536, 524264 }) |n| {
+        var log: tri.Log = .{ .gpa = std.testing.allocator, .hash_hook = testVariant };
+        defer log.deinit();
+        const bound = tri.decode_rows;
+        tri.decode_rows = 48;
+        defer tri.decode_rows = bound;
+        const aux: tri_aux.Aux = .{ .index = f, .index_dec = f, .index_dec_rows = least };
+        const t: Tri = .{ .log = &log, .aux = &aux };
+        try indexKeys(t, 0x100, k, 0x400, 0x500, n, 0x800, null, 8, 0x700, 512, 0xa00, rows, 32, 128);
+        try indexScore(t, 0x100, k, 0x400, 0x500, n, 0x600, 0x800, false, null, false, rows, 32, 128);
+        // never: a candidate mask, the pool's blocks, bf16 keys, no base, another head shape
+        try indexKeys(t, 0x100, k, 0x400, 0x500, n, 0x800, .{ .mask = 0x900, .stride = n / 8 }, 8, 0x700, 512, 0xa00, rows, 32, 128);
+        try indexKeysCand(t, 0x100, k, 0x400, 0x500, n, 0xb00, 2048, 2048, 8, 0x800, 0xa00, rows, 32, 128);
+        try indexKeys(t, 0x100, .{ .bf16 = 0x200 }, 0x400, 0x500, n, 0x800, null, 8, 0x700, 512, 0xa00, rows, 32, 128);
+        try indexKeys(t, 0x100, k, 0x400, 0x500, n, null, null, 8, 0x700, 512, 0xa00, rows, 32, 128);
+        try indexScore(t, 0x100, k, 0x400, 0x500, n, 0x600, 0x800, false, null, false, rows, 64, 128);
+        const it = log.items.items;
+        try std.testing.expectEqual(@as(usize, 7), it.len);
+        for (it[2..]) |x| try std.testing.expect(std.mem.startsWith(u8, x.name, "_index_score"));
+        const on = least != 0 and rows >= least and rows <= 16 and n >= 8192;
+        for (it[0..2]) |x| try std.testing.expectEqualStrings(if (on) "aux.index_dec" else "_index_score", x.name);
+        if (!on) continue;
+        const nt = tri.cdiv(n, 64);
+        for (it[0..2]) |x| try std.testing.expect(std.meta.eql(x.grid, tri_aux.indexGrid(rows, nt)) and x.block == 256);
+        const a = log.hipArgs(tri_aux.DecIndexArgs, 0);
+        const pad: i32 = if (n > 32768) tri_aux.dec_dead_pad else 0; // more tiles than the 512 best
+        try std.testing.expectEqualDeep(tri_aux.DecIndexArgs{ .q = 0x100, .k = 0x200, .ks = 0x300, .w = 0x400, .vis = 0x500, .base = 0x800, .out = 0xa00, .tmax = 0x700, .cand = 0x500, .cblk = 0x500, .rows = @intCast(rows), .n = @intCast(n), .nt = @intCast(nt), .flags = 0x5000 | 35 | pad }, a);
+        const b = log.hipArgs(tri_aux.DecIndexArgs, 1);
+        try std.testing.expectEqualDeep(tri_aux.DecIndexArgs{ .q = 0x100, .k = 0x200, .ks = 0x300, .w = 0x400, .vis = 0x500, .base = 0x800, .out = 0x600, .tmax = 0x600, .cand = 0x500, .cblk = 0x500, .rows = @intCast(rows), .n = @intCast(n), .nt = @intCast(nt), .flags = 0x5500 | 32 }, b);
+    };
+}
+
+test "aux.index_dec: a Triton variant the side table lacks stays Triton's, and fails under check" {
+    const f: gpu.Function = undefined;
+    const k: IndexK = .{ .fp4 = .{ .codes = 0x200, .scales = 0x300 } };
+    for ([_]?tri.VariantHashHook{ null, noVariant }) |hook| {
+        var log: tri.Log = .{ .gpa = std.testing.allocator, .hash_hook = hook };
+        defer log.deinit();
+        var aux: tri_aux.Aux = .{ .index_dec = f, .index_dec_rows = 4 };
+        const t: Tri = .{ .log = &log, .aux = &aux };
+        try indexKeys(t, 0x100, k, 0x400, 0x500, 65536, 0x800, null, 8, 0x700, 512, 0xa00, 8, 32, 128);
+        try indexScore(t, 0x100, k, 0x400, 0x500, 65536, 0x600, 0x800, false, null, false, 8, 32, 128);
+        for (log.items.items) |x| try std.testing.expectEqualStrings("_index_score", x.name);
+        aux.index_dec_check = true;
+        try std.testing.expectError(error.UnknownTritonVariant, indexKeys(t, 0x100, k, 0x400, 0x500, 65536, 0x800, null, 8, 0x700, 512, 0xa00, 8, 32, 128));
+        try std.testing.expectEqual(@as(usize, 2), log.items.items.len);
+    }
 }

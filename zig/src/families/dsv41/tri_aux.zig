@@ -47,6 +47,10 @@ pub const AttnArgs = extern struct {
 /// tf_ds_aux_index_args. flags: 1 int64 keys, 2 (with keys) tile maxima into tmax.
 pub const IndexArgs = extern struct { q: u64, k: u64, ks: u64, w: u64, vis: u64, out: u64, tmax: u64, rows: i32, n: i32, nt: i32, flags: i32 };
 
+/// tf_ds_aux_index_dec_args (112 B; aux.index_dec). flags: the dec_* bits below. cand and cblk are aux.index_dec_cand's and
+/// the candidate mask's, which no round launches (Triton keeps both): vis stands in.
+pub const DecIndexArgs = extern struct { q: u64, k: u64, ks: u64, w: u64, vis: u64, base: u64, out: u64, tmax: u64, cand: u64, cblk: u64, rows: i32, n: i32, nt: i32, flags: i32, cs: i32 = 0, cb: i32 = 8, cbs: i32 = 0, nout: i32 = 0 };
+
 /// tf_ds_aux_hc_mix_args. flags: 1 posted (xo written), 2 write MALL-hot pre-collapse cc to out using pre_in.
 pub const HcMixArgs = extern struct { x: u64, xo: u64, g: u64, post: u64, comb: u64, @"fn": u64, part: u64, rs: i64, rows: i32, world: i32, flags: i32, pad0: i32 = 0, pre_in: u64 = 0, out: u64 = 0 };
 
@@ -108,6 +112,13 @@ pub const index_dim = 128;
 /// aux.index_rows: rows a workgroup, and about this many workgroups in all (grid y splits the key tiles).
 pub const index_rows_wg = 8;
 pub const index_target_wgs = 240;
+/// DecIndexArgs.flags: int64 keys, their tile maxima, dead tiles leave their keys unwritten, base [rows] is read; bits 8
+/// to 15 the fma sides of the Triton variant it replaces (tri_index.fmaSides).
+pub const dec_keys: i32 = 1;
+pub const dec_tmax: i32 = 2;
+pub const dec_dead_pad: i32 = 8;
+pub const dec_has_base: i32 = 32;
+pub const dec_sides_shift: u5 = 8;
 pub const hc_d = 5120;
 pub const hc_nb = 40;
 /// aux.hc_mix_pf: rows a workgroup, and the column blocks of a row group.
@@ -179,6 +190,9 @@ pub const Which = struct {
 pub const Aux = struct {
     attn: ?gpu.Function = null,
     index: ?gpu.Function = null,
+    index_dec: ?gpu.Function = null, // aux.index_dec: a decode round's scores or keys, bit for bit _index_score's
+    index_dec_rows: usize = 0, // TF_DS_INDEX_DEC: the least rows of a call that take it (0: none)
+    index_dec_check: bool = false, // =check: a call that should take it and finds no known Triton variant fails
     hc_mix: ?gpu.Function = null,
     hc_finish: ?gpu.Function = null, // 0-ULP HIP _hc_finish (single X pass, 10-VGPR cc cache)
     hc_partial: ?gpu.Function = null, // 0-ULP row-tiled HIP _hc_partial (32 rows/WG)
