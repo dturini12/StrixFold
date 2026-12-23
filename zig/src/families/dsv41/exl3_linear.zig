@@ -275,7 +275,7 @@ pub fn glinearPair(f: gpu.Function, stream: gpu.Stream, calls: []const Call, las
     var args: gpu.Args = .{};
     args.add(a);
     args.add(ctl);
-    try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = 128 }, .shared = @intCast(4 * @min(m, 8) * 128 * 4) }, stream, &args);
+    try gpu.launch.launch(f, .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = 128 }, .shared = @intCast(4 * 128 * 4 * @as(usize, @min(m, 8))) }, stream, &args);
 }
 
 /// Floats of Z a group needs at m rows (every split layer's SK * M * N).
