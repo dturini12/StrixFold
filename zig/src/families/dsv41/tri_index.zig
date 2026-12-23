@@ -123,10 +123,20 @@ fn fmaSides(hash: []const u8) ?u8 {
     return std.fmt.parseInt(u8, v[6..8], 16) catch null;
 }
 
+/// Whether the side table has this _index_score variant (the model's open refuses a kit with one it lacks).
+pub fn decKnows(hash: []const u8) bool {
+    return fmaSides(hash) != null;
+}
+
 var dec_logged: [2]bool = @splat(false);
 
+/// Whether a launch aux.index_dec should have taken stayed on Triton (it had no exact variant), since open.
+pub fn decFellBack() bool {
+    return dec_logged[0];
+}
+
 /// The sides of the exact variant this _index_score launch would take; null (Triton launches) for a variant the table lacks.
-fn decSides(t: Tri, rows: usize, n: usize, args: []const aot.Arg, consts: []const aot.Const) error{UnknownTritonVariant}!?u8 {
+fn decSides(t: Tri, rows: usize, n: usize, args: []const aot.Arg, consts: []const aot.Const) ?u8 {
     const hash = t.variantHash("_index_score", args, consts);
     const sides = if (hash) |h| fmaSides(h) else null;
     if (t.log == null and !dec_logged[@intFromBool(sides != null)]) {
@@ -136,7 +146,6 @@ fn decSides(t: Tri, rows: usize, n: usize, args: []const aot.Arg, consts: []cons
         else
             std.log.warn("dsv41: TF_DS_INDEX_DEC: Triton keeps {d} rows of {d} keys: its variant {s} is not in index_fma_sides.json", .{ rows, n, hash orelse "(no exact one)" });
     }
-    if (sides == null and t.aux.?.index_dec_check) return error.UnknownTritonVariant;
     return sides;
 }
 
@@ -177,7 +186,7 @@ pub fn indexScore(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, out: u6
             cb("HAS_CAND", false), ci("CB", 8),  cb("KEYS", keys), cb("HAS_TMAX", tmax != null and keys), cb("SKIP_DEAD", true),        cb("DEAD_PAD", false),
         };
         if (base != null and !rowwise and k == .fp4 and ih == tri_aux.index_heads and id == tri_aux.index_dim and decTakes(t, rows, n)) {
-            if (try decSides(t, rows, n, &args, &consts)) |sides| return launchDec(t, t.aux.?.index_dec.?, sides, .{ .q = q, .codes = k.codes(), .scales = k.scales(), .w = w, .vis = vis, .base = base.?, .out = out, .tmax = tmax, .rows = rows, .n = n, .keys = keys });
+            if (decSides(t, rows, n, &args, &consts)) |sides| return launchDec(t, t.aux.?.index_dec.?, sides, .{ .q = q, .codes = k.codes(), .scales = k.scales(), .w = w, .vis = vis, .base = base.?, .out = out, .tmax = tmax, .rows = rows, .n = n, .keys = keys });
         }
         return t.run("_index_score", .{ u(rows), nt, 1 }, &args, &consts);
     }
@@ -212,7 +221,7 @@ pub fn indexKeys(t: Tri, q: u64, k: IndexK, w: u64, vis: u64, n: usize, base: ?u
         cb("HAS_CAND", cand != null), ci("CB", cand_block), cb("KEYS", true), cb("HAS_TMAX", tmax != null), cb("SKIP_DEAD", skip),        cb("DEAD_PAD", dead_pad),
     };
     if (base != null and cand == null and k == .fp4 and ih == tri_aux.index_heads and id == tri_aux.index_dim and decTakes(t, rows, n)) {
-        if (try decSides(t, rows, n, &args, &consts)) |sides| return launchDec(t, t.aux.?.index_dec.?, sides, .{ .q = q, .codes = k.codes(), .scales = k.scales(), .w = w, .vis = vis, .base = base.?, .out = out, .tmax = tmax, .rows = rows, .n = n, .keys = true, .dead_pad = dead_pad });
+        if (decSides(t, rows, n, &args, &consts)) |sides| return launchDec(t, t.aux.?.index_dec.?, sides, .{ .q = q, .codes = k.codes(), .scales = k.scales(), .w = w, .vis = vis, .base = base.?, .out = out, .tmax = tmax, .rows = rows, .n = n, .keys = true, .dead_pad = dead_pad });
     }
     try t.run("_index_score", .{ u(rows), nt, 1 }, &args, &consts);
 }
@@ -472,19 +481,18 @@ test "aux.index_dec takes a round's keys and scores from its least rows and keys
     };
 }
 
-test "aux.index_dec: a Triton variant the side table lacks stays Triton's, and fails under check" {
+test "aux.index_dec: a Triton variant the side table lacks stays Triton's" {
     const f: gpu.Function = undefined;
     const k: IndexK = .{ .fp4 = .{ .codes = 0x200, .scales = 0x300 } };
+    try std.testing.expect(decKnows(testVariant("_index_score", &.{}, &.{cb("KEYS", true)}).?) and !decKnows(noVariant("", &.{}, &.{}).?));
     for ([_]?tri.VariantHashHook{ null, noVariant }) |hook| {
         var log: tri.Log = .{ .gpa = std.testing.allocator, .hash_hook = hook };
         defer log.deinit();
-        var aux: tri_aux.Aux = .{ .index_dec = f, .index_dec_rows = 4 };
+        const aux: tri_aux.Aux = .{ .index_dec = f, .index_dec_rows = 4 };
         const t: Tri = .{ .log = &log, .aux = &aux };
         try indexKeys(t, 0x100, k, 0x400, 0x500, 65536, 0x800, null, 8, 0x700, 512, 0xa00, 8, 32, 128);
         try indexScore(t, 0x100, k, 0x400, 0x500, 65536, 0x600, 0x800, false, null, false, 8, 32, 128);
-        for (log.items.items) |x| try std.testing.expectEqualStrings("_index_score", x.name);
-        aux.index_dec_check = true;
-        try std.testing.expectError(error.UnknownTritonVariant, indexKeys(t, 0x100, k, 0x400, 0x500, 65536, 0x800, null, 8, 0x700, 512, 0xa00, 8, 32, 128));
         try std.testing.expectEqual(@as(usize, 2), log.items.items.len);
+        for (log.items.items) |x| try std.testing.expectEqualStrings("_index_score", x.name);
     }
 }

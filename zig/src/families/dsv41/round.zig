@@ -19,6 +19,7 @@ const tri_basic = @import("tri_basic.zig");
 const tri_hc = @import("tri_hc.zig");
 const tri_norm = @import("tri_norm.zig");
 const tri_attn = @import("tri_attn.zig");
+const tri_aux = @import("tri_aux.zig");
 const tri_index = @import("tri_index.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const exl3_experts = @import("exl3_experts.zig");
@@ -1012,7 +1013,12 @@ fn indexIds(e: *const Engine, rd: *Round, cs: *const Caches, li: usize, src: usi
     const vis: Glue = if (e.w.layers[li].ratio == 1) .vis1 else .vis2;
     const cbase: Glue = if (e.w.layers[li].ratio == 1) .cbase1 else .cbase2;
     const own = rd.own orelse return indexSelectOwn(e, rd, cs, li, src, nb, rd.g(vis), rd.g(cbase), 0, R, rd.cidx);
-    if (e.round_index == .check) _ = try indexSelect(e, rd, cs, li, src, nb, rd.g(vis), rd.g(cbase), 0, R, rd.cidxRef(e, li, 0));
+    if (e.round_index == .check) {
+        // under TF_DS_INDEX_DEC=check the reference is Triton's: its rows are more than the rank's own, which that check covers
+        var ax: tri_aux.Aux = undefined;
+        const ref = if (e.index_dec == .check) tritonIndex(e, &ax) else e.*;
+        _ = try indexSelect(&ref, rd, cs, li, src, nb, rd.g(vis), rd.g(cbase), 0, R, rd.cidxRef(e, li, 0));
+    }
     const row = @min(e.c.index_topk, nb) * 8;
     const mine = rd.cidx + own.first * row;
     const kk = try indexSelectOwn(e, rd, cs, li, src, nb, rd.ownG(vis), rd.ownG(cbase), own.first, own.end - own.first, mine);
@@ -1032,14 +1038,23 @@ fn decLayer(e: *const Engine, li: usize, rows: usize, nb: usize) bool {
     return li <= e.c.candidate_source and tri_index.decTakes(e.t, rows, nb);
 }
 
+/// e with the index scoring left to Triton (`aux`: its kernels, the caller's to hold).
+fn tritonIndex(e: *const Engine, aux: *tri_aux.Aux) Engine {
+    var et = e.*;
+    if (e.t.aux) |x| {
+        aux.* = x.*;
+        aux.index_dec = null;
+        et.t.aux = aux;
+    }
+    return et;
+}
+
 /// indexSelect; under TF_DS_INDEX_DEC=check a layer aux.index_dec takes runs on Triton first, both runs' ids (and the
 /// candidate source's pools) kept for checkIndexDec.
 fn indexSelectOwn(e: *const Engine, rd: *Round, cs: *const Caches, li: usize, src: usize, nb: usize, vis: u64, cbase: u64, first: usize, rows: usize, out: u64) !usize {
     if (e.index_dec != .check or !decLayer(e, li, rows, nb)) return indexSelect(e, rd, cs, li, src, nb, vis, cbase, first, rows, out);
-    var aux = e.t.aux.?.*;
-    aux.index_dec = null;
-    var et = e.*;
-    et.t.aux = &aux;
+    var aux: tri_aux.Aux = undefined;
+    const et = tritonIndex(e, &aux);
     var kk: usize = 0;
     for ([_]*const Engine{ &et, e }, 0..) |x, which| {
         kk = try indexSelect(x, rd, cs, li, src, nb, vis, cbase, first, rows, out);
@@ -1138,6 +1153,12 @@ pub fn checkIndexRows(e: *const Engine, rd: *const Round) !void {
 pub fn checkIndexDec(e: *const Engine, rd: *const Round) !void {
     const rows = if (rd.own) |o| o.end - o.first else rd.r;
     const a = std.heap.page_allocator;
+    if (tri_index.decFellBack()) {
+        // both runs were Triton's: nothing was compared
+        std.log.err("dsv41: TF_DS_INDEX_DEC=check: rank {d}: a launch found no exact Triton variant (the warning above) and stayed on Triton", .{e.comm.rank});
+        e.comm.abort(.device_fault);
+        return error.IndexDecMismatch;
+    }
     for (e.w.layers, 0..) |lay, li| {
         if (lay.idx_wq_b == null) continue;
         const nb = rd.bucket / lay.ratio;
@@ -2059,7 +2080,6 @@ test "TF_DS_ROUND_INDEX_ROWS: a rank's own glue is its rows of the round's, 16-b
 
 test "TF_DS_ROUND_INDEX_ROWS: a split layer launches the full selection's kernels on its own rows, then gathers in place" {
     if (gpu.backend != .hip) return error.SkipZigTest; // the fake runtime below is HIP's
-    const tri_aux = @import("tri_aux.zig");
     const F = struct {
         const Op = struct { f: usize, rows: c_uint, col: bool };
         var log: *tri.Log = undefined;

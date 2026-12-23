@@ -192,7 +192,6 @@ pub const Aux = struct {
     index: ?gpu.Function = null,
     index_dec: ?gpu.Function = null, // aux.index_dec: a decode round's scores or keys, bit for bit _index_score's
     index_dec_rows: usize = 0, // TF_DS_INDEX_DEC: the least rows of a call that take it (0: none)
-    index_dec_check: bool = false, // =check: a call that should take it and finds no known Triton variant fails
     hc_mix: ?gpu.Function = null,
     hc_finish: ?gpu.Function = null, // 0-ULP HIP _hc_finish (single X pass, 10-VGPR cc cache)
     hc_partial: ?gpu.Function = null, // 0-ULP row-tiled HIP _hc_partial (32 rows/WG)

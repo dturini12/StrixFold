@@ -609,7 +609,11 @@ pub const Model = struct {
                     return error.BadSetting;
                 }
                 m.aux.index_dec_rows = m.index_dec_rows;
-                m.aux.index_dec_check = m.index_dec == .check;
+                if (comptime gpu.backend == .hip) for (m.set.variants) |*v| {
+                    if (!std.mem.eql(u8, v.t.@"fn", "_index_score") or tri_index.decKnows(v.t.hash)) continue;
+                    std.log.err("dsv41: TF_DS_INDEX_DEC: the kit's _index_score variant '{s}' is not in fixtures/index_fma_sides.json (a kit built by another Triton: run tools/dsv41-hip/tri/fma_sides.py on it)", .{v.t.hash});
+                    return error.BadSetting;
+                };
             }
             var nb: [32]u8 = undefined;
             std.log.info("dsv41: w-tri's HIP kernels in place of Triton: {s} (TF_DS_AUX)", .{m.aux_which.name(&nb)});
