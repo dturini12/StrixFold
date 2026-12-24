@@ -108,7 +108,9 @@ pub const Wire = struct {
     opt: Options,
     seq: u64 = 0,
     state: std.atomic.Value(u32) = .init(0),
-    /// set while a call is inside exchange, so close can wait for it after aborting it
+    /// threads inside exchange or fail, so close can wait for them before it closes the sockets. Each raises it before
+    /// it looks at the state, and close sets the state before it looks here (both seq_cst): a thread close did not
+    /// count sees the state and leaves the sockets alone
     busy: std.atomic.Value(u32) = .init(0),
     /// the first failure's description, for the log: read through reason()
     why: [96]u8 = @splat(0),
@@ -165,7 +167,7 @@ pub const Wire = struct {
 
     /// The first failure, if any.
     pub fn status(w: *const Wire) ?Error {
-        const s: State = @fromBackingInt(@intCast(w.state.load(.acquire)));
+        const s: State = @fromBackingInt(@intCast(w.state.load(.seq_cst))); // (a plain load on x86, as acquire is)
         return if (s == .ok) null else stateError(s);
     }
 
@@ -181,35 +183,41 @@ pub const Wire = struct {
     }
 
     fn fail(w: *Wire, e: Error, why: []const u8) void {
-        if (w.state.cmpxchgStrong(0, @backingInt(errorState(e)), .acq_rel, .acquire) == null) {
+        _ = w.busy.fetchAdd(1, .seq_cst);
+        defer _ = w.busy.fetchSub(1, .release);
+        if (w.state.cmpxchgStrong(0, @backingInt(errorState(e)), .seq_cst, .seq_cst) == null) {
             const n = @min(why.len, w.why.len - 1);
             @memcpy(w.why[0..n], why[0..n]);
             w.why_set.store(1, .release);
             for (w.fds[0..w.links]) |fd| {
-                if (fd >= 0) _ = c.shutdown(fd, linux.SHUT.RDWR);
+                if (fd < 0) continue;
+                holdAt(.failure_shutdown);
+                _ = c.shutdown(fd, linux.SHUT.RDWR);
             }
         }
     }
 
-    /// Aborts a call in flight, waits up to `ns` for it to leave, and closes the sockets.
+    /// Aborts a call in flight, waits up to `ns` for it (and for another thread's failure) to leave, and closes the
+    /// sockets; past `ns` they stay open, as closing one still in use could hit whatever gets its number next.
     pub fn close(w: *Wire, ns: u64) void {
-        if (w.status() == null) _ = w.state.cmpxchgStrong(0, @backingInt(State.closed), .acq_rel, .acquire);
+        _ = w.state.cmpxchgStrong(0, @backingInt(State.closed), .seq_cst, .seq_cst);
         for (w.fds[0..w.links]) |fd| {
             if (fd >= 0) _ = c.shutdown(fd, linux.SHUT.RDWR);
         }
         const t0 = monotonicNs();
-        while (w.busy.load(.acquire) != 0 and monotonicNs() - t0 < ns) std.atomic.spinLoopHint();
-        if (w.busy.load(.acquire) == 0) w.closeFds();
+        while (w.busy.load(.seq_cst) != 0 and monotonicNs() - t0 < ns) std.atomic.spinLoopHint();
+        if (w.busy.load(.seq_cst) == 0) w.closeFds();
     }
 
     /// Sends `out` and receives the peer's equally long payload into `in`, both at once. The payload is split over the
     /// links when it is at least opt.stripe_min bytes and there is more than one link.
     pub fn exchange(w: *Wire, site: u32, out: []const u8, in: []u8) Error!void {
         w.peer_wait_ns = never_arrived;
-        if (w.status()) |e| return e;
-        if (out.len != in.len) return w.failed(error.Mismatch, "local send and receive sizes differ");
-        _ = w.busy.fetchAdd(1, .acq_rel);
+        _ = w.busy.fetchAdd(1, .seq_cst); // before the state is read (busy)
         defer _ = w.busy.fetchSub(1, .acq_rel);
+        if (w.status()) |e| return e;
+        holdAt(.exchange_entered);
+        if (out.len != in.len) return w.failed(error.Mismatch, "local send and receive sizes differ");
         w.seq += 1;
         const parts: usize = if (w.links > 1 and out.len >= w.opt.stripe_min) w.links else 1;
         var io: [max_links]Part = undefined;
@@ -342,6 +350,12 @@ pub const Wire = struct {
 const Step = enum { moved, again, closed, err };
 
 const sendmsg = if (builtin.is_test) testSendmsg else c.sendmsg;
+
+/// Tests only: a place where a thread can be held (Hold); nothing in any other build.
+inline fn holdAt(comptime p: Place) void {
+    if (builtin.is_test) Hold.pass(p);
+}
+const Place = enum { exchange_entered, failure_shutdown };
 
 fn sendPart(p: *Wire.Part) Step {
     const hdr = std.mem.asBytes(&p.hdr_out);
@@ -594,6 +608,82 @@ test "abort from another thread ends a waiting call; the peer then loses its lin
     try testing.expect(monotonicNs() - t0 < 2 * std.time.ns_per_s);
     t.join();
     try testing.expectError(error.PeerLost, w1.exchange(1, &buf, &in));
+}
+
+/// Tests only: this thread stops at `place` until close has returned and its descriptors' numbers are in use again, or
+/// for `limit_ns` when close rightly waits for it.
+const Hold = struct {
+    place: Place,
+    reached: std.atomic.Value(bool) = .init(false),
+    go: std.atomic.Value(bool) = .init(false),
+    timed_out: bool = false,
+
+    const limit_ns = 200 * std.time.ns_per_ms;
+    threadlocal var mine: ?*Hold = null;
+
+    fn pass(p: Place) void {
+        const h = mine orelse return;
+        if (h.place != p) return;
+        mine = null;
+        h.reached.store(true, .release);
+        const t0 = monotonicNs();
+        while (!h.go.load(.acquire)) {
+            if (monotonicNs() - t0 > limit_ns) {
+                h.timed_out = true;
+                return;
+            }
+            std.atomic.spinLoopHint();
+        }
+    }
+};
+
+/// close against a thread held at `place` inside `call`: the sockets opened after close must stay untouched.
+fn closeAgainst(place: Place, comptime call: fn (*Wire) void) !void {
+    const fds = try pairs(1);
+    defer _ = c.close(fds[1][0]);
+    var w = Wire.fromFds(0, fds[0][0..1], test_epoch, test_opt);
+    var hold: Hold = .{ .place = place };
+    const Other = struct {
+        fn run(x: *Wire, h: *Hold) void {
+            Hold.mine = h;
+            call(x);
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Other.run, .{ &w, &hold });
+    while (!hold.reached.load(.acquire)) std.atomic.spinLoopHint();
+    w.close(5 * std.time.ns_per_s);
+    const next = pairs(1) catch |e| {
+        hold.go.store(true, .release);
+        t.join();
+        return e;
+    };
+    defer for (next) |side| {
+        _ = c.close(side[0]);
+    };
+    hold.go.store(true, .release);
+    t.join();
+    try testing.expectEqual(@as(c.fd_t, -1), w.fds[0]);
+    // the new pair is open and empty in both directions: neither shut down nor written to by the old wire's thread
+    for (next) |side| {
+        var b: [1]u8 = undefined;
+        const n = c.recv(side[0], &b, 1, linux.MSG.DONTWAIT);
+        try testing.expect(n < 0 and c.errno(n) == .AGAIN);
+    }
+    try testing.expect(hold.timed_out); // close waited for the held thread
+}
+
+test "close waits for a failure still shutting the sockets down" {
+    try closeAgainst(.failure_shutdown, Wire.abort);
+}
+
+test "close waits for an exchange that has just entered" {
+    try closeAgainst(.exchange_entered, struct {
+        fn call(w: *Wire) void {
+            var buf: [16]u8 = @splat(1);
+            var in: [16]u8 = undefined;
+            w.exchange(1, &buf, &in) catch {};
+        }
+    }.call);
 }
 
 test "a failure's description is empty until it is whole" {
