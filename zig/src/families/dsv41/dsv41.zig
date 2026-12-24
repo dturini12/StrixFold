@@ -59,6 +59,7 @@ pub const coll = @import("coll.zig");
 pub const fan = @import("fan.zig");
 pub const tcp_wire = @import("tcp_wire.zig");
 pub const tcp_coll = @import("tcp_coll.zig");
+pub const tcp_proxy = @import("tcp_proxy.zig"); // (HIP; analyzed only where it is used)
 pub const blas = @import("blas.zig");
 pub const dense = @import("dense.zig");
 /// HIP builds only: the helpers from the AMD kit (a CUDA build never references it).

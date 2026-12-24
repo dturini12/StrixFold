@@ -10,6 +10,8 @@
 //! - the decode index's tile selection by the top-k (TF_DS_INDEX_TILE_SELECT) against _topk_sel's and the host's;
 //! - the same selection split between two ranks by keys (tri_index.topkKeysPruned, topkMerge) against the whole row's and
 //!   the host's, eager and replayed over changed rows, and both forms' times with the caches swept before each launch;
+//! - a gather's collect and the mHC mixes behind it in one launch (TF_COLL_FOLD_HCPRE2) against the two launches, a host
+//!   thread in the peer's place: every output byte, and the ways a gather fails; its times with --only coll_fold_times;
 //! - hipBLAS's fp32 GEMMs in the family's four call shapes against an FP64 reference: every element within
 //!   γ_k·Σ|x·w| (u = 2^-24), and a second run bit-identical.
 //! With --cross LABEL=DIR (repeatable): another implementation's code objects (CUDA kernel names), each glue operation
@@ -1796,6 +1798,509 @@ fn keySplitTimes(r: *Receipt, c: *const KeySplit) !void {
     }
 }
 
+// ---- TF_COLL_FOLD_HCPRE2: a gather's collect and the mixes behind it in one launch, against the two
+
+const tcp_proxy = dsv41.tcp_proxy;
+const tri_hc = dsv41.tri_hc;
+const fold_d = 5120;
+const fold_wide = 4 * fold_d;
+const fold_rows = 20; // a drafter pass of four streams; a round has at most 16
+const fold_nslot = 8;
+const fold_slot_bytes = 512 << 10;
+const fold_sites = 10; // of the replayed graph: two more than there are slots
+const fold_timed = 40; // of a timed graph, each site with weights of its own
+const fold_blocks = 5; // the peer's blocks, taken in turn: a slot read too early shows another gather's
+
+/// The proxy and the peer behind it, one host thread: a staged gather's block goes into its receive slot, and `done`
+/// is published `delay` after the gather was seen. In a timed graph it then waits for the site's signal.
+const FoldPeer = struct {
+    shared: *tcp_proxy.Shared,
+    rx: []u8,
+    blocks: []const u8,
+    stride: usize,
+    delay: std.atomic.Value(u64) = .init(0),
+    first: std.atomic.Value(u64) = .init(1), // the run's first gather: it gets block 0
+    stop: std.atomic.Value(bool) = .init(false),
+    signals: ?[]u64 = null, // a cache line a site
+    us: [fold_timed]f64 = undefined, // done published to the site's signal, by site
+    timed: std.atomic.Value(usize) = .init(0), // the sites of the run that `us` holds
+    thread: std.Thread = undefined,
+
+    fn start(p: *FoldPeer) !void {
+        p.stop.store(false, .release);
+        p.thread = try std.Thread.spawn(.{}, serve, .{p});
+    }
+
+    fn end(p: *FoldPeer) void {
+        p.stop.store(true, .release);
+        p.thread.join();
+    }
+
+    fn serve(p: *FoldPeer) void {
+        tcp_proxy.TcpProxy.pin(6);
+        var q: u64 = 1;
+        while (!p.stop.load(.acquire)) {
+            const w = &p.shared.slot[@intCast(q % fold_nslot)];
+            if (@atomicLoad(u64, &w.ready, .acquire) != q) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            const t0 = nowNs();
+            const n: usize = @intCast(w.bytes);
+            const site: usize = @intCast(q - p.first.load(.acquire));
+            @memcpy(p.rx[@as(usize, @intCast(q % fold_nslot)) * fold_slot_bytes ..][0..n], p.blocks[site % fold_blocks * p.stride ..][0..n]);
+            while (nowNs() - t0 < p.delay.load(.monotonic)) std.atomic.spinLoopHint();
+            const t1 = nowNs();
+            @atomicStore(u64, &w.done, q, .release);
+            q += 1;
+            const sg = p.signals orelse continue;
+            while (@atomicLoad(u64, &sg[site * 8], .acquire) == 0) {
+                if (p.stop.load(.acquire)) return;
+                std.atomic.spinLoopHint();
+            }
+            p.us[site] = @as(f64, @floatFromInt(nowNs() - t1)) / 1e3;
+            p.timed.store(site + 1, .release);
+        }
+    }
+};
+
+const Fold = struct {
+    const StageK = gpu.Kernel("coll.stage", tcp_proxy.params.Stage);
+    const CollectK = gpu.Kernel("coll.collect", tcp_proxy.params.Collect);
+    const MixK = gpu.Kernel("coll.collect_hc_mix_part", tcp_proxy.params.CollectHcMixPart);
+    const Form = enum { two, one };
+    const Buf = enum { h, spare, g, post, comb, part, x, pre_a, pre_b, scale, base, norm };
+    const outs = [_]Buf{ .h, .spare, .post, .comb, .part, .x, .pre_a, .pre_b };
+
+    e: *const Env,
+    t: dsv41.tri.Tri,
+    stage: StageK,
+    collect: CollectK,
+    mix: MixK,
+    slab: gpu.HostBuffer,
+    dev: u64,
+    b: std.EnumArray(Buf, gpu.DeviceBuffer),
+    fn_w: gpu.DeviceBuffer,
+    pf: gpu.Stream,
+    fork: gpu.Event,
+    join: gpu.Event,
+    rank: u32 = 0,
+    deadline: u64,
+
+    const tx_off = 4096;
+    const rx_off = tx_off + fold_nslot * fold_slot_bytes;
+
+    fn size(b: Buf) usize {
+        const rows = fold_rows + 1; // (one past the most: nothing may be written there)
+        return switch (b) {
+            .h, .spare => rows * fold_wide * 2,
+            .g => 2 * rows * fold_d * 4,
+            .post, .pre_a, .pre_b => rows * 4 * 4,
+            .comb => rows * 16 * 4,
+            .part => rows * 40 * 32 * 4,
+            .x => rows * fold_d * 2,
+            .scale, .base => 128,
+            .norm => fold_d * 2,
+        };
+    }
+
+    fn shared(f: *const Fold) *tcp_proxy.Shared {
+        return @ptrCast(@alignCast(f.slab.bytes.ptr));
+    }
+
+    fn at(f: *const Fold, b: Buf) u64 {
+        return f.b.get(b).ptr;
+    }
+
+    fn collectBlocks(bytes: usize) gpu.Config {
+        return .{ .grid = .{ .x = tcp_proxy.TcpProxy.blocks(bytes) }, .block = .{ .x = 256 } };
+    }
+
+    /// One site as a round runs it with TF_DS_HC_INLINE=1: the gather staged (in place, as Engine.sendOf has it), the
+    /// next weights' prefetch forked behind it, the collect and the mixes in two launches or one, the finish.
+    fn site(f: *const Fold, form: Form, R: usize, fn_w: u64, warm: ?ops_mod.Prefetch, odd: bool) !void {
+        const s = f.e.s;
+        const bytes = R * fold_d * 4;
+        const recv = f.at(.g);
+        const own = recv + f.rank * bytes;
+        const h = f.at(if (odd) .spare else .h);
+        const out = f.at(if (odd) .h else .spare);
+        const pre_in = f.at(if (odd) .pre_b else .pre_a);
+        const pre_out = f.at(if (odd) .pre_a else .pre_b);
+        try f.stage.launch(s, collectBlocks(bytes), .{ .s = f.dev, .send = own, .tx = f.dev + tx_off, .own = own, .bytes = bytes, .slot_bytes = fold_slot_bytes, .nslot = fold_nslot, .site = 0, .deadline = f.deadline });
+        if (warm) |a| {
+            try f.fork.record(s);
+            try f.pf.wait(f.fork);
+            try f.e.o.l2Prefetch(f.pf, a);
+            try f.join.record(f.pf);
+        }
+        switch (form) {
+            .two => {
+                try f.collect.launch(s, collectBlocks(bytes), .{ .s = f.dev, .rx = f.dev + rx_off, .peer = recv + (1 - f.rank) * bytes, .bytes = bytes, .slot_bytes = fold_slot_bytes, .nslot = fold_nslot, .deadline = f.deadline });
+                _ = try tri_hc.hcPre2(f.t, h, fn_w, f.at(.scale), f.at(.base), pre_in, f.at(.norm), 1e-20, 1e-6, 20, f.at(.x), pre_out, f.at(.post), f.at(.comb), f.at(.part), .{ .gathered = recv, .world = 2, .h_out = out }, null, R, fold_d);
+            },
+            .one => {
+                try f.fold(R, fn_w, own, h, out);
+                _ = try tri_hc.hcPre2Finish(f.t, out, f.at(.scale), f.at(.base), pre_in, f.at(.norm), 1e-20, 1e-6, 20, f.at(.x), pre_out, f.at(.post), f.at(.comb), f.at(.part), null, R, fold_d);
+            },
+        }
+    }
+
+    /// tcp_proxy.gatherEndHcMixPart's launch.
+    fn fold(f: *const Fold, R: usize, fn_w: u64, own: u64, h: u64, out: u64) !void {
+        try f.mix.launch(f.e.s, .{ .grid = .{ .x = tcp_proxy.mixBlocks(R) }, .block = .{ .x = 256 } }, .{ .s = f.dev, .rx = f.dev + rx_off, .own = own, .h_in = h, .h_out = out, .post = f.at(.post), .comb = f.at(.comb), .fn_w = fn_w, .part = f.at(.part), .rows = @intCast(R), .d = fold_d, .slot_bytes = fold_slot_bytes, .nslot = fold_nslot, .rank = f.rank, .deadline = f.deadline });
+    }
+
+    fn init(e: *const Env, set: *const gpu.aot.Set) !Fold {
+        var f: Fold = .{
+            .e = e,
+            .t = .{ .set = set, .stream = e.s },
+            .stage = try StageK.bind(e.kit, &.{}),
+            .collect = try CollectK.bind(e.kit, &.{}),
+            .mix = try MixK.bind(e.kit, &.{}),
+            .slab = try gpu.HostBuffer.allocFlags(e.d, rx_off + fold_nslot * fold_slot_bytes, .{ .mapped = true, .coherent = true }),
+            .dev = undefined,
+            .b = undefined,
+            .fn_w = try gpu.DeviceBuffer.alloc(e.d, 2 * 24 * fold_wide * 4), // two sites' weights
+            .pf = try gpu.Stream.init(e.d, true),
+            .fork = try gpu.Event.init(e.d, false),
+            .join = try gpu.Event.init(e.d, false),
+            .deadline = tcp_proxy.deadlineTicks(e.wall_clock_hz, 5 * std.time.ns_per_s),
+        };
+        f.dev = try f.slab.device();
+        @memset(f.slab.bytes, 0);
+        for (std.enums.values(Buf)) |b| f.b.set(b, try gpu.DeviceBuffer.alloc(e.d, size(b)));
+        return f;
+    }
+
+    fn deinit(f: *Fold) void {
+        f.join.deinit();
+        f.fork.deinit();
+        f.pf.deinit();
+        for (std.enums.values(Buf)) |b| f.b.getPtr(b).free();
+        f.fn_w.free();
+        f.slab.free();
+    }
+
+    /// The slab as a transport opens it (nothing queued, no peer thread).
+    fn reset(f: *const Fold) void {
+        @memset(f.slab.bytes[0..@sizeOf(tcp_proxy.Shared)], 0);
+    }
+};
+
+/// The inputs' values: ordinary ones; every exponent a sum of finite products stays finite with, subnormals and zeros
+/// among them; the ranks' sums exactly between two bf16 values.
+const FoldKind = enum { plain, wide, ties };
+
+/// A standard normal's rough shape in fp32 from 64 random bits: enough for sums whose order shows in their last bits.
+fn foldNormal(x: u64) f32 {
+    var s: f32 = 0;
+    for (0..4) |i| s += @as(f32, @floatFromInt((x >> @intCast(16 * i)) & 0xffff)) / 65536.0 - 0.5;
+    return s * 1.7;
+}
+
+const FoldHost = struct {
+    in: std.EnumArray(Fold.Buf, []u8),
+    peer: []u8, // fold_blocks blocks of a peer
+    fn_w: []f32,
+
+    fn make(gpa: std.mem.Allocator, kind: FoldKind, R: usize, rank: usize, seed: u64) !FoldHost {
+        const words = struct {
+            fn of(comptime T: type, bytes: []u8) []T {
+                return @alignCast(std.mem.bytesAsSlice(T, bytes));
+            }
+        }.of;
+        var v: FoldHost = .{ .in = undefined, .peer = undefined, .fn_w = undefined };
+        for (std.enums.values(Fold.Buf)) |b| {
+            const m = try gpa.alignedAlloc(u8, .@"16", Fold.size(b));
+            @memset(m, 0x55);
+            v.in.set(b, m);
+        }
+        const n = R * fold_d;
+        v.peer = try gpa.alignedAlloc(u8, .@"16", fold_blocks * n * 4);
+        v.fn_w = try gpa.alloc(f32, 2 * 24 * fold_wide);
+        for (v.fn_w, 0..) |*w, i| w.* = foldNormal(mix(seed ^ (i * 2654435761))) * 0.01;
+        for (words(u16, v.in.get(.h))[0 .. 4 * n], 0..) |*w, i| {
+            const x = mix(seed +% 0x1000_0000 +% i);
+            const u: u32 = @bitCast(foldNormal(x));
+            w.* = if (kind != .wide) @truncate(u >> 16) else switch (x >> 60) {
+                0 => @truncate(x & 0x807f), // subnormal or zero, either sign
+                1 => 0x8000,
+                2, 3 => @truncate((x & 0x807f) | ((x >> 32) % 40 + 1) << 7), // around 2^-107
+                4 => @truncate((x & 0x807f) | (134 + (x >> 32) % 10) << 7), // up to 2^16
+                else => @truncate(u >> 16),
+            };
+        }
+        const own = words(u32, v.in.get(.g))[rank * n ..][0..n];
+        for (0..fold_blocks) |k| for (words(u32, v.peer)[k * n ..][0..n], own, 0..) |*b, *a, i| {
+            const x = mix(seed +% 0x9000_0000 +% (k << 32) +% i);
+            switch (kind) {
+                .plain => {
+                    if (k == 0) a.* = @bitCast(foldNormal(x));
+                    b.* = @bitCast(foldNormal(mix(x)));
+                },
+                .wide => {
+                    if (k == 0) a.* = @as(u32, @truncate(x & 0x807fffff)) | @as(u32, @truncate((x >> 32) % 144)) << 23;
+                    b.* = if (x >> 62 == 0) a.* ^ 0x8000_0000 else @as(u32, @truncate(mix(x) & 0x807fffff)) | @as(u32, @truncate((mix(x) >> 32) % 144)) << 23;
+                },
+                .ties => { // a bf16 value and half of its last place: the sum is exact, the rounding a tie
+                    const c: u32 = @truncate((x & 0x807f0000) | (120 + (x >> 40) % 14) << 23);
+                    if (k == 0) a.* = c;
+                    b.* = @bitCast(@as(f32, @bitCast(a.* | 0x8000)) - @as(f32, @bitCast(a.*)));
+                },
+            }
+        };
+        for (words(f32, v.in.get(.post))[0 .. 4 * R], 0..) |*w, i| w.* = 1 + 0.5 * foldNormal(mix(seed +% 77 +% i));
+        for (words(f32, v.in.get(.comb))[0 .. 16 * R], 0..) |*w, i| w.* = 0.25 + 0.1 * foldNormal(mix(seed +% 7777 +% i));
+        for ([_]Fold.Buf{ .pre_a, .pre_b }) |b| for (words(f32, v.in.get(b))[0 .. 4 * R], 0..) |*w, i| {
+            w.* = 0.5 + 0.2 * foldNormal(mix(seed +% 99 +% i));
+        };
+        for (words(f32, v.in.get(.scale))[0..3], [_]f32{ 0.6, 0.5, 0.8 }) |*w, x| w.* = x;
+        for (words(f32, v.in.get(.base))[0..24], 0..) |*w, i| w.* = foldNormal(mix(seed +% 5 +% i));
+        for (words(u16, v.in.get(.norm)), 0..) |*w, i| w.* = @truncate(@as(u32, @bitCast(1 + 0.2 * foldNormal(mix(seed +% 55 +% i)))) >> 16);
+        return v;
+    }
+
+    fn free(v: *FoldHost, gpa: std.mem.Allocator) void {
+        for (std.enums.values(Fold.Buf)) |b| gpa.free(@as([]align(16) u8, @alignCast(v.in.get(b))));
+        gpa.free(@as([]align(16) u8, @alignCast(v.peer)));
+        gpa.free(v.fn_w);
+    }
+
+    fn load(v: *const FoldHost, f: *const Fold) !void {
+        try f.e.s.synchronize();
+        for (std.enums.values(Fold.Buf)) |b| try f.b.get(b).upload(0, v.in.get(b));
+        try f.fn_w.upload(0, std.mem.sliceAsBytes(v.fn_w));
+    }
+};
+
+/// Every output a site leaves, one after another.
+fn foldOutputs(f: *const Fold, out: []u8) !void {
+    try f.e.s.synchronize();
+    var n: usize = 0;
+    for (Fold.outs) |b| {
+        try f.b.get(b).download(0, out[n..][0..Fold.size(b)]);
+        n += Fold.size(b);
+    }
+}
+
+fn foldSame(r: *Receipt, what: []const u8, R: usize, rank: u32, kind: FoldKind, want: []const u8, got: []const u8) !void {
+    const i = std.mem.indexOfDiff(u8, want, got) orelse return;
+    var n: usize = 0;
+    for (Fold.outs) |b| {
+        if (i < n + Fold.size(b)) try r.expect(false, "{s}, {d} rows, rank {d}, {s} values: {s} differs from byte {d} on", .{ what, R, rank, @tagName(kind), @tagName(b), i - n });
+        n += Fold.size(b);
+    }
+}
+
+/// Bytes, then the ways a gather fails. 1 to 16 rows and a drafter pass's 20, both ranks, three kinds of values: one
+/// site eager (first against collect + _hc_mix_part + _hc_finish_s), then ten chained sites, more than there are slots,
+/// from a graph launched twice with a prefetch forked behind every stage.
+fn collFold(r: *Receipt, e: *const Env) !void {
+    var set = try gpu.aot.Set.fromKit(e.gpa, e.kit);
+    defer set.deinit();
+    var f = try Fold.init(e, &set);
+    defer f.deinit();
+    var total: usize = 0;
+    for (Fold.outs) |b| total += Fold.size(b);
+    var got: [2][]u8 = undefined;
+    for (&got) |*g| g.* = try e.gpa.alloc(u8, total);
+    defer for (got) |g| e.gpa.free(g);
+    const sh = f.shared();
+    var peer: FoldPeer = .{ .shared = sh, .rx = f.slab.bytes[Fold.rx_off..], .blocks = undefined, .stride = undefined };
+    var sites: usize = 0;
+    var changed: usize = 0;
+    var warm: ops_mod.Prefetch = .{ .n = 1 };
+    warm.ptr[0] = f.fn_w.ptr;
+    warm.bytes[0] = f.fn_w.len;
+    for (1..fold_rows + 1) |R| {
+        if (R > 16 and R != fold_rows) continue;
+        for (0..2) |rank| for (std.enums.values(FoldKind)) |kind| {
+            f.rank = @intCast(rank);
+            var v = try FoldHost.make(e.gpa, kind, R, rank, R * 1000 + rank * 100 + @backingInt(kind));
+            defer v.free(e.gpa);
+            peer.blocks = v.peer;
+            peer.stride = R * fold_d * 4;
+            f.reset();
+            try peer.start();
+            defer peer.end();
+            for ([_]bool{ false, true }) |graph| {
+                for (std.enums.values(Fold.Form), &got) |form, g| {
+                    try v.load(&f);
+                    peer.first.store(sh.seq + 1, .release);
+                    if (!graph) {
+                        try f.site(form, R, f.fn_w.ptr, null, false);
+                        sites += 1;
+                    } else {
+                        try gpu.graph.beginCapture(e.s, .thread_local);
+                        for (0..fold_sites) |i| try f.site(form, R, f.fn_w.ptr + (i % 2) * 24 * fold_wide * 4, warm, i % 2 == 1);
+                        try e.s.wait(f.join);
+                        var gr = try gpu.graph.endCapture(e.s);
+                        defer gr.deinit();
+                        var x = try gr.instantiate();
+                        defer x.deinit();
+                        for (0..2) |_| try x.launchOn(e.s);
+                        try e.s.synchronize();
+                        sites += 2 * fold_sites;
+                    }
+                    try foldOutputs(&f, g);
+                    try r.expect(sh.abort == 0 and sh.collected == 0 and sh.slot[@intCast(sh.seq % fold_nslot)].consumed == sh.seq, "{s}: abort {d}, collected {d}, gather {d} not released", .{ @tagName(form), sh.abort, sh.collected, sh.seq });
+                }
+                try foldSame(r, if (graph) "graph" else "eager", R, f.rank, kind, got[0], got[1]);
+            }
+            // the comparison sees one weight and one of the peer's values
+            if (kind != .plain) continue;
+            for (0..3) |which| {
+                const weight = &v.fn_w[5 * fold_wide + 1234];
+                const was = weight.*;
+                const value = &v.peer[(R - 1) * fold_d * 4 + 4 * 777 + 3]; // (of block 0, the last row's)
+                if (which == 1) weight.* += 0.5;
+                if (which == 2) value.* ^= 0x40;
+                try v.load(&f);
+                peer.first.store(sh.seq + 1, .release);
+                try f.site(.one, R, f.fn_w.ptr, null, false);
+                try foldOutputs(&f, got[@intFromBool(which > 0)]);
+                weight.* = was;
+                if (which == 2) value.* ^= 0x40;
+                if (which == 0) continue; // the inputs as they were
+                try r.expect(!std.mem.eql(u8, got[0], got[1]), "{d} rows: a changed {s} changed no output", .{ R, if (which == 1) "weight" else "value of the peer" });
+                changed += 1;
+            }
+        };
+    }
+    r.note("{d} sites byte for byte (1 to 16 and 20 rows, both ranks, eager and replayed through reused slots), {d} changed inputs seen", .{ sites, changed });
+
+    // the ways a gather fails. Nothing may be written, the slot not released, the launch must end
+    f.rank = 0;
+    const R = 9;
+    var v = try FoldHost.make(e.gpa, .plain, R, 0, 4242);
+    defer v.free(e.gpa);
+    peer.blocks = v.peer;
+    peer.stride = R * fold_d * 4;
+    const own = f.at(.g);
+    const quick = tcp_proxy.deadlineTicks(e.wall_clock_hz, 20 * std.time.ns_per_ms);
+    const usual = f.deadline;
+    const Case = enum { aborted, silent, ahead };
+    for (std.enums.values(Case)) |case| {
+        f.reset();
+        try v.load(&f);
+        try foldOutputs(&f, got[0]);
+        if (case == .ahead) sh.slot[1].done = 1 + fold_nslot; // a later gather's
+        f.deadline = if (case == .silent) quick else usual;
+        try f.stage.launch(e.s, Fold.collectBlocks(peer.stride), .{ .s = f.dev, .send = own, .tx = f.dev + Fold.tx_off, .own = own, .bytes = peer.stride, .slot_bytes = fold_slot_bytes, .nslot = fold_nslot, .site = 0, .deadline = usual });
+        try e.s.synchronize();
+        if (case == .aborted) @atomicStore(u32, &sh.abort, 1, .release);
+        const t0 = nowNs();
+        try f.fold(R, f.fn_w.ptr, own, f.at(.h), f.at(.spare));
+        try foldOutputs(&f, got[1]);
+        const ms = (nowNs() - t0) / std.time.ns_per_ms;
+        try r.expect(std.mem.eql(u8, got[0], got[1]), "{s}: outputs written", .{@tagName(case)});
+        try r.expect(sh.abort == @as(u32, if (case == .aborted) 1 else 2), "{s}: the abort word is {d}", .{ @tagName(case), sh.abort });
+        try r.expect(sh.slot[1].consumed == 0, "{s}: the slot was released", .{@tagName(case)});
+        try r.expect(ms < 1000 and (case != .silent or ms >= 20), "{s}: ended after {d} ms", .{ @tagName(case), ms });
+    }
+    f.deadline = usual;
+    // a peer 100 ms late, inside the limit: the same bytes
+    f.reset();
+    try peer.start();
+    defer peer.end();
+    for (std.enums.values(Fold.Form), &got) |form, g| {
+        try v.load(&f);
+        peer.first.store(sh.seq + 1, .release);
+        peer.delay.store(if (form == .one) 100 * std.time.ns_per_ms else 0, .monotonic);
+        try f.site(form, R, f.fn_w.ptr, null, false);
+        try foldOutputs(&f, g);
+    }
+    try foldSame(r, "late peer", R, 0, .plain, got[0], got[1]);
+    r.note("; aborted, silent and out-of-turn gathers end without a write; a late one is right", .{});
+    std.debug.print("GATE fold bytes=ok sites={d} changed={d}\n", .{ sites, changed });
+}
+
+/// `done` published to the end of the finish, us, both forms, replayed: 40 sites a graph, each with its own weights, the
+/// prefetch a round forks there (8 MiB behind attention, 16 behind the experts, the mixing weights first) and 24 MiB of
+/// other reads before the next. The delays are the pair's (a gather seen by the proxy to its done, medians of
+/// 2026-12-24: the rank that waited less, then the other). `two_b` is the first form captured again: the noise.
+fn collFoldTimes(r: *Receipt, e: *const Env) !void {
+    const SignalK = gpu.Kernel("coll.bulk_signal", extern struct { ready: u64, sequence: u64 });
+    const signal = try SignalK.bind(e.kit, &.{});
+    var set = try gpu.aot.Set.fromKit(e.gpa, e.kit);
+    defer set.deinit();
+    var f = try Fold.init(e, &set);
+    defer f.deinit();
+    const region = 16 << 20;
+    var w = try gpu.DeviceBuffer.alloc(e.d, fold_timed * region);
+    defer w.free();
+    try w.fill32(0x3c23d70a, null); // 0.01
+    var other = try gpu.DeviceBuffer.alloc(e.d, 2 * (24 << 20));
+    defer other.free();
+    try other.fill8(1, null);
+    var sig = try gpu.HostBuffer.allocFlags(e.d, fold_timed * 64, .{ .mapped = true, .coherent = true });
+    defer sig.free();
+    const sig_dev = try sig.device();
+    const sh = f.shared();
+    const passes = 24;
+    const cells = [_]struct { usize, [2]u64 }{ .{ 2, .{ 21, 29 } }, .{ 3, .{ 26, 34 } }, .{ 4, .{ 34, 43 } }, .{ 5, .{ 43, 54 } }, .{ 6, .{ 56, 69 } }, .{ 8, .{ 86, 101 } }, .{ 12, .{ 130, 143 } } };
+    const arms = [_]Fold.Form{ .two, .one, .two };
+    for (cells) |cell| {
+        const R = cell[0];
+        var v = try FoldHost.make(e.gpa, .plain, R, 0, R);
+        defer v.free(e.gpa);
+        try v.load(&f);
+        f.reset();
+        var x: [arms.len]gpu.graph.Exec = undefined;
+        for (&x, arms) |*ex, form| {
+            try gpu.graph.beginCapture(e.s, .thread_local);
+            for (0..fold_timed) |i| {
+                var warm: ops_mod.Prefetch = .{ .n = 1 };
+                warm.ptr[0] = w.ptr + i * region;
+                warm.bytes[0] = if (i % 2 == 0) region / 2 else region;
+                try f.site(form, R, w.ptr + i * region, warm, i % 2 == 1);
+                try signal.launch(e.s, .{ .grid = .{ .x = 1 }, .block = .{ .x = 32 } }, .{ .ready = sig_dev + i * 64, .sequence = 1 });
+                var rest: ops_mod.Prefetch = .{ .n = 1 };
+                rest.ptr[0] = other.ptr + (i & 1) * (24 << 20);
+                rest.bytes[0] = 24 << 20;
+                try e.o.l2Prefetch(e.s, rest);
+            }
+            try e.s.wait(f.join);
+            var g = try gpu.graph.endCapture(e.s);
+            defer g.deinit();
+            ex.* = try g.instantiate();
+        }
+        defer for (&x) |*ex| ex.deinit();
+        var peer: FoldPeer = .{ .shared = sh, .rx = f.slab.bytes[Fold.rx_off..], .blocks = v.peer, .stride = R * fold_d * 4, .signals = sig.slice(u64) };
+        try peer.start();
+        defer peer.end();
+        for (cell[1], 0..) |delay, late| {
+            peer.delay.store(delay * 1000, .monotonic);
+            var us: [2][arms.len][passes / 2]f64 = undefined; // by half of the run: a launch's median over its sites
+            for (0..passes + 2) |pass| for (0..arms.len) |j| {
+                const i = if (pass % 2 == 0) j else arms.len - 1 - j;
+                @memset(sig.bytes, 0);
+                peer.first.store(sh.seq + 1, .release);
+                peer.timed.store(0, .release);
+                try x[i].launchOn(e.s);
+                try e.s.synchronize();
+                const t0 = nowNs(); // (the peer thread sees the last signal a moment after the stream has ended)
+                while (peer.timed.load(.acquire) != fold_timed) try r.expect(sh.abort == 0 and nowNs() - t0 < std.time.ns_per_s, "{d} rows: a site was not timed (abort {d})", .{ R, sh.abort });
+                if (pass < 2) continue; // (the first ones load code)
+                var one = peer.us;
+                std.mem.sort(f64, &one, {}, std.sort.asc(f64));
+                const k = pass - 2;
+                us[k / (passes / 2)][i][k % (passes / 2)] = (one[fold_timed / 2 - 1] + one[fold_timed / 2]) / 2;
+            };
+            try r.expect(sh.abort == 0, "{d} rows: abort {d}", .{ R, sh.abort });
+            var m: [2][arms.len]f64 = undefined;
+            for (&us, &m) |*half, *mh| for (half, mh) |*u, *o| {
+                std.mem.sort(f64, u, {}, std.sort.asc(f64));
+                o.* = (u[passes / 4 - 1] + u[passes / 4]) / 2;
+            };
+            std.debug.print("coll_fold time: rows {d} rank {s} delay_us {d} two_us {d:.2} {d:.2} one_us {d:.2} {d:.2} two_b_us {d:.2} {d:.2}\n", .{ R, if (late == 0) "later" else "earlier", delay, m[0][0], m[1][0], m[0][1], m[1][1], m[0][2], m[1][2] });
+        }
+    }
+    r.note("{d} cells timed", .{2 * cells.len});
+    std.debug.print("GATE fold time=ok cells={d}\n", .{2 * cells.len});
+}
+
 // ---- the profile clock
 
 fn clock(r: *Receipt, e: *const Env) !void {
@@ -2259,6 +2764,9 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("draft_conf", draftConf, &env);
     try r.run("index_tiles", indexTiles, &env);
     try r.run("key_split", keySplit, &env);
+    try r.run("coll_fold", collFold, &env);
+    // (times, no check of any kernel: only when asked for)
+    if (only) |one| if (std.mem.eql(u8, one, "coll_fold_times")) try r.run("coll_fold_times", collFoldTimes, &env);
     try r.run("clock", clock, &env);
     try r.run("hipblas_fp64", hipblas, &env);
     try r.run("exl3_bindings", exl3Bindings, &env);
