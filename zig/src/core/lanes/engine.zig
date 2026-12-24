@@ -292,7 +292,8 @@ pub const Engine = struct {
             if (priced) |p| s.measured[p.choice].add(e.clock.elapsedMs(.cost) - p.ms);
         }
         e.observePace(&plans, &.{o}, rows, captured);
-        if (plan.kind == .head) {
+        // (a tail's round is wider than any width the overhead prices for one stream)
+        if (plan.kind == .head and plan.tail == 0) {
             const ms = e.clock.elapsedMs(.overhead);
             try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(1)), f("rows", int(rows)), f("ms", ev.bits(ms)) });
             if (!e.cfg.frozen_timing) try e.rule.observeOverhead(1, rows, ms);
@@ -376,13 +377,13 @@ pub const Engine = struct {
     }
 
     /// RATE_BLEND: a finished round's landed tokens and ms go to the long-run rate if it is one the head's drafts sized:
-    /// no graph captured in it, no window forced, copied or cut, no stream's first round or stream without drafts.
+    /// no graph captured in it, no window forced, copied, with a copied tail or cut, no stream's first round or stream without drafts.
     fn observePace(e: *Engine, plans: []const Plan, outcomes: []const Outcome, rows: u64, captured: u64) void {
         if (!e.cfg.rate_blend or e.cfg.frozen_timing or e.capturedGraphs() != captured) return;
         if (e.cfg.draft_bypass_at != 0) return; // a round after a bypassed one can have no drafts at any stream count: today's rule stays
         var landed: u64 = 0;
         for (plans, outcomes) |p, o| {
-            if ((p.kind != .head and p.kind != .none) or o.cut != null or p.stream.rounds <= 1 or !p.stream.drafts) return;
+            if ((p.kind != .head and p.kind != .none) or p.tail > 0 or o.cut != null or p.stream.rounds <= 1 or !p.stream.drafts) return;
             landed += o.got.len;
         }
         e.rule.observePace(@intCast(plans.len), rows, landed, e.clock.elapsedMs(.overhead));
@@ -422,6 +423,12 @@ pub const Engine = struct {
                     var chain_kept: usize = 0;
                     for (path[1..]) |r| chain_kept += @intFromBool(p.branch_from == 0 or r < p.branch_from);
                     try e.rule.observeDepth(win.who(s), std.mem.max(u32, chain), @intCast(chain_kept));
+                    if (p.tail > 0) {
+                        s.tails.rounds += 1;
+                        s.tails.rows += p.tokens.len;
+                        s.tails.reached += @intFromBool(kept >= p.held);
+                        s.tails.kept += kept -| p.held;
+                    }
                 }
                 var kept_branch: u64 = 0;
                 if (p.branch_from > 0) {

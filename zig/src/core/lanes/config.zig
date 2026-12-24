@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const Table = @import("table.zig").Table;
 const alloc = @import("allocate.zig");
 const Constants = @import("depth.zig").Constants;
+const copy_tail = @import("copy_tail.zig");
 
 pub const Cost = alloc.Cost;
 
@@ -70,6 +71,8 @@ pub const Config = struct {
     enter_match: i64 = 8, // matching tokens a copy needs (rejects coincidental indentation)
     copy_arms: [16]i64 = @splat(0), // COPY_MATCH as a list (a speed test): request n takes entry n mod copy_n
     copy_n: usize = 0, // its length; 0: every request enter_match
+    tail_arms: [16]u32 = @splat(0), // COPY_TAIL (copy_tail.zig): request n's tail rows at most, entry n mod tail_n
+    tail_n: usize = 0, // its length; 0: no tails
     copy_rate: f64 = 0.94, // a copied token's chance of landing in allocation
     k: Constants = .{},
 
@@ -165,6 +168,34 @@ pub const Config = struct {
         return if (c.copy_n == 0) c.enter_match else c.copy_arms[@intCast(n % c.copy_n)];
     }
 
+    /// COPY_TAIL, after setCopyMatch: 0 to 5 copied rows behind a stream's five drafts, one value or a comma list the
+    /// requests take in turn as COPY_MATCH's. A request with a tail needs its COPY_MATCH entry off. False, and no tails,
+    /// where the head's drafts or their chances are not the ones the tail's own were counted with.
+    pub fn setCopyTail(c: *Config, v: []const u8) error{ BadSetting, TailNeedsCopyOff }!bool {
+        var arms: [16]u32 = @splat(0);
+        var n: usize = 0;
+        var any = false;
+        var it = std.mem.splitScalar(u8, v, ',');
+        while (it.next()) |one| : (n += 1) {
+            if (n == arms.len or one.len != 1 or one[0] < '0' or one[0] > '0' + copy_tail.most) return error.BadSetting;
+            arms[n] = one[0] - '0';
+            any = any or arms[n] > 0;
+        }
+        // both lists turn with the request's number: every pair they form
+        for (0..n * @max(1, c.copy_n)) |r| {
+            if (arms[r % n] > 0 and c.copyMatchOf(r) != copy_off) return error.TailNeedsCopyOff;
+        }
+        const can = c.family_mtp and c.node_probabilities and !c.speculate_early and !c.head_trees and c.fill_lanes == 0 and c.most_drafts == copy_tail.after;
+        c.tail_arms = arms;
+        c.tail_n = if (any and can) n else 0;
+        return can or !any;
+    }
+
+    /// The tail rows request `n` (from 0) may have.
+    pub fn copyTailOf(c: *const Config, n: u64) u32 {
+        return if (c.tail_n == 0) 0 else c.tail_arms[@intCast(n % c.tail_n)];
+    }
+
     pub fn deinit(c: *Config, gpa: Allocator) void {
         gpa.free(c.depth_prior);
         c.family_costs.deinit(gpa);
@@ -245,4 +276,31 @@ test "KEEP_DRAFTS and RATE_BLEND: 0 and 1 only, unset off, and off where shared 
     defer plain.deinit(gpa);
     try std.testing.expect(!plain.setDraftRules(true, true));
     try std.testing.expect(!plain.keep_drafts and !plain.rate_blend);
+}
+
+test "COPY_TAIL: 0 to 5 or a list, only for requests whose copies are off, only behind a head of five drafts with chances" {
+    const gpa = std.testing.allocator;
+    var m: Model = .{ .exact_width = 6, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 5, .hidden_rows = true, .batch_rows = 16, .max_streams = 4, .draft_probabilities = true, .draft_streams = true };
+    var c = try Config.init(gpa, m, 16, 15);
+    defer c.deinit(gpa);
+    for (0..3) |n| try std.testing.expectEqual(@as(u32, 0), c.copyTailOf(n));
+    try std.testing.expect(try c.setCopyTail("0")); // beside a copier
+    try std.testing.expectError(error.TailNeedsCopyOff, c.setCopyTail("5"));
+    try c.setCopyMatch("16,off,off");
+    try std.testing.expect(try c.setCopyTail("0,0,5"));
+    for ([_]u32{ 0, 0, 5, 0, 0, 5 }, 0..) |want, n| try std.testing.expectEqual(want, c.copyTailOf(n));
+    for ([_][]const u8{ "5", "0,5", "5,0,0", "0,0,0,5" }) |v| try std.testing.expectError(error.TailNeedsCopyOff, c.setCopyTail(v));
+    for ([_][]const u8{ "", ",", "6", "-1", "05", "off", "0,", "0, 5", "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0" }) |v| try std.testing.expectError(error.BadSetting, c.setCopyTail(v));
+    try std.testing.expectEqual(@as(usize, 3), c.tail_n); // a refused value changes nothing
+    try c.setCopyMatch("off");
+    try std.testing.expect(try c.setCopyTail("3"));
+    try std.testing.expectEqual(@as(u32, 3), c.copyTailOf(7));
+    try std.testing.expect(try c.setCopyTail("0"));
+    try std.testing.expectEqual(@as(usize, 0), c.tail_n);
+    m.drafts = 4;
+    var four = try Config.init(gpa, m, 16, 15);
+    defer four.deinit(gpa);
+    try four.setCopyMatch("off");
+    try std.testing.expect(!try four.setCopyTail("5"));
+    try std.testing.expectEqual(@as(u32, 0), four.copyTailOf(0));
 }

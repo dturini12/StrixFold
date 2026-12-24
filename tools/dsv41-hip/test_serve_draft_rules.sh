@@ -1,5 +1,5 @@
 #!/bin/bash
-# test_serve_draft_rules.sh: serve_lib.sh's KEEP_DRAFTS, RATE_BLEND and COPY_MATCH keys (0 or 1; TF_LANES_KEEP_DRAFTS=1 and
+# test_serve_draft_rules.sh: serve_lib.sh's KEEP_DRAFTS, RATE_BLEND, COPY_MATCH and COPY_TAIL keys (0 or 1; TF_LANES_KEEP_DRAFTS=1 and
 # TF_LANES_RATE_BLEND=1 to rank 0 when on, nothing when off). Host only: serve.conf with its paths pointed at a scratch deploy (DEPLOY.json and
 # sparse RoPE tables), resolved by serve_load + serve_env (+ rank 1's argv) in a subshell per case.
 # Run: tools/dsv41-hip/test_serve_draft_rules.sh (exit 0 when every case passes).
@@ -69,6 +69,18 @@ for v in 4 16 64 off 8,16,off; do
   check "$key=$v leaves rank 1 alone" 0 'ENV TF_DS_AUX=hip' "ENV TF_LANES_$key.*" 1 "$key=$v"
 done
 for v in 0 3 65 08 on 8, ,8 8,3 8,,16 8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8; do check "$key=$v refused" 1 ".*$key must be .*, not $v" 'ENV .*' 0 "$key=$v"; done
+
+key=COPY_TAIL
+check "$key is 0 by default and exports nothing" 0 'ENV TF_DS_AUX=hip' "ENV TF_LANES_$key.*" 0
+check "a conf written before $key: nothing" 0 'ENV TF_DS_AUX=hip' "ENV TF_LANES_$key.*" 0 "unset $key"
+for v in 0 0,0; do check "$key=$v exports nothing" 0 'ENV TF_DS_AUX=hip' "ENV TF_LANES_$key.*" 0 "$key=$v"; done
+check "$key=5 reaches rank 0" 0 "ENV TF_LANES_$key=5" '' 0 COPY_MATCH=off "$key=5"
+check "$key=5 leaves rank 1 alone" 0 'ENV TF_DS_AUX=hip' "ENV TF_LANES_$key.*" 1 COPY_MATCH=off "$key=5"
+check "$key=0,0,5 beside COPY_MATCH=16,off,off reaches rank 0" 0 "ENV TF_LANES_$key=0,0,5" '' 0 COPY_MATCH=16,off,off "$key=0,0,5"
+check "$key=0,5 beside COPY_MATCH=16,off reaches rank 0" 0 "ENV TF_LANES_$key=0,5" '' 0 COPY_MATCH=16,off "$key=0,5"
+for v in 6 -1 05 off 0, ,5 "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,5"; do check "$key=$v refused" 1 ".*$key must be .*, not $v" 'ENV .*' 0 COPY_MATCH=off "$key=$v"; done
+for v in 5 0,5 5,0,0; do check "$key=$v refused beside COPY_MATCH=16,off,off" 1 ".*$key=$v needs COPY_MATCH=off .*" 'ENV .*' 0 COPY_MATCH=16,off,off "$key=$v"; done
+check "$key=5 refused beside COPY_MATCH=8" 1 ".*$key=5 needs COPY_MATCH=off .*" 'ENV .*' 0 "$key=5"
 
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

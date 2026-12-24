@@ -82,7 +82,7 @@ serve_load() {
   REPLAY_FLOOR=${REPLAY_FLOOR:-0} HC_SIDE=${HC_SIDE:-0} HC_INLINE=${HC_INLINE:-0} ENGRAM_AIO=${ENGRAM_AIO:-0} TOP_K_MAX=${TOP_K_MAX:-0} SEED_RANDOM=${SEED_RANDOM:-0}
   REPLY_STATES=${REPLY_STATES:-0}
   MARKOV_RACE_PARTS=${MARKOV_RACE_PARTS:-0}
-  KEEP_DRAFTS=${KEEP_DRAFTS:-0} RATE_BLEND=${RATE_BLEND:-0} COPY_MATCH=${COPY_MATCH:-8}
+  KEEP_DRAFTS=${KEEP_DRAFTS:-0} RATE_BLEND=${RATE_BLEND:-0} COPY_MATCH=${COPY_MATCH:-8} COPY_TAIL=${COPY_TAIL:-0}
   DRAFT_PREFETCH=${DRAFT_PREFETCH:-0} DRAFT_CLOCK=${DRAFT_CLOCK:-0} DRAFT_MARGIN=${DRAFT_MARGIN:-0}
   DONE_TIMES=${DONE_TIMES:-0}
   SCHEMA_PROMPT=${SCHEMA_PROMPT:-0}
@@ -121,6 +121,15 @@ serve_load() {
   for v in REPLAY_FLOOR HC_SIDE HC_INLINE ENGRAM_AIO SEED_RANDOM L2_PREFETCH LOOP_GUARD SCHEMA_PROMPT LOG_TIME HIPBLASLT ATTN_SIDE REPLY_STATES FILL_ROUNDS_AUTO MARKOV_RACE_PARTS KEEP_DRAFTS RATE_BLEND DRAFT_CLOCK DRAFT_MARGIN DONE_TIMES; do case ${!v} in 0|1) ;; *) die "$v must be 0 or 1, not ${!v}";; esac; done
   local one='([4-9]|[1-5][0-9]|6[0-4]|off)'
   [[ $COPY_MATCH =~ ^$one(,$one){0,15}$ ]] || die "COPY_MATCH must be a whole number of tokens from 4 to 64, or off (or a comma list of 2 to 16 of these, for a speed test), not $COPY_MATCH"
+  [[ $COPY_TAIL =~ ^[0-5](,[0-5]){0,15}$ ]] || die "COPY_TAIL must be 0 to 5 copied rows (or a comma list of 2 to 16 of these, for a speed test), not $COPY_TAIL"
+  local -a copies tails
+  local r
+  IFS=, read -ra copies <<<"$COPY_MATCH"
+  IFS=, read -ra tails <<<"$COPY_TAIL"
+  for ((r = 0; r < ${#copies[@]} * ${#tails[@]}; r++)); do
+    [ "${tails[r % ${#tails[@]}]}" = 0 ] || [ "${copies[r % ${#copies[@]}]}" = off ] ||
+      die "COPY_TAIL=$COPY_TAIL needs COPY_MATCH=off for the same requests (COPY_MATCH=$COPY_MATCH)"
+  done
   case $DRAFT_PREFETCH in 0|1|2) ;; *) die "DRAFT_PREFETCH must be 0, 1 or 2, not $DRAFT_PREFETCH";; esac
   [ "$DRAFT_PREFETCH" = 0 ] || [ "$L2_PREFETCH" = 1 ] || die "DRAFT_PREFETCH=$DRAFT_PREFETCH needs L2_PREFETCH=1: it forks onto the rounds' prefetch stream"
   # the inline mixes leave no side work for HC_SIDE's stream (the engine refuses the pair too: Round.useSide)
@@ -344,6 +353,7 @@ serve_env() {
   if [ "$KEEP_DRAFTS" = 1 ] && [ "$RANK" = 0 ]; then SERVE_ENV+=(TF_LANES_KEEP_DRAFTS=1); fi
   if [ "$RATE_BLEND" = 1 ] && [ "$RANK" = 0 ]; then SERVE_ENV+=(TF_LANES_RATE_BLEND=1); fi
   if [ "$COPY_MATCH" != 8 ] && [ "$RANK" = 0 ]; then SERVE_ENV+=(TF_LANES_COPY_MATCH="$COPY_MATCH"); fi
+  if [[ $COPY_TAIL =~ [1-5] ]] && [ "$RANK" = 0 ]; then SERVE_ENV+=(TF_LANES_COPY_TAIL="$COPY_TAIL"); fi
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_DRAFT_BYPASS_AT="$DRAFT_BYPASS_AT")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_FILL_SLICE_MS="$FILL_SLICE_MS")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_FILL_ROUNDS="$FILL_ROUNDS")

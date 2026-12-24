@@ -391,14 +391,19 @@ pub const LaneHost = struct {
     }
 
     /// With COPY_MATCH set, the reply's telemetry also says the matching tokens its copies needed (0: off), its number
-    /// since the start, the tokens of its verified copies and how many of them it kept.
+    /// since the start, the tokens of its verified copies and how many of them it kept; with COPY_TAIL set, its tail rows
+    /// at most and its tails (stream.Tails: the rounds that found one and that verified one, their rows, the tails whose
+    /// five drafts all landed, the rows kept).
     fn noteCopies(h: *LaneHost, job: *Job) void {
         const cfg = h.core.cfg;
         if (cfg.copy_n == 0 and cfg.enter_match == 8) return;
         const s = &job.stream;
         const n = cfg.copyMatchOf(job.arrival - 1);
-        var text: [160]u8 = undefined;
-        const own = std.fmt.bufPrint(&text, "\"copy_match\": {d}, \"copy_slot\": {d}, \"copy_drafted\": {d}, \"copy_kept\": {d}}}", .{ if (n == lanes.config.copy_off) 0 else n, job.arrival - 1, job.proposer.judged_tokens, job.proposer.accepted_tokens }) catch return;
+        var text: [400]u8 = undefined;
+        var tails: [200]u8 = undefined;
+        const t = &s.tails;
+        const more: []const u8 = if (cfg.tail_n == 0) "" else std.fmt.bufPrint(&tails, ", \"copy_tail\": {d}, \"tail_found\": {d}, \"tail_rounds\": {d}, \"tail_rows\": {d}, \"tail_reached\": {d}, \"tail_kept\": {d}", .{ s.copy_tail, t.found, t.rounds, t.rows, t.reached, t.kept }) catch return;
+        const own = std.fmt.bufPrint(&text, "\"copy_match\": {d}, \"copy_slot\": {d}, \"copy_drafted\": {d}, \"copy_kept\": {d}{s}}}", .{ if (n == lanes.config.copy_off) 0 else n, job.arrival - 1, job.proposer.judged_tokens, job.proposer.accepted_tokens, more }) catch return;
         // the backend's object, its last brace replaced; one of its own where the backend wrote none
         const lead: []const u8 = if (s.telemetry_len > 2) ", " else "{";
         const at = if (s.telemetry_len > 2) s.telemetry_len - 1 else 0;
@@ -584,6 +589,7 @@ pub const LaneHost = struct {
             .drafts = r.drafts,
             .proposer = job.proposer.proposer(),
             .enter_match = h.core.cfg.copyMatchOf(job.arrival - 1),
+            .copy_tail = h.core.cfg.copyTailOf(job.arrival - 1),
             .stop_check = if (r.stop) |s| .{ .ptr = s.ctx, .check = s.check } else null,
             .cancel_check = .{ .ptr = job, .check = cancelled },
             .think_budget = r.think_budget,

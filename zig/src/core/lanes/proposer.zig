@@ -11,11 +11,22 @@ pub const Proposer = struct {
         propose: *const fn (ptr: *anyopaque, context: []const u32, max_draft: i64) anyerror![]const u32,
         last_match: *const fn (ptr: *anyopaque) i64,
         observe: ?*const fn (ptr: *anyopaque, proposed: i64, accepted: i64) void = null,
+        past: ?*const fn (ptr: *anyopaque, context: []const u32, drafts: []const u32, max: usize) anyerror!Past = null,
     };
+
+    /// The text that followed an earlier occurrence of the newest tokens, and how many of them it matched.
+    pub const Past = struct { tokens: []const u32 = &.{}, match: u32 = 0 };
 
     /// Tokens valid until the next `propose`.
     pub fn propose(p: Proposer, context: []const u32, max_draft: i64) ![]const u32 {
         return p.vtable.propose(p.ptr, context, max_draft);
+    }
+
+    /// The continuation of `context` followed by `drafts` (not in the index: nothing committed them), up to `max` tokens,
+    /// valid until the next call. A lookup only: no proposal counted, no silence.
+    pub fn past(p: Proposer, context: []const u32, drafts: []const u32, max: usize) !Past {
+        const f = p.vtable.past orelse return .{};
+        return f(p.ptr, context, drafts, max);
     }
 
     pub fn lastMatch(p: Proposer) i64 {
@@ -24,6 +35,27 @@ pub const Proposer = struct {
 
     pub fn observe(p: Proposer, proposed: i64, accepted: i64) void {
         if (p.vtable.observe) |f| f(p.ptr, proposed, accepted);
+    }
+};
+
+/// Two texts read as one.
+const Joined = struct {
+    a: []const u32,
+    b: []const u32,
+
+    fn len(t: Joined) usize {
+        return t.a.len + t.b.len;
+    }
+
+    fn at(t: Joined, i: usize) u32 {
+        return if (i < t.a.len) t.a[i] else t.b[i - t.a.len];
+    }
+
+    /// How many tokens before `end` equal the text's last ones, up to `limit`.
+    fn match(t: Joined, end: usize, limit: usize) usize {
+        var n: usize = 0;
+        while (n < @min(limit, end) and t.at(end - 1 - n) == t.at(t.len() - 1 - n)) n += 1;
+        return n;
     }
 };
 
@@ -76,7 +108,7 @@ pub const SuffixLookup = struct {
         return .{ .ptr = s, .vtable = &vtable };
     }
 
-    pub const vtable: Proposer.VTable = .{ .propose = proposeFn, .last_match = lastMatchFn, .observe = observeFn };
+    pub const vtable: Proposer.VTable = .{ .propose = proposeFn, .last_match = lastMatchFn, .observe = observeFn, .past = pastFn };
 
     fn proposeFn(ptr: *anyopaque, context: []const u32, max_draft: i64) anyerror![]const u32 {
         const s: *SuffixLookup = @ptrCast(@alignCast(ptr));
@@ -91,6 +123,11 @@ pub const SuffixLookup = struct {
     fn observeFn(ptr: *anyopaque, proposed: i64, accepted: i64) void {
         const s: *SuffixLookup = @ptrCast(@alignCast(ptr));
         s.observe(proposed, accepted) catch {};
+    }
+
+    fn pastFn(ptr: *anyopaque, context: []const u32, drafts: []const u32, max: usize) anyerror!Proposer.Past {
+        const s: *SuffixLookup = @ptrCast(@alignCast(ptr));
+        return s.past(context, drafts, max);
     }
 
     fn clearIndex(s: *SuffixLookup) void {
@@ -117,6 +154,53 @@ pub const SuffixLookup = struct {
         s.indexed = context.len;
     }
 
+    /// The index over exactly `context` (at least ngram tokens).
+    fn sync(s: *SuffixLookup, context: []const u32) !void {
+        // the context changed underneath the index (a new request): rebuild it
+        const changed = s.indexed > context.len or (s.indexed != 0 and !std.mem.eql(u32, &s.keyAt(context, s.indexed), &s.last_key));
+        if (changed) {
+            s.clearIndex();
+            s.indexed = 0;
+        }
+        try s.extend(context);
+        s.last_key = s.keyAt(context, s.indexed);
+    }
+
+    /// `propose`'s search (the longest match, the latest of equals) from the end of `context` followed by `drafts`. Those
+    /// stay out of the index, which the next round's context would otherwise find changed and rebuild whole.
+    pub fn past(s: *SuffixLookup, context: []const u32, drafts: []const u32, max: usize) !Proposer.Past {
+        const n = s.params.ngram;
+        if (max == 0 or drafts.len < n or context.len < n + 1) return .{};
+        try s.sync(context);
+        const text: Joined = .{ .a = context, .b = drafts };
+        const limit: usize = @intCast(s.params.max_extension);
+        var best_end: usize = 0;
+        var best_len: usize = 0;
+        // ends inside the drafts (a short period), then the indexed ones, each from the latest
+        var end = text.len() - 1;
+        while (end > context.len and best_len < limit) : (end -= 1) {
+            const length = text.match(end, limit);
+            if (length > best_len) {
+                best_len = length;
+                best_end = end;
+            }
+        }
+        const positions: []const u32 = if (s.index.get(s.keyAt(drafts, drafts.len))) |list| list.items else &.{};
+        var i = positions.len;
+        while (i > 0 and best_len < limit) {
+            i -= 1;
+            const length = text.match(positions[i] + 1, limit);
+            if (length > best_len) {
+                best_len = length;
+                best_end = positions[i] + 1;
+            }
+        }
+        if (best_len < n) return .{};
+        s.out.clearRetainingCapacity();
+        for (best_end..@min(text.len(), best_end + max)) |k| try s.out.append(s.gpa, text.at(k));
+        return .{ .tokens = s.out.items, .match = @intCast(best_len) };
+    }
+
     fn matchLength(s: *const SuffixLookup, context: []const u32, end: usize) i64 {
         const len: i64 = @intCast(context.len);
         const e: i64 = @intCast(end);
@@ -139,14 +223,7 @@ pub const SuffixLookup = struct {
             s.silenced_rounds += 1;
             return s.out.items;
         }
-        // the context changed underneath the index (a new request): rebuild it
-        const changed = s.indexed > context.len or (s.indexed != 0 and !std.mem.eql(u32, &s.keyAt(context, s.indexed), &s.last_key));
-        if (changed) {
-            s.clearIndex();
-            s.indexed = 0;
-        }
-        try s.extend(context);
-        s.last_key = s.keyAt(context, s.indexed);
+        try s.sync(context);
         const positions = (s.index.get(s.keyAt(context, context.len)) orelse return s.out.items).items;
         if (positions.len == 0) return s.out.items;
         var best_end: i64 = -1;
@@ -202,4 +279,56 @@ test "suffix lookup copies the continuation after a repeated n-gram" {
     const got = try s.propose(&ctx, 3);
     try std.testing.expectEqualSlices(u32, &.{ 4, 5, 9 }, got);
     try std.testing.expectEqual(@as(i64, 3), s.last_match);
+}
+
+test "past: the search of propose over the context and the drafts as one text, the index left on the context" {
+    const gpa = std.testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(11);
+    const rnd = prng.random();
+    var s = try SuffixLookup.init(gpa, .{ .min_match = 4 });
+    defer s.deinit();
+    var text: std.ArrayList(u32) = .empty;
+    defer text.deinit(gpa);
+    var found: usize = 0;
+    var inside: usize = 0; // sources that end inside the drafts
+    for (0..600) |round| {
+        // new tokens, spans of the text again, and short periods
+        const n = 1 + rnd.uintLessThan(usize, 12);
+        const from = if (text.items.len > 80 and round % 3 != 0) rnd.uintLessThan(usize, text.items.len - 40) else null;
+        const period = 1 + rnd.uintLessThan(usize, 3);
+        for (0..n) |k| {
+            const t = if (from) |f| text.items[f + k] else if (round % 6 == 0 and text.items.len >= period) text.items[text.items.len - period] else rnd.uintLessThan(u32, 9);
+            try text.append(gpa, t);
+        }
+        if (text.items.len < 16) continue;
+        const cut = text.items.len - 5;
+        const got = try s.past(text.items[0..cut], text.items[cut..], 5);
+        try std.testing.expectEqual(cut, s.indexed);
+        // the definition: every end before the last, the latest of the longest
+        const joined: Joined = .{ .a = text.items, .b = &.{} };
+        var best: usize = 0;
+        var end: usize = 0;
+        for (1..text.items.len) |e| {
+            const m = joined.match(e, 64);
+            if (m >= best) {
+                best = m;
+                end = e;
+            }
+        }
+        if (best < 3) {
+            try std.testing.expectEqual(@as(u32, 0), got.match);
+            continue;
+        }
+        found += 1;
+        inside += @intFromBool(end > cut);
+        try std.testing.expectEqual(best, got.match);
+        try std.testing.expectEqualSlices(u32, text.items[end..@min(text.items.len, end + 5)], got.tokens);
+        // propose over the same text finds the same source, and its counters are its own
+        var whole = try SuffixLookup.init(gpa, .{ .min_match = 4 });
+        defer whole.deinit();
+        const same = try whole.propose(text.items, 5);
+        if (best >= 4) try std.testing.expectEqualSlices(u32, same, got.tokens);
+    }
+    try std.testing.expect(found > 300 and inside > 10);
+    try std.testing.expectEqual(@as(i64, 0), s.proposals);
 }

@@ -204,6 +204,13 @@ const Host = struct {
             try h.cfg.setCopyMatch(v);
             std.log.info("lanes: TF_LANES_COPY_MATCH={s}: the matching tokens a copy window needs", .{v});
         }
+        // TF_LANES_COPY_TAIL=N (0 to 5) or a list as COPY_MATCH's: copied rows behind a round's five drafts, for requests
+        // whose copies are off; never what a round commits
+        if (getenv("TF_LANES_COPY_TAIL")) |v| {
+            if (!try h.cfg.setCopyTail(v)) {
+                std.log.warn("lanes: TF_LANES_COPY_TAIL needs a head of five drafts with their chances: off", .{});
+            } else std.log.info("lanes: TF_LANES_COPY_TAIL={s}: copied rows behind five drafts that go on with an earlier text", .{v});
+        }
         h.clock = .{ .io = io };
         h.core = lanes.Engine.init(h.gpa, &h.cfg, h.backend(), h.clock.clock());
         errdefer h.core.deinit();

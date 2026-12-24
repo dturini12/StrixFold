@@ -54,6 +54,10 @@ pub const Fake = struct {
     // with error.KeptStateLost (a cut-in whose state went at its placement; a family refuses it before any frame)
     slice_chunks: usize = 0, // prefill_slice reads this many chunks a call short of a whole pass (0: all)
     uneven_chances: bool = false, // the head gives its drafts' chances, uneven by position (false: it has none)
+    wrong_every: u64 = 0, // the head's drafts are wrong at multiples of this position only (0: one in five)
+    cycle_noise: bool = false, // a sampled stream leaves the cycle at some positions, by its key; its head drafts on along it
+    chance: ?*const fn (ctx: *anyopaque, s: *Stream, out: []f64) void = null, // the head's chances, a test's own
+    chance_ctx: ?*anyopaque = null,
     capture_rounds: bool = false, // every round captures a graph
     fail_round: std.atomic.Value(bool) = .init(false), // set (any thread): the next round fails with error.RoundFailed
 
@@ -71,7 +75,7 @@ pub const Fake = struct {
     }
 
     pub fn backend(x: *Fake) be.Backend {
-        return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .prefill_slice = prefillSlice, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .probabilities = probabilities, .captured = captured, .release = release } };
+        return .{ .ptr = x, .vtable = &.{ .prefill = prefill, .prefill_slice = prefillSlice, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .probabilities = probabilities, .held = held, .captured = captured, .release = release } };
     }
 
     fn self(ptr: *anyopaque) *Fake {
@@ -101,7 +105,10 @@ pub const Fake = struct {
                 const answer = [_]u32{ 40, 41, 42, 96 };
                 return answer[@min(after, 3)];
             }
-            if (reply.len >= start) return x.pattern[(reply.len - start) % x.pattern.len];
+            if (reply.len >= start) {
+                if (x.cycle_noise) if (sampling) |s| if (keyBits(s.seed, position, 0) % 23 == 0) return @intCast(60 + keyBits(s.seed, position, 1) % 4);
+                return x.pattern[(reply.len - start) % x.pattern.len];
+            }
         };
         return next(history, sampling, position);
     }
@@ -259,15 +266,27 @@ pub const Fake = struct {
             try guess.append(x.gpa, pending);
             for (0..r.depth) |j| {
                 const at = r.position + j;
-                var t = x.targetNext(guess.items, r.stream.sampling, at);
-                if ((at *% 2654435761 + j) % 5 == 0) t = (t + 1) % vocab; // a wrong guess now and then
+                var t = x.targetNext(guess.items, if (x.cycle_noise) null else r.stream.sampling, at);
+                const wrong = if (x.wrong_every > 0) at % x.wrong_every == 0 else (at *% 2654435761 + j) % 5 == 0;
+                if (wrong) t = (t + 1) % vocab; // a wrong guess now and then
                 try l.held.append(x.gpa, t);
                 try guess.append(x.gpa, t);
             }
         }
     }
 
+    fn held(ptr: *anyopaque, s: *Stream, out: []u32) anyerror!bool {
+        const l = self(ptr).lane(s);
+        if (out.len > l.held.items.len) return false;
+        @memcpy(out, l.held.items[0..out.len]);
+        return true;
+    }
+
     fn probabilities(ptr: *anyopaque, s: *Stream, out: []f64) anyerror!bool {
+        if (self(ptr).chance) |f| {
+            f(self(ptr).chance_ctx.?, s, out);
+            return true;
+        }
         if (!self(ptr).uneven_chances) return false;
         var run: f64 = if (s.cache_len % 5 < 2) 0.35 else 0.98; // poor and good stretches
         for (out) |*o| {

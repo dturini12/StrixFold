@@ -163,6 +163,7 @@ pub const Spec = struct {
     drafts: bool = true,
     proposer: ?Proposer = null,
     enter_match: ?i64 = null, // the matching tokens its copies need (null: the round loop's Config.enter_match)
+    copy_tail: u32 = 0, // copied rows behind its five drafts at most (copy_tail.zig; Config.copyTailOf)
     stop_check: ?StopCheck = null,
     cancel_check: ?CancelCheck = null,
     think_budget: u32 = 0,
@@ -178,6 +179,15 @@ pub const Spec = struct {
     structure: ?Structure = null, // the grammar every reply token keeps to (a backend's draws enforce it)
 };
 
+/// What a request's copied tails did (copy_tail.zig).
+pub const Tails = struct {
+    found: u64 = 0, // rounds whose five drafts went on with an earlier text
+    rounds: u64 = 0, // of those, rounds that verified a tail
+    rows: u64 = 0, // the tails' rows
+    reached: u64 = 0, // tails whose five drafts all landed
+    kept: u64 = 0, // rows that landed
+};
+
 pub const Stream = struct {
     id: []const u8,
     prompt_len: usize,
@@ -187,6 +197,8 @@ pub const Stream = struct {
     drafts: bool,
     proposer: ?Proposer,
     enter_match: ?i64 = null,
+    copy_tail: u32 = 0,
+    tails: Tails = .{},
     stop_check: ?StopCheck,
     cancel_check: ?CancelCheck,
     think_budget: u32,
@@ -249,6 +261,7 @@ pub const Stream = struct {
             .drafts = spec.drafts,
             .proposer = if (spec.drafts) spec.proposer else null,
             .enter_match = spec.enter_match,
+            .copy_tail = spec.copy_tail,
             .stop_check = spec.stop_check,
             .cancel_check = spec.cancel_check,
             .think_budget = spec.think_budget,

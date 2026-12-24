@@ -12,7 +12,7 @@ pub const Window = struct {
     stream: *Stream,
     pending: u32,
     held: u32, // rows after the pending one taken from the drafts the backend holds for the stream
-    tokens: []const u32, // drafts known on the host (forced, copied, tree); empty when held > 0
+    tokens: []const u32, // drafts known on the host, behind the held ones (forced, copied, tree, grafts, a copied tail)
     parents: ?[]const i32, // each row's parent row (row 0: -1) for a tree; null for a chain
     positions: []const u64, // the absolute position each row's draw is keyed at
     early: bool = false, // also draft each row's first head draft behind the verify (speculate_early)
@@ -67,6 +67,8 @@ pub const Backend = struct {
         unspeculate: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!void = null,
         /// Each held draft's chance of landing, for heads that give them; false when it has none.
         probabilities: ?*const fn (ptr: *anyopaque, s: *Stream, out: []f64) anyerror!bool = null,
+        /// The stream's held drafts as host tokens, for a copied tail behind them; false when they are not on the host.
+        held: ?*const fn (ptr: *anyopaque, s: *Stream, out: []u32) anyerror!bool = null,
         /// A tree head's held drafts as host tokens and parents (gpa-owned), read where Python reads them.
         tree: ?*const fn (ptr: *anyopaque, s: *Stream, gpa: std.mem.Allocator) anyerror!?Held = null,
         /// The head's best tokens and probabilities at each level it drafted for the stream (waits for the drafts).

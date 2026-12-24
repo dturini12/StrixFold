@@ -2,6 +2,7 @@
 const std = @import("std");
 const accept = @import("accept.zig");
 const alloc = @import("allocate.zig");
+const copy_tail = @import("copy_tail.zig");
 const be = @import("backend.zig");
 const depth = @import("depth.zig");
 const fill = @import("fill.zig");
@@ -27,6 +28,7 @@ pub const Plan = struct {
     branch_from: u32 = 0, // the first row of suffix-match branches (0: none; lanes/fill.zig)
     tried: bool = false, // the planner read the head's chain back to graft branches
     lanes: ?*const shape.Shape = null, // the held drafts' tree shape (each lane's depth and rank)
+    tail: u32 = 0, // `tokens` are a copied tail behind the held drafts: the tokens the two matched (0: no tail)
 
     pub fn count(p: Plan) usize {
         return p.held + p.tokens.len;
@@ -75,11 +77,35 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?[]const u32) !Plan {
                 }
             }
             if (p.count() > 0) p.kind = .head;
+            if (s.copy_tail > 0) try copiedTail(e, s, &p);
         }
     }
     if (e.cfg.fill_lanes > 0 and s.drafts and p.kind != .forced and (p.parents == null or p.lanes != null)) try fillLanes(e, s, &p);
     try trail.event(e, &.{ f("ev", trail.str("plan")), f("stream", trail.str(s.id)), f("kind", trail.str(@tagName(p.kind))), f("n", trail.int(p.count())), f("tree", .{ .bool = p.parents != null }) });
     return p;
+}
+
+/// A copied tail behind the head's full block: where its five drafts go on with an earlier text (least_match tokens, the
+/// five included), the tokens that followed there, within the reply's room and not past an end-of-sequence token.
+/// `allocate` keeps the rows worth their time.
+fn copiedTail(e: *Engine, s: *Stream, p: *Plan) !void {
+    if (p.held != copy_tail.after or p.tokens.len > 0 or p.parents != null or p.lanes != null or !e.cfg.node_probabilities) return;
+    const read = e.backend.vtable.held orelse return;
+    const from = s.proposer orelse return;
+    const room = @min(@as(i64, s.copy_tail), s.draftRoom() - 1 - copy_tail.after);
+    if (room <= 0) return;
+    var five: [copy_tail.after]u32 = undefined;
+    if (!try read(e.backend.ptr, s, &five)) return;
+    for (five) |t| if (s.isEos(t)) return;
+    // (out of memory in the lookup's index: no tail, as copyProposal)
+    const got = from.past(s.context.items, &five, @intCast(room)) catch return;
+    if (got.match < copy_tail.least_match or got.tokens.len == 0) return;
+    const n = for (got.tokens, 1..) |t, k| {
+        if (s.isEos(t)) break k;
+    } else got.tokens.len;
+    p.tokens = try e.arena.allocator().dupe(u32, got.tokens[0..n]);
+    p.tail = got.match;
+    s.tails.found += 1;
 }
 
 /// Suffix-match branches grafted onto the planned drafts, up to cfg.fill_lanes rows.
@@ -160,7 +186,7 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
     const a = e.arena.allocator();
     const fixed = try a.alloc(u32, plans.len);
     const probs = try a.alloc([]const f64, plans.len);
-    for (plans, fixed, probs) |p, *fx, *pr| {
+    for (plans, fixed, probs) |*p, *fx, *pr| {
         const n = p.count();
         if (p.kind == .forced or n == 0) {
             fx.* = 1 + @as(u32, @intCast(if (p.kind == .forced) n else 0));
@@ -168,6 +194,19 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
         } else if (p.kind == .copy) {
             fx.* = 1;
             pr.* = try alloc.chainProbabilities(a, &.{e.cfg.copy_rate}, n);
+        } else if (p.tail > 0) {
+            // the tail's rows from least_chance on. One stream: the walk sizes the five drafts, and all five bring the tail;
+            // several: its rows compete with the other streams', none likelier than the fifth draft before it
+            fx.* = 1;
+            const five = try nodeChances(e, p.stream, p.held);
+            const chances = try a.alloc(f64, n);
+            @memcpy(chances[0..p.held], five);
+            const last = five[p.held - 1];
+            const rows = copy_tail.rows(p.tail, last, chances[p.held..]);
+            for (chances[p.held..][0..rows]) |*c| c.* = @min(last, c.*);
+            p.tokens = p.tokens[0..rows];
+            if (rows == 0) p.tail = 0;
+            pr.* = chances[0 .. p.held + if (plans.len > 1) rows else 0];
         } else {
             fx.* = 1;
             pr.* = try nodeChances(e, p.stream, n);
@@ -176,19 +215,24 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
     const long_run = if (e.cfg.rate_blend) e.rule.longRun(plans.len) else null;
     const counts = try alloc.allocatePriced(a, fixed, probs, &e.cfg.shared_costs, e.rule.overheadMs(plans.len), @max(plans.len, e.cfg.batch_rows), long_run);
     for (plans, probs, counts) |*p, chances, c| {
-        if (p.kind == .head) p.stream.granted = c;
+        if (p.kind == .head) p.stream.granted = if (p.tail > 0) @min(c, p.held) else c;
         if (chances.len == 0 or c == chances.len) continue;
         if (c == 0) {
             p.kind = .none;
             p.held = 0;
             p.tokens = &.{};
             p.parents = null;
+            p.tail = 0;
         } else if (p.parents) |parents| {
             const tree = try accept.sanitizeTree(a, p.tokens, parents, c);
             p.tokens = tree.tokens;
             p.parents = tree.parents;
         } else if (p.held > 0) {
-            p.held = c;
+            // held drafts, then a tail
+            const kept = @min(c, p.held);
+            p.tokens = p.tokens[0..@min(c - kept, p.tokens.len)];
+            p.held = kept;
+            if (p.tokens.len == 0) p.tail = 0;
         } else p.tokens = p.tokens[0..c];
     }
     const rows = try a.alloc(Value, plans.len);

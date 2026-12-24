@@ -13,6 +13,7 @@ pub const gpu_rule = @import("gpu_rule.zig");
 pub const gpu_full = @import("gpu_full.zig");
 pub const depth = @import("depth.zig");
 pub const config = @import("config.zig");
+pub const copy_tail = @import("copy_tail.zig");
 pub const stream = @import("stream.zig");
 pub const image_key = @import("image_key.zig");
 pub const backend = @import("backend.zig");
@@ -33,5 +34,6 @@ pub const SuffixLookup = proposer.SuffixLookup;
 test {
     std.testing.refAllDecls(@This());
     _ = @import("engine_test.zig");
+    _ = @import("copy_tail_test.zig");
     _ = @import("gpu_full_test.zig");
 }
