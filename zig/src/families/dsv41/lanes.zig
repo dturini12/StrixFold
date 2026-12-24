@@ -2268,11 +2268,17 @@ fn noteColl(m: *Model, step: u64, rank: u32, at: []const u8) void {
     if (coll_mod.Timer.line(m.coll.timer, &buf, step, rank, at)) |s| std.log.info("{s}", .{s});
 }
 
+/// A logit's sigmoid; 0 for a NaN, so that draft and its stream's later ones are the last the allocation takes. A NaN
+/// chance would be picked over another stream's finite ones, and every expected token count after it would be NaN.
+fn landing(logit: f64) f64 {
+    return if (std.math.isNan(logit)) 0 else 1.0 / (1.0 + exp(-logit));
+}
+
 /// Prefix survivals: out[j] = the product of sigmoid(conf[i]) for i <= j, in float64 (libm's exp, as chooseK).
 pub fn survivals(conf: []const f32, out: []f64) void {
     var surv: f64 = 1.0;
     for (out, conf[0..out.len]) |*o, cf| {
-        surv *= 1.0 / (1.0 + exp(-@as(f64, cf)));
+        surv *= landing(cf);
         o.* = surv;
     }
 }
@@ -2306,7 +2312,7 @@ const MarginChance = struct {
 fn marginSurvivals(conf: []const f32, margins: []const f32, hot: bool, out: []f64) void {
     var surv: f64 = 1.0;
     for (out, conf[0..out.len], margins[0..out.len], 0..) |*o, cf, mg, j| {
-        surv *= 1.0 / (1.0 + exp(-MarginChance.table.logit(cf, mg, j, hot)));
+        surv *= landing(MarginChance.table.logit(cf, mg, j, hot));
         o.* = surv;
     }
 }
@@ -2946,6 +2952,70 @@ test "TF_DS_DRAFT_MARGIN: a landing chance is the stated formula; no finite marg
     for ([_]f32{ nan, -2 }) |x| {
         marginSurvivals(conf[0..2], &.{ 1.0, x }, true, b[0..2]);
         try std.testing.expectApproxEqAbs(b[0] / (1.0 + @exp(@as(f64, 0.3))), b[1], 1e-6);
+    }
+}
+
+test "a NaN confidence drafts nothing from its place on and leaves the other streams' drafts alone; any other, the plain formula's bits" {
+    const gpa = std.testing.allocator;
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    var costs: lanes.table.Table = .{};
+    defer costs.deinit(gpa);
+    for (1..17) |rows| try costs.put(gpa, @intCast(rows), 28.0 + 5.0 * @as(f64, @floatFromInt(rows)));
+    // two streams of four drafts; the first's third confidence, then its first, is a NaN
+    const good = [_]f32{ 3, 2.5, 2, 1.5 };
+    for ([_]usize{ 2, 0 }) |at| for ([_]f32{ nan, 1.0 }) |margin| {
+        var bad = good;
+        bad[at] = nan;
+        var a: [4]f64 = undefined;
+        var b: [4]f64 = undefined;
+        marginSurvivals(&bad, &@as([4]f32, @splat(margin)), true, &a);
+        marginSurvivals(&good, &@as([4]f32, @splat(margin)), true, &b);
+        try std.testing.expectEqualSlices(f64, b[0..at], a[0..at]);
+        for (a[at..]) |p| try std.testing.expectEqual(@as(f64, 0), p);
+        for ([_]?f64{ null, 0.05 }) |rate| {
+            const got = try lanes.allocate.allocatePriced(gpa, &.{ 1, 1 }, &.{ &a, &b }, &costs, 1.0, 16, rate);
+            defer gpa.free(got);
+            const want = try lanes.allocate.allocatePriced(gpa, &.{ 1, 1 }, &.{ a[0..at], &b }, &costs, 1.0, 16, rate);
+            defer gpa.free(want);
+            try std.testing.expectEqualSlices(u32, want, got);
+            try std.testing.expect(got[0] <= at and got[1] > 0);
+        }
+    };
+    // without a NaN confidence: the bits of the formula as it was, so the allocation's decisions too
+    var prng: std.Random.DefaultPrng = .init(11);
+    const rnd = prng.random();
+    for (0..20000) |_| {
+        var conf: [5]f32 = undefined;
+        var margins: [5]f32 = undefined;
+        for (&conf, &margins) |*c, *m| {
+            c.* = switch (rnd.uintLessThan(u32, 16)) {
+                0 => inf,
+                1 => -inf,
+                2 => 2000 * (rnd.float(f32) - 0.5),
+                else => 30 * (rnd.float(f32) - 0.5),
+            };
+            m.* = switch (rnd.uintLessThan(u32, 8)) {
+                0 => nan,
+                1 => inf,
+                2 => -rnd.float(f32),
+                else => 8 * rnd.float(f32),
+            };
+        }
+        const hot = rnd.boolean();
+        var got: [5]f64 = undefined;
+        var surv: f64 = 1.0;
+        marginSurvivals(&conf, &margins, hot, &got);
+        for (conf, margins, got, 0..) |c, m, g, j| {
+            surv *= 1.0 / (1.0 + exp(-MarginChance.table.logit(c, m, j, hot)));
+            try std.testing.expectEqual(@as(u64, @bitCast(surv)), @as(u64, @bitCast(g)));
+        }
+        surv = 1.0;
+        survivals(&conf, &got);
+        for (conf, got) |c, g| {
+            surv *= 1.0 / (1.0 + exp(-@as(f64, c)));
+            try std.testing.expectEqual(@as(u64, @bitCast(surv)), @as(u64, @bitCast(g)));
+        }
     }
 }
 
