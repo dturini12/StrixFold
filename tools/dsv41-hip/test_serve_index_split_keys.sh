@@ -54,6 +54,12 @@ for rank in 0 1; do
       check "INDEX_SPLIT_KEYS=$v with ROUND_INDEX_ROWS='$r' refused (rank $rank)" 1 "INDEX_SPLIT_KEYS=$v needs ROUND_INDEX_ROWS=1" $rank ROUND_INDEX_ROWS=$r INDEX_SPLIT_KEYS=$v
     done
   done
+  for v in 1 check; do
+    for k in INDEX_DEC INDEX_TILE_SELECT; do
+      check "INDEX_SPLIT_KEYS=$v with $k=1 (rank $rank)" 0 "TF_DS_INDEX_SPLIT_KEYS=$v" $rank ROUND_INDEX_ROWS=1 INDEX_SPLIT_KEYS=$v $k=1
+      check "INDEX_SPLIT_KEYS=$v with $k=check refused (rank $rank)" 1 "INDEX_SPLIT_KEYS=$v does not run beside" $rank ROUND_INDEX_ROWS=1 INDEX_SPLIT_KEYS=$v $k=check
+    done
+  done
   for v in 2 on Check; do
     check "INDEX_SPLIT_KEYS=$v refused (rank $rank)" 1 "INDEX_SPLIT_KEYS must be 0, 1, or check, not $v" $rank ROUND_INDEX_ROWS=1 INDEX_SPLIT_KEYS=$v
   done

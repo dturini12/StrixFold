@@ -144,6 +144,9 @@ serve_load() {
   fi
   INDEX_TILE_SELECT=${INDEX_TILE_SELECT:-0}
   case "$INDEX_TILE_SELECT" in 0|1|check) ;; *) die "INDEX_TILE_SELECT must be 0, 1, or check, not $INDEX_TILE_SELECT";; esac
+  if [ "$INDEX_SPLIT_KEYS" != 0 ] && { [ "$INDEX_DEC" = check ] || [ "$INDEX_TILE_SELECT" = check ]; }; then
+    die "INDEX_SPLIT_KEYS=$INDEX_SPLIT_KEYS does not run beside INDEX_DEC=check or INDEX_TILE_SELECT=check: run those with INDEX_SPLIT_KEYS=0"
+  fi
   ROUND_ENGRAM_ROWS=${ROUND_ENGRAM_ROWS:-}
   case "$ROUND_ENGRAM_ROWS" in ""|0|1|check) ;; *) die "ROUND_ENGRAM_ROWS must be empty, 0, 1, or check, not $ROUND_ENGRAM_ROWS";; esac
   PREFILL_INDEX_ROWS=${PREFILL_INDEX_ROWS:-}
