@@ -85,7 +85,6 @@ serve_load() {
   KEEP_DRAFTS=${KEEP_DRAFTS:-0} RATE_BLEND=${RATE_BLEND:-0} COPY_MATCH=${COPY_MATCH:-8} COPY_TAIL=${COPY_TAIL:-0}
   DRAFT_PREFETCH=${DRAFT_PREFETCH:-0} DRAFT_CLOCK=${DRAFT_CLOCK:-0} DRAFT_MARGIN=${DRAFT_MARGIN:-0}
   DRAFT_VOCAB=${DRAFT_VOCAB:-0} DRAFT_VOCAB_FILE=${DRAFT_VOCAB_FILE:-}
-  [ -n "$DRAFT_VOCAB_FILE" ] && eval "DRAFT_VOCAB_FILE=\"$DRAFT_VOCAB_FILE\""
   DONE_TIMES=${DONE_TIMES:-0}
   SCHEMA_PROMPT=${SCHEMA_PROMPT:-0}
   L2_PREFETCH=${L2_PREFETCH:-0} LOOP_GUARD=${LOOP_GUARD:-1} DRAFT_TEMPERATURE=${DRAFT_TEMPERATURE:-0} LOG_TIME=${LOG_TIME:-0} HIPBLASLT=${HIPBLASLT:-0} ATTN_SIDE=${ATTN_SIDE:-1}
@@ -156,6 +155,10 @@ serve_load() {
   [ "$vocab_on" = 1 ] || DRAFT_VOCAB=0
   if [ "$DRAFT_VOCAB" != 0 ]; then
     [ -n "$DRAFT_VOCAB_FILE" ] || die "DRAFT_VOCAB=$DRAFT_VOCAB needs DRAFT_VOCAB_FILE (the token ids by frequency)"
+    eval "DRAFT_VOCAB_FILE=\"$DRAFT_VOCAB_FILE\""
+    # (the rank opens it from its run directory)
+    [[ $DRAFT_VOCAB_FILE = /* ]] || die "DRAFT_VOCAB_FILE must be an absolute path, not $DRAFT_VOCAB_FILE"
+    [ "${COLL_BULK:-}" != rdma_dmabuf ] || die "DRAFT_VOCAB=$DRAFT_VOCAB does not run with COLL_BULK=rdma_dmabuf (its load gathers into a buffer that transport has not registered)"
     [ -f "$DRAFT_VOCAB_FILE" ] || die "rank $RANK: missing DRAFT_VOCAB_FILE $DRAFT_VOCAB_FILE"
     [ "$DRAFT_HEAD_ROWS" != check ] || die "DRAFT_VOCAB=$DRAFT_VOCAB leaves DRAFT_HEAD_ROWS=check nothing to compare"
     [ "$DRAFTS" = 1 ] && [ "$WORLD" = 2 ] || die "DRAFT_VOCAB=$DRAFT_VOCAB needs DRAFTS=1 and WORLD=2"
