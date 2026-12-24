@@ -712,7 +712,7 @@ pub fn main(init: std.process.Init) !u8 {
         ops = try dsv41.hip_load.ops(kit, caps.wall_clock_hz);
         ex = try dsv41.hip_load.exact(kit);
         pf = try dsv41.hip_load.exl3Prefill(kit);
-        lg = try dsv41.hip_load.exl3Linear(kit);
+        lg = try dsv41.hip_load.exl3Linear(kit, .off);
         exk = try dsv41.hip_load.exl3Experts(kit);
         try dsv41.hip_load.coverage(&w, &pf, &lg, &exk);
         aux = try dsv41.hip_load.aux(kit, aux_which);

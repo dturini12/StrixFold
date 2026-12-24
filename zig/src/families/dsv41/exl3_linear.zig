@@ -89,6 +89,25 @@ comptime {
 
 /// The cubin's kernels: glinear_kernel<K2, codebook, warps> by name, and rot_many_kernel.
 pub const Kernels = struct {
+    /// TF_DS_DENSE_KERNEL (HIP, rank-local, the same bits): which kernels a kit's dense linears of form_k2 launch. off:
+    /// exl3.glinear and exl3.glinear_pair; r: their copies that fit under 240 VGPRs (exl3.glinear_r, exl3.glinear_pair_r);
+    /// rp: those with the 16-bit decode products too (_rp). Settled at open for every launch of the process.
+    pub const Form = enum {
+        off,
+        r,
+        rp,
+
+        pub fn parse(value: ?[]const u8) error{BadSetting}!Form {
+            const v = value orelse return .off;
+            if (v.len == 0 or std.mem.eql(u8, v, "0")) return .off;
+            if (std.mem.eql(u8, v, "r")) return .r;
+            if (std.mem.eql(u8, v, "rp")) return .rp;
+            return error.BadSetting;
+        }
+    };
+    /// The K2 with forms: every dense linear of the served checkpoint but the indexer's one-block wk (K2 16).
+    pub const form_k2 = [_]usize{ 8, 10, 12 };
+
     module: gpu.Module,
     rot_many: gpu.Function,
     glinear: [17][3][2]?gpu.Function = @splat(@splat(@splat(null))),
@@ -291,6 +310,13 @@ pub fn zFloats(layers: []const weights.Linear, m: usize) usize {
         if (p.sk > 1) n += p.sk * m * l.n;
     }
     return n;
+}
+
+test "TF_DS_DENSE_KERNEL: unset, empty and 0 off, r, rp, anything else refused" {
+    for ([_]?[]const u8{ null, "", "0" }) |v| try std.testing.expectEqual(Kernels.Form.off, try Kernels.Form.parse(v));
+    try std.testing.expectEqual(Kernels.Form.r, try Kernels.Form.parse("r"));
+    try std.testing.expectEqual(Kernels.Form.rp, try Kernels.Form.parse("rp"));
+    for ([_][]const u8{ "1", "off", "RP", "rp ", "p", "check" }) |v| try std.testing.expectError(error.BadSetting, Kernels.Form.parse(v));
 }
 
 test "plans as linear.py makes them" {
