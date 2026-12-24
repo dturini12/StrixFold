@@ -26,6 +26,7 @@ const coll = @import("coll.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const markov_tokens = @import("markov_tokens.zig");
+const short_vocab = @import("short_vocab.zig");
 const draft2d = @import("draft2d.zig");
 const round = @import("round.zig");
 const index_rows = @import("prefill_index_rows.zig");
@@ -243,14 +244,14 @@ const MarkovGather = struct {
 /// A drafting stream's sampling key (tri_aux.MarkovKey); a pass given keys draws with aux.markov_race.
 pub const SampleKey = tri_aux.MarkovKey;
 
-/// The drafter pass's CUDA graphs (BatchDraftGraph), one a (streams, steps, race), which fix its head's
+/// The drafter pass's CUDA graphs (BatchDraftGraph), one a (streams, steps, race, short list), which fix its head's
 /// rows too: every pointer it reads is fixed and every per-pass value (ids, positions, slots, the pick lists, the
 /// keys) is uploaded ahead of the replay.
 pub const PassGraphs = struct {
     gpa: std.mem.Allocator,
     map: std.AutoHashMapUnmanaged(Key, gpu.graph.Exec) = .empty,
 
-    pub const Key = struct { streams: u32, steps: u32, race: bool = false };
+    pub const Key = struct { streams: u32, steps: u32, race: bool = false, short: bool = false };
 
     pub fn init(gpa: std.mem.Allocator) PassGraphs {
         return .{ .gpa = gpa };
@@ -268,7 +269,7 @@ pub const PassGraphs = struct {
     }
 
     fn run(g: *PassGraphs, dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, N: usize, steps: usize, race: bool) !void {
-        const key: Key = .{ .streams = @intCast(N), .steps = @intCast(steps), .race = race };
+        const key: Key = .{ .streams = @intCast(N), .steps = @intCast(steps), .race = race, .short = dr.on_list };
         if (g.map.getPtr(key)) |x| return x.launchOn(e.s);
         try gpu.graph.beginCapture(e.s, .thread_local);
         dr.body(e, ch, pool, N, steps, race, null) catch |err| {
@@ -371,6 +372,8 @@ pub const Drafter = struct {
     head_checked: u64 = 0, // check: the trimmed passes compared so far
     margin: ?tri_markov.RaceMargin = null, // TF_DS_DRAFT_MARGIN: every pass races, and keeps each draft's margin
     clock: ?Clock = null, // TF_DS_DRAFT_CLOCK: the passes' GPU time by phase
+    short: ?*short_vocab.Short = null, // TF_DS_DRAFT_VOCAB: the head and the Markov loop on a list of tokens
+    on_list: bool = false, // whether this pass takes it (Model.pass sets it: rank 0's choice)
     // the pass's graphs (BatchDraftGraph: one a streams and steps; null: eager)
     graphs: ?*PassGraphs = null,
     // the last pass on the host: each stream's drafts and confidences (`steps` of them)
@@ -406,6 +409,8 @@ pub const Drafter = struct {
         dr.race_parts = null;
         dr.margin = null;
         dr.clock = null;
+        dr.short = null;
+        dr.on_list = false;
         dr.pf = null;
         dr.head_mode = .off;
         dr.head_checked = 0;
@@ -649,7 +654,7 @@ pub const Drafter = struct {
     /// The prefetch under stage j's MoE gather: the next stage's attention mix and input linears, after the last the head.
     fn warmNext(dr: *Drafter, e: *const Engine, j: usize) !void {
         const rd = dr.pf orelse return;
-        if (j + 1 == dr.ds.blocks.len) return rd.prefetch(e, &.{round.linearBytes(e.w.head)}, round.prefetch_budget, true);
+        if (j + 1 == dr.ds.blocks.len) return rd.prefetch(e, &.{if (dr.on_list) dr.short.?.first() else round.linearBytes(e.w.head)}, round.prefetch_budget, true);
         const nx = dr.ds.blocks[j + 1];
         try rd.prefetch(e, &.{ .{ nx.hc_attn[0], round.hcFnBytes(e.c) }, round.linearBytes(nx.wq_a), round.linearBytes(nx.wkv), round.linearBytes(nx.wq_b) }, round.prefetch_budget, true);
     }
@@ -732,7 +737,14 @@ pub const Drafter = struct {
             if (k.len != N) return error.BadDraftPass;
             break :blk dr.races(e);
         } else false;
+        if (dr.on_list and (dr.short == null or probe != null or dr.head_mode == .check)) return error.BadDraftPass;
         if (race) try prompt.upload(e, dr.keys, keys.?.ptr, N * @sizeOf(SampleKey));
+        if (dr.on_list) {
+            // its steps always race: without the streams' keys, for the best score
+            const best: [max_streams]SampleKey = @splat(.{});
+            if (!race) try prompt.upload(e, dr.keys, &best, N * @sizeOf(SampleKey));
+            try dr.short.?.load(e);
+        }
         // _body's index rows: ids [token, noise ...], positions q0 + j, window positions q0 - 1, ring bases
         var hv: [6 * max_rows]i64 = @splat(0);
         var hb: [max_rows * pick_pad]i64 = @splat(-1);
@@ -859,7 +871,7 @@ pub const Drafter = struct {
         if (block == n or check) {
             try tri_basic.collapse(t, h, pre, dr.xc, R, d);
             try tri_basic.rmsnorm(t, dr.xc, d, dr.ds.norm, dr.xn, d, c.eps, R, d);
-            try prompt.grouped(e, ch, R, &.{e.w.head}, &.{dr.xn}, &.{d}, &.{dr.local}, &.{e.w.head.n}, &.{.f32});
+            if (dr.on_list) try dr.short.?.head(t, dr.xn, R) else try prompt.grouped(e, ch, R, &.{e.w.head}, &.{dr.xn}, &.{d}, &.{dr.local}, &.{e.w.head.n}, &.{.f32});
         }
         const at: usize = if (check) R else 0; // the first row of the head the steps and the confidences read
         const xc = dr.xc + at * d * 2;
@@ -874,7 +886,7 @@ pub const Drafter = struct {
                 try e.ops.copyRows(e.s, xn, n * d * 2, xc, block * d * 2, block * d * 2, N);
             }
             try tri_basic.rmsnorm(t, xc, d, dr.ds.norm, xn, d, c.eps, N * block, d);
-            try prompt.grouped(e, ch, N * block, &.{e.w.head}, &.{xn}, &.{d}, &.{local}, &.{e.w.head.n}, &.{.f32});
+            if (dr.on_list) try dr.short.?.head(t, xn, N * block) else try prompt.grouped(e, ch, N * block, &.{e.w.head}, &.{xn}, &.{d}, &.{local}, &.{e.w.head.n}, &.{.f32});
         }
         try Clock.mark(dr.clock, e, .head);
         try Probe.check(probe, .local, S, dr.local);
@@ -887,7 +899,10 @@ pub const Drafter = struct {
             try e.ops.copyRows(e.s, dr.out, N * ts * 8, dr.wholeOut(), N * ts * 8, N * ts * 8, 1);
             try dr.mk.steps(t, dr.local, dr.wholeOut(), ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run }, rc);
         }
-        try dr.mk.steps(t, local, dr.out, ts, N, block, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run }, rc);
+        const gather_bests: tri_markov.Gather = .{ .ctx = &g, .run = MarkovGather.run };
+        if (dr.on_list) {
+            try dr.short.?.steps(t, &dr.mk, dr.keys, dr.msc.send, dr.out, ts, N, block, steps, gather_bests, if (race) dr.margin else null);
+        } else try dr.mk.steps(t, local, dr.out, ts, N, block, steps, dr.msc, gather_bests, rc);
         try Clock.mark(dr.clock, e, .markov);
         try Probe.check(probe, .markov, S, dr.out);
         if (check) try dr.confidences(e, ch, dr.xc, n, dr.wholeOut(), dr.wholeConf(), N, steps);

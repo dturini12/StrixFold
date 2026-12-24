@@ -315,6 +315,18 @@
    ]
   },
   {
+   "source": "aux_short.hip",
+   "owner": "the drafter's head and Markov step on a list of tokens",
+   "kit": "dsv41",
+   "kernels": [
+    {"id": "aux.short_copy", "symbol": "tf_ds_aux_short_copy", "block": [256, 1, 1], "numerics": "draft_int8"},
+    {"id": "aux.short_x", "symbol": "tf_ds_aux_short_x", "block": [96, 1, 1], "numerics": "draft_int8"},
+    {"id": "aux.short_head5", "symbol": "tf_ds_aux_short_head5", "block": [256, 1, 1], "numerics": "draft_int8"},
+    {"id": "aux.short_head10", "symbol": "tf_ds_aux_short_head10", "block": [256, 1, 1], "numerics": "draft_int8"},
+    {"id": "aux.short_race_part", "symbol": "tf_ds_aux_short_race_part", "block": [256, 1, 1], "numerics": "markov_race_fp32"}
+   ]
+  },
+  {
    "source": "aux_keysplit.hip",
    "owner": "the index selection split by keys",
    "kit": "dsv41",

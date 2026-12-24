@@ -49,6 +49,7 @@ pub const round2d = @import("round2d.zig");
 pub const draft2d = @import("draft2d.zig");
 pub const markov_tokens = @import("markov_tokens.zig");
 pub const draft = @import("draft.zig");
+pub const short_vocab = @import("short_vocab.zig");
 pub const scheduler_costs = @import("scheduler_costs.zig");
 pub const sampling = @import("sampling.zig");
 pub const model = @import("model.zig");

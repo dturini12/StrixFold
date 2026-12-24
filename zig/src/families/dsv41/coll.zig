@@ -437,6 +437,8 @@ pub const Identity = struct {
     /// whether this rank's drafter keeps race margins (draft.marginMode: the mode it runs, after a fallback). Not in
     /// `plan`, which names the prompt cache's disk namespace: a kept state does not depend on it.
     draft_margin: bool = false,
+    /// the hash of the drafter's list of tokens (short_vocab.Order), 0 without one. Outside `plan` for the same reason.
+    draft_vocab: u64 = 0,
 };
 
 /// Opens a rank's collectives over its links (handshake first): the transport a HIP build plugs in. Errors here are
