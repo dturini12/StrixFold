@@ -227,7 +227,7 @@ pub const TcpColl = struct {
         t.w.trace_part = @intCast(chunk);
         t.w.exchange(site_word, tx, rx) catch |e| {
             std.log.warn("collectives: rank {d} tcp_host exchange {d} failed after {d} ms ({s} layer {d}, {d} bytes, chunk {d} of {d}): {s} ({s})", .{
-                t.rank, t.w.seq, (wire.monotonicNs() -| t0) / std.time.ns_per_ms, @tagName(site.phase), site.layer, tx.len, chunk + 1, chunks, @errorName(e), std.mem.sliceTo(&t.w.why, 0),
+                t.rank, t.w.seq, (wire.monotonicNs() -| t0) / std.time.ns_per_ms, @tagName(site.phase), site.layer, tx.len, chunk + 1, chunks, @errorName(e), t.w.reason(),
             });
             return t.mapWire(e);
         };

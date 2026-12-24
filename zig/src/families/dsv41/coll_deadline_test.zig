@@ -110,7 +110,7 @@ const Raw = struct {
     }
 
     fn why(r: *const Raw) []const u8 {
-        return std.mem.sliceTo(&r.w.why, 0);
+        return r.w.reason();
     }
 };
 
