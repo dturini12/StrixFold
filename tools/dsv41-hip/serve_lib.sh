@@ -84,6 +84,8 @@ serve_load() {
   MARKOV_RACE_PARTS=${MARKOV_RACE_PARTS:-0}
   KEEP_DRAFTS=${KEEP_DRAFTS:-0} RATE_BLEND=${RATE_BLEND:-0} COPY_MATCH=${COPY_MATCH:-8}
   DRAFT_PREFETCH=${DRAFT_PREFETCH:-0} DRAFT_CLOCK=${DRAFT_CLOCK:-0} DRAFT_MARGIN=${DRAFT_MARGIN:-0}
+  DRAFT_VOCAB=${DRAFT_VOCAB:-0} DRAFT_VOCAB_FILE=${DRAFT_VOCAB_FILE:-}
+  [ -n "$DRAFT_VOCAB_FILE" ] && eval "DRAFT_VOCAB_FILE=\"$DRAFT_VOCAB_FILE\""
   DONE_TIMES=${DONE_TIMES:-0}
   SCHEMA_PROMPT=${SCHEMA_PROMPT:-0}
   L2_PREFETCH=${L2_PREFETCH:-0} LOOP_GUARD=${LOOP_GUARD:-1} DRAFT_TEMPERATURE=${DRAFT_TEMPERATURE:-0} LOG_TIME=${LOG_TIME:-0} HIPBLASLT=${HIPBLASLT:-0} ATTN_SIDE=${ATTN_SIDE:-1}
@@ -133,6 +135,22 @@ serve_load() {
   DRAFT_HEAD_ROWS=${DRAFT_HEAD_ROWS:-0}
   case "$DRAFT_HEAD_ROWS" in 0|1|check) ;; *) die "DRAFT_HEAD_ROWS must be 0, 1, or check, not $DRAFT_HEAD_ROWS";; esac
   [ "$DRAFT_HEAD_ROWS" != check ] || [ "$STREAMS" -le 8 ] || die "DRAFT_HEAD_ROWS=check takes at most 8 STREAMS, not $STREAMS"
+  local size_ok=1 vocab_on=0
+  if [[ $DRAFT_VOCAB =~ ^(0|[1-9][0-9]{3,4})(,(0|[1-9][0-9]{3,4})){0,15}$ ]]; then
+    for v in ${DRAFT_VOCAB//,/ }; do
+      [ "$v" = 0 ] && continue
+      vocab_on=1
+      { [ "$v" -ge 4096 ] && [ "$v" -le 65536 ] && [ $((v % 64)) = 0 ]; } || size_ok=0
+    done
+  else size_ok=0; fi
+  [ "$size_ok" = 1 ] || die "DRAFT_VOCAB must be 0 or a token count from 4096 to 65536 by 64s (or a comma list of up to 16 of these, for a speed test), not $DRAFT_VOCAB"
+  [ "$vocab_on" = 1 ] || DRAFT_VOCAB=0
+  if [ "$DRAFT_VOCAB" != 0 ]; then
+    [ -n "$DRAFT_VOCAB_FILE" ] || die "DRAFT_VOCAB=$DRAFT_VOCAB needs DRAFT_VOCAB_FILE (the token ids by frequency)"
+    [ -f "$DRAFT_VOCAB_FILE" ] || die "rank $RANK: missing DRAFT_VOCAB_FILE $DRAFT_VOCAB_FILE"
+    [ "$DRAFT_HEAD_ROWS" != check ] || die "DRAFT_VOCAB=$DRAFT_VOCAB leaves DRAFT_HEAD_ROWS=check nothing to compare"
+    [ "$DRAFTS" = 1 ] && [ "$WORLD" = 2 ] || die "DRAFT_VOCAB=$DRAFT_VOCAB needs DRAFTS=1 and WORLD=2"
+  fi
   DRAFT_CONF=${DRAFT_CONF:-0}
   case "$DRAFT_CONF" in 0|1|check) ;; *) die "DRAFT_CONF must be 0, 1, or check, not $DRAFT_CONF";; esac
   ROUND_INDEX_ROWS=${ROUND_INDEX_ROWS:-}
@@ -397,6 +415,9 @@ serve_env() {
   # the drafts' race margins in the draft depths, both ranks (rank 1's bests carry its runner-ups: the handshake
   # compares the mode, outside the plan, so the disk namespace stays); nothing at all when off
   if [ "$DRAFT_MARGIN" = 1 ]; then SERVE_ENV+=(TF_DS_DRAFT_MARGIN=1); fi
+  # the drafter's head on a list of tokens, both ranks (the handshake compares the list, outside the plan: the disk
+  # namespace stays); nothing at all when off
+  if [ "$DRAFT_VOCAB" != 0 ]; then SERVE_ENV+=(TF_DS_DRAFT_VOCAB="$DRAFT_VOCAB" TF_DS_DRAFT_VOCAB_FILE="$DRAFT_VOCAB_FILE"); fi
   # the drafter pass's weight prefetch, each rank its own (it writes nothing: not in the handshake); nothing when off
   if [ "$DRAFT_PREFETCH" != 0 ]; then SERVE_ENV+=(TF_DS_DRAFT_PREFETCH="$DRAFT_PREFETCH"); fi
   # a line a drafter pass with its GPU time by phase, each rank its own (a profile); nothing at all when off
