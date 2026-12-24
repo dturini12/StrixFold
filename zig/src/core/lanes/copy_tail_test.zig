@@ -267,3 +267,105 @@ test "a tail that holds the reply's end stops there, wherever the end falls" {
     }
     try std.testing.expect(with_end > 20);
 }
+
+/// Shared rounds of 40 ms, the first of each size 500 ms.
+const ColdClock = struct {
+    target: *fake.Fake,
+    before: usize = 0,
+    seen: [17]bool = @splat(false),
+    ms: f64 = 0,
+    sizes: usize = 0,
+
+    fn start(ptr: *anyopaque) void {
+        const c: *ColdClock = @ptrCast(@alignCast(ptr));
+        c.seen[c.target.verified_rows - c.before] = true; // the round before, timed or not
+        c.before = c.target.verified_rows;
+        c.ms = 0;
+    }
+
+    fn elapsed(ptr: *anyopaque, _: @import("backend.zig").Mark) f64 {
+        const c: *ColdClock = @ptrCast(@alignCast(ptr));
+        if (c.ms == 0) {
+            const rows = c.target.verified_rows - c.before;
+            c.ms = served_ms[rows - 1] + 3.0;
+            if (!c.seen[rows]) {
+                c.ms = 500;
+                c.sizes += 1;
+            }
+        }
+        return c.ms;
+    }
+};
+
+test "a round size's first launch stays out of the learned overhead with COPY_TAIL set, and is learned as ever without" {
+    const prompt = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5 };
+    for ([_]bool{ true, false }) |tails| {
+        var cfg = try served(&served_ms);
+        defer cfg.deinit(gpa);
+        if (!tails) _ = try cfg.setCopyTail("0");
+        var none: u8 = 0;
+        var target: fake.Fake = .{ .gpa = gpa, .cycle_after = 0, .probe_prompt = prompt.len, .pattern = &wander, .wrong_every = 13, .chance = sure, .chance_ctx = &none };
+        defer target.deinit();
+        var clock: ColdClock = .{ .target = &target };
+        var engine = Engine.init(gpa, &cfg, target.backend(), .{ .ptr = &clock, .vtable = &.{ .start = ColdClock.start, .elapsed_ms = ColdClock.elapsed } });
+        defer engine.deinit();
+        var lookups: [2]SuffixLookup = undefined;
+        var streams: [2]sm.Stream = undefined;
+        for (&streams, &lookups) |*s, *l| {
+            l.* = try SuffixLookup.init(gpa, .{ .min_match = 4 });
+            s.* = try sm.Stream.init(gpa, .{ .id = "s", .prompt = &prompt, .max_new = 200, .proposer = l.proposer(), .enter_match = cfg.copyMatchOf(0), .copy_tail = cfg.copyTailOf(0) });
+        }
+        defer for (&streams, &lookups) |*s, *l| {
+            s.deinit(gpa);
+            l.deinit();
+        };
+        for (&streams) |*s| try engine.addStream(s);
+        var most: f64 = 0;
+        while (engine.activeCount() > 0) {
+            try engine.step();
+            for (engine.rule.overhead.items) |o| most = @max(most, o.ms);
+        }
+        try std.testing.expect(clock.sizes > 3 and engine.rule.overhead.items.len > 0);
+        try std.testing.expectEqual(tails, engine.tailed);
+        if (tails) try std.testing.expectApproxEqAbs(@as(f64, 3.0), most, 1e-6) else try std.testing.expect(most > 50);
+    }
+}
+
+test "the rows a tail kept are the reply's: none past the token a stop ends it at" {
+    const Stop = struct {
+        fn at(ctx: *anyopaque, reply: []const u32) bool {
+            const n: *const usize = @ptrCast(@alignCast(ctx));
+            return reply.len >= n.*;
+        }
+    };
+    const prompt = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5 };
+    var cfg = try served(&served_ms);
+    defer cfg.deinit(gpa);
+    var inside: usize = 0; // replies that ended among a tail's rows
+    for (60..90) |end| {
+        var none: u8 = 0;
+        var target: fake.Fake = .{ .gpa = gpa, .cycle_after = 0, .probe_prompt = prompt.len, .pattern = &phrase, .wrong_every = 1000, .chance = sure, .chance_ctx = &none };
+        defer target.deinit();
+        var clock: fake.FixedClock = .{};
+        var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+        defer engine.deinit();
+        var lookup = try SuffixLookup.init(gpa, .{ .min_match = 4 });
+        defer lookup.deinit();
+        var stop = end;
+        var s = try sm.Stream.init(gpa, .{ .id = "s", .prompt = &prompt, .max_new = 200, .proposer = lookup.proposer(), .enter_match = cfg.copyMatchOf(0), .copy_tail = 5, .stop_check = .{ .ptr = &stop, .check = Stop.at } });
+        defer s.deinit(gpa);
+        try engine.addStream(&s);
+        while (engine.activeCount() > 0) {
+            const had = s.emitted().len;
+            const t = s.tails;
+            try engine.step();
+            const got = s.emitted().len - had;
+            // every tail here lands whole; the last round's is cut where the reply ends
+            if (s.tails.rounds > t.rounds) try std.testing.expectEqual(@min(got -| 5, s.tails.rows - t.rows), s.tails.kept - t.kept);
+            if (s.finished and s.tails.rounds > t.rounds and got > 5 and got - 5 < s.tails.rows - t.rows) inside += 1;
+        }
+        try std.testing.expectEqual(end, s.emitted().len);
+        try std.testing.expectEqual(sm.Reason.stop, s.reason);
+    }
+    try std.testing.expect(inside > 3);
+}

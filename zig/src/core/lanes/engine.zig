@@ -36,6 +36,8 @@ pub const Engine = struct {
     shared_rounds: u64 = 0,
     alone: bool = true, // this step has one live stream: its copies may take their ramp
     steps: u64 = 0,
+    launched: [257]bool = @splat(false), // COPY_TAIL: the round sizes run since the start (coldRound)
+    tailed: bool = false, // a copied tail was verified since the start (its log line is out)
     arena: std.heap.ArenaAllocator, // a round's temporaries
     unread: std.ArrayList(Unread) = .empty, // queued draws the log reads at the step's end
 
@@ -292,8 +294,9 @@ pub const Engine = struct {
             if (priced) |p| s.measured[p.choice].add(e.clock.elapsedMs(.cost) - p.ms);
         }
         e.observePace(&plans, &.{o}, rows, captured);
+        const cold = e.coldRound(rows, captured);
         // (a tail's round is wider than any width the overhead prices for one stream)
-        if (plan.kind == .head and plan.tail == 0) {
+        if (plan.kind == .head and plan.tail == 0 and !cold) {
             const ms = e.clock.elapsedMs(.overhead);
             try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(1)), f("rows", int(rows)), f("ms", ev.bits(ms)) });
             if (!e.cfg.frozen_timing) try e.rule.observeOverhead(1, rows, ms);
@@ -366,6 +369,7 @@ pub const Engine = struct {
         }
         try e.backend.keep(windows, paths);
         e.observePace(plans, outcomes, total, captured);
+        if (e.coldRound(total, captured)) return;
         const ms = e.clock.elapsedMs(.overhead);
         try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(plans.len)), f("rows", int(total)), f("ms", ev.bits(ms)) });
         if (!e.cfg.frozen_timing) try e.rule.observeOverhead(@intCast(plans.len), total, ms);
@@ -373,7 +377,18 @@ pub const Engine = struct {
 
     fn capturedGraphs(e: *Engine) u64 {
         const count = e.backend.vtable.captured orelse return 0;
-        return if (e.cfg.rate_blend) count(e.backend.ptr) else 0;
+        return if (e.cfg.rate_blend or e.cfg.tail_n > 0) count(e.backend.ptr) else 0;
+    }
+
+    /// COPY_TAIL: whether a finished round was the first of its size since the start, or captured a graph. Its kernels'
+    /// first launch can take ten times a round's time, which one sample would leave in the learned overhead for many
+    /// rounds, and tails bring sizes no round had before. Never with COPY_TAIL off: those rounds are learned as ever.
+    fn coldRound(e: *Engine, rows: u64, captured: u64) bool {
+        if (e.cfg.tail_n == 0) return false;
+        const size: usize = @intCast(@min(rows, 256));
+        const seen = e.launched[size];
+        e.launched[size] = true;
+        return !seen or e.capturedGraphs() != captured;
     }
 
     /// RATE_BLEND: a finished round's landed tokens and ms go to the long-run rate if it is one the head's drafts sized:
@@ -426,8 +441,8 @@ pub const Engine = struct {
                     if (p.tail > 0) {
                         s.tails.rounds += 1;
                         s.tails.rows += p.tokens.len;
-                        s.tails.reached += @intFromBool(kept >= p.held);
-                        s.tails.kept += kept -| p.held;
+                        if (!e.tailed) std.log.info("lanes: COPY_TAIL: the first copied tail since the start: {d} rows behind five drafts, {d} tokens matched, {d} drafts and rows accepted", .{ p.tokens.len, p.tail, kept });
+                        e.tailed = true;
                     }
                 }
                 var kept_branch: u64 = 0;
@@ -461,6 +476,10 @@ pub const Engine = struct {
         const got = committed.items[0..landed];
         if (s.finished and got.len < path.len) path = path[0 .. got.len + 1];
         const keep = path.len;
+        if (p.tail > 0) { // what the reply took, after the cuts and its end
+            s.tails.reached += @intFromBool(keep - 1 >= p.held);
+            s.tails.kept += (keep - 1) -| p.held;
+        }
         s.cache_len += keep;
         s.pending = committed.items[keep - 1];
         const chain = accept.isChain(parents);
