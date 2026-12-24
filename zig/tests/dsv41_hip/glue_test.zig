@@ -1335,8 +1335,10 @@ fn exl3Bindings(r: *Receipt, e: *const Env) !void {
     const cb = 2;
     var pf = try hip_load.exl3Prefill(e.kit);
     defer pf.unload();
-    var lg = try hip_load.exl3Linear(e.kit);
+    var lg = try hip_load.exl3Linear(e.kit, .off);
     defer lg.unload();
+    _ = try hip_load.exl3Linear(e.kit, .r); // TF_DS_DENSE_KERNEL's forms
+    _ = try hip_load.exl3Linear(e.kit, .rp);
     var xk = try hip_load.exl3Experts(e.kit);
     defer xk.unload();
     var missing: usize = 0;
