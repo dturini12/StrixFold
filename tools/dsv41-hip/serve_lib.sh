@@ -137,6 +137,11 @@ serve_load() {
   INDEX_DEC=${INDEX_DEC:-0} INDEX_DEC_ROWS=${INDEX_DEC_ROWS:-4}
   case "$INDEX_DEC" in 0|1|check) ;; *) die "INDEX_DEC must be 0, 1, or check, not $INDEX_DEC";; esac
   [[ $INDEX_DEC_ROWS =~ ^([2-9]|1[0-6])$ ]] || die "INDEX_DEC_ROWS must be a whole number of rows from 2 to 16, not $INDEX_DEC_ROWS"
+  INDEX_SPLIT_KEYS=${INDEX_SPLIT_KEYS:-0}
+  case "$INDEX_SPLIT_KEYS" in 0|1|check) ;; *) die "INDEX_SPLIT_KEYS must be 0, 1, or check, not $INDEX_SPLIT_KEYS";; esac
+  if [ "$INDEX_SPLIT_KEYS" != 0 ]; then
+    case "$ROUND_INDEX_ROWS" in 1|check) ;; *) die "INDEX_SPLIT_KEYS=$INDEX_SPLIT_KEYS needs ROUND_INDEX_ROWS=1 (or check)";; esac
+  fi
   INDEX_TILE_SELECT=${INDEX_TILE_SELECT:-0}
   case "$INDEX_TILE_SELECT" in 0|1|check) ;; *) die "INDEX_TILE_SELECT must be 0, 1, or check, not $INDEX_TILE_SELECT";; esac
   ROUND_ENGRAM_ROWS=${ROUND_ENGRAM_ROWS:-}
@@ -349,6 +354,8 @@ serve_env() {
   [ -n "${ROUND_INDEX_ROWS:-}" ] && SERVE_ENV+=(TF_DS_ROUND_INDEX_ROWS="$ROUND_INDEX_ROWS")
   # the decode indexer's HIP kernel, both ranks alike; nothing at all when off
   if [ "$INDEX_DEC" != 0 ]; then SERVE_ENV+=(TF_DS_INDEX_DEC="$INDEX_DEC" TF_DS_INDEX_DEC_ROWS="$INDEX_DEC_ROWS"); fi
+  # the index layers' split by keys, both ranks alike; nothing at all when off
+  if [ "$INDEX_SPLIT_KEYS" != 0 ]; then SERVE_ENV+=(TF_DS_INDEX_SPLIT_KEYS="$INDEX_SPLIT_KEYS"); fi
   [ -n "${ROUND_ENGRAM_ROWS:-}" ] && SERVE_ENV+=(TF_DS_ROUND_ENGRAM_ROWS="$ROUND_ENGRAM_ROWS")
   [ -n "${ROUND_LOGITS_SHA:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_ROUND_LOGITS_SHA="$ROUND_LOGITS_SHA")
   [ -n "${GRAPHS_EAGER:-}" ] && SERVE_ENV+=(TF_DS_GRAPHS_EAGER="$GRAPHS_EAGER")
