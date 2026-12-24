@@ -1,5 +1,5 @@
 #!/bin/bash
-# test_serve_dense_kernel.sh: serve_lib.sh's DENSE_KERNEL key (0, r or rp): TF_DS_DENSE_KERNEL to both ranks when on,
+# test_serve_dense_kernel.sh: serve_lib.sh's DENSE_KERNEL key (0, r, rp or rows): TF_DS_DENSE_KERNEL to both ranks when on,
 # nothing when off. Host only: serve.conf with its paths pointed at a scratch
 # deploy (DEPLOY.json and sparse RoPE tables), resolved by serve_load + serve_env in a subshell per case.
 # Run: tools/dsv41-hip/test_serve_dense_kernel.sh (exit 0 when every case passes).
@@ -45,11 +45,11 @@ for rank in 0 1; do
   check "off by default (rank $rank)" 0 '' $rank
   check "a conf written before the key: off (rank $rank)" 0 '' $rank 'unset DENSE_KERNEL'
   check "empty is off (rank $rank)" 0 '' $rank DENSE_KERNEL=
-  for v in r rp; do
+  for v in r rp rows; do
     check "DENSE_KERNEL=$v (rank $rank)" 0 "TF_DS_DENSE_KERNEL=$v" $rank DENSE_KERNEL=$v
   done
-  for v in 1 p RP check; do
-    check "DENSE_KERNEL=$v refused (rank $rank)" 1 "DENSE_KERNEL must be 0, r, or rp, not $v" $rank DENSE_KERNEL=$v
+  for v in 1 p RP row check; do
+    check "DENSE_KERNEL=$v refused (rank $rank)" 1 "DENSE_KERNEL must be 0, r, rp, or rows, not $v" $rank DENSE_KERNEL=$v
   done
 done
 

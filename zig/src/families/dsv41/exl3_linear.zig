@@ -91,28 +91,37 @@ comptime {
 pub const Kernels = struct {
     /// TF_DS_DENSE_KERNEL (HIP, rank-local, the same bits): which kernels a kit's dense linears of form_k2 launch. off:
     /// exl3.glinear and exl3.glinear_pair; r: their copies that fit under 240 VGPRs (exl3.glinear_r, exl3.glinear_pair_r);
-    /// rp: those with the 16-bit decode products too (_rp). Settled at open for every launch of the process.
+    /// rp: those with the 16-bit decode products too (_rp); rows: rp up to rp_rows rows and r above, by the launch's rows
+    /// and warps, which a captured graph's key fixes (rounds: rows; drafter passes: streams x steps). Settled at open.
     pub const Form = enum {
         off,
         r,
         rp,
+        rows,
 
         pub fn parse(value: ?[]const u8) error{BadSetting}!Form {
             const v = value orelse return .off;
             if (v.len == 0 or std.mem.eql(u8, v, "0")) return .off;
             if (std.mem.eql(u8, v, "r")) return .r;
             if (std.mem.eql(u8, v, "rp")) return .rp;
+            if (std.mem.eql(u8, v, "rows")) return .rows;
             return error.BadSetting;
         }
     };
     /// The K2 with forms: every dense linear of the served checkpoint but the indexer's one-block wk (K2 16).
     pub const form_k2 = [_]usize{ 8, 10, 12 };
+    /// Form.rows: the most rows an rp launch takes, at 4 warps (the pair too) and at 8. gfx1151, K2 10, 2026-12-24: at 4
+    /// warps rp saves 1-4 us of r at 1-8 rows and loses from 9 (cold); at 8 it still gains at 12 and not at 16.
+    pub const rp_rows = [2]usize{ 8, 12 };
 
     module: gpu.Module,
     rot_many: gpu.Function,
     glinear: [17][3][2]?gpu.Function = @splat(@splat(@splat(null))),
     /// exl3.glinear_pair by K2 (mul1, 4 warps; HIP): a group and the linear that reads its rotated outputs, one launch.
     glinear_pair: [17]?gpu.Function = @splat(null),
+    /// Form.rows: the kernels of launches above rp_rows rows, by K2 (mul1) and warps, and the pair's; null: the ones above.
+    glinear_over: [17][2]?gpu.Function = @splat(@splat(null)),
+    glinear_pair_over: [17]?gpu.Function = @splat(null),
     /// The functions are the AMD kit's (hip_load.zig): unload leaves its modules alone.
     kit_owned: bool = false,
 
@@ -136,6 +145,13 @@ pub const Kernels = struct {
         }
         if (!found_rot) return error.MissingKernel;
         return k;
+    }
+
+    /// The glinear kernel of a launch of m rows (mul1).
+    pub fn one(k: *const Kernels, k2: usize, wk: u32, m: usize) ?gpu.Function {
+        const w: usize = if (wk == 8) 1 else 0;
+        if (m > rp_rows[w]) if (k.glinear_over[k2][w]) |f| return f;
+        return k.glinear[k2][codebook_mul1][w];
     }
 
     pub fn unload(k: *Kernels) void {
@@ -240,7 +256,7 @@ pub fn glinear(k: *const Kernels, stream: gpu.Stream, calls: []const Call, m: us
             any_z = any_z or pj.sk > 1;
         }
         a.discard = @intFromBool(discard and any_z);
-        const f = k.glinear[first.layer.k2][codebook_mul1][if (pf.wk == 8) 1 else 0] orelse return error.MissingKernel;
+        const f = k.one(first.layer.k2, pf.wk, m) orelse return error.MissingKernel;
         var args: gpu.Args = .{};
         args.add(a);
         const smem: u32 = @intCast(pf.wk * @min(m, 8) * 128 * 4);
@@ -285,7 +301,8 @@ pub fn pairKernel(k: *const Kernels, calls: []const Call, last: Call, m: usize) 
         group[i] = c.layer;
         cols += c.layer.n;
     }
-    return pairOf(k, group[0..calls.len], last.layer);
+    const f = pairOf(k, group[0..calls.len], last.layer) orelse return null;
+    return if (m > Kernels.rp_rows[0]) k.glinear_pair_over[last.layer.k2] orelse f else f;
 }
 
 /// `calls` and the linear that reads their rotated outputs (pairKernel's f) in one launch: every program as glinear's two
@@ -312,11 +329,12 @@ pub fn zFloats(layers: []const weights.Linear, m: usize) usize {
     return n;
 }
 
-test "TF_DS_DENSE_KERNEL: unset, empty and 0 off, r, rp, anything else refused" {
+test "TF_DS_DENSE_KERNEL: unset, empty and 0 off, r, rp, rows, anything else refused" {
     for ([_]?[]const u8{ null, "", "0" }) |v| try std.testing.expectEqual(Kernels.Form.off, try Kernels.Form.parse(v));
     try std.testing.expectEqual(Kernels.Form.r, try Kernels.Form.parse("r"));
     try std.testing.expectEqual(Kernels.Form.rp, try Kernels.Form.parse("rp"));
-    for ([_][]const u8{ "1", "off", "RP", "rp ", "p", "check" }) |v| try std.testing.expectError(error.BadSetting, Kernels.Form.parse(v));
+    try std.testing.expectEqual(Kernels.Form.rows, try Kernels.Form.parse("rows"));
+    for ([_][]const u8{ "1", "off", "RP", "rp ", "p", "check", "row", "rows8" }) |v| try std.testing.expectError(error.BadSetting, Kernels.Form.parse(v));
 }
 
 test "plans as linear.py makes them" {
