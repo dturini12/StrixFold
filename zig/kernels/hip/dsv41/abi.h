@@ -516,6 +516,26 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_parts_args, pi) == 112, "pi");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_parts_args, n_part) == 120, "n_part");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_parts_args, pad0) == 124, "pad0");
 
+// aux.markov_race_part_top2 and _finish_top2: tri_aux.MarkovRaceTop2Args; pr [n_rows, n_part] holds the tiles' runner-ups
+typedef struct {
+    tf_ds_aux_markov_race_parts_args p;
+    uint64_t pr;
+} tf_ds_aux_markov_race_top2_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_markov_race_top2_args) == 136, "tf_ds_aux_markov_race_top2_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_race_top2_args, pr) == 128, "pr");
+
+// aux.markov_margin: tri_aux.MarkovMarginArgs; g fp32 [world, n_rows, 4], out fp32 [n_rows] a row every o_stride
+typedef struct {
+    uint64_t g, out;
+    int64_t o_stride;
+    int32_t n_rows, world;
+} tf_ds_aux_markov_margin_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_markov_margin_args) == 32, "tf_ds_aux_markov_margin_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_margin_args, out) == 8, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_margin_args, o_stride) == 16, "o_stride");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_margin_args, n_rows) == 24, "n_rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_markov_margin_args, world) == 28, "world");
+
 /* exl3.rot_in_batch and exl3.gemm_batch (exl3.hip, exl3_prefill.zig): up to 4 prompt-chunk dense linears per launch. */
 #define TF_DS_EXL3_PBATCH_MAX 4
 
