@@ -281,7 +281,11 @@
    "kernels": [
     {"id": "aux.markov_race", "symbol": "tf_ds_aux_markov_race", "block": [1024, 1, 1], "numerics": "markov_race_fp32"},
     {"id": "aux.markov_race_part", "symbol": "tf_ds_aux_markov_race_part", "block": [256, 1, 1], "numerics": "markov_race_fp32"},
-    {"id": "aux.markov_race_finish", "symbol": "tf_ds_aux_markov_race_finish", "block": [64, 1, 1], "numerics": "markov_race_fp32"}
+    {"id": "aux.markov_race_finish", "symbol": "tf_ds_aux_markov_race_finish", "block": [64, 1, 1], "numerics": "markov_race_fp32"},
+    {"id": "aux.markov_race_top2", "symbol": "tf_ds_aux_markov_race_top2", "block": [1024, 1, 1], "numerics": "markov_race_fp32"},
+    {"id": "aux.markov_race_part_top2", "symbol": "tf_ds_aux_markov_race_part_top2", "block": [256, 1, 1], "numerics": "markov_race_fp32"},
+    {"id": "aux.markov_race_finish_top2", "symbol": "tf_ds_aux_markov_race_finish_top2", "block": [64, 1, 1], "numerics": "markov_race_fp32"},
+    {"id": "aux.markov_margin", "symbol": "tf_ds_aux_markov_margin", "block": [32, 1, 1], "numerics": "markov_race_fp32"}
    ]
   },
   {

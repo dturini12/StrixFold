@@ -60,6 +60,8 @@ pub const params = struct {
     pub const AuxRopeHeads = extern struct { a: tri_aux.RopeHeadsArgs };
     pub const AuxMarkovRace = extern struct { a: tri_aux.MarkovRaceArgs };
     pub const AuxMarkovRaceParts = extern struct { a: tri_aux.MarkovRacePartsArgs };
+    pub const AuxMarkovRaceTop2 = extern struct { a: tri_aux.MarkovRaceTop2Args };
+    pub const AuxMarkovMargin = extern struct { a: tri_aux.MarkovMarginArgs };
     pub const AuxRouteParts = tri_aux.RoutePartsArgs;
 
     // EXL3: exl3_prefill.zig
@@ -234,6 +236,10 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
         .markov_race = try optional(kit, "aux.markov_race", p.AuxMarkovRace),
         .markov_race_part = try optional(kit, "aux.markov_race_part", p.AuxMarkovRaceParts),
         .markov_race_finish = try optional(kit, "aux.markov_race_finish", p.AuxMarkovRaceParts),
+        .markov_race_top2 = try optional(kit, "aux.markov_race_top2", p.AuxMarkovRace),
+        .markov_race_part_top2 = try optional(kit, "aux.markov_race_part_top2", p.AuxMarkovRaceTop2),
+        .markov_race_finish_top2 = try optional(kit, "aux.markov_race_finish_top2", p.AuxMarkovRaceTop2),
+        .markov_margin = try optional(kit, "aux.markov_margin", p.AuxMarkovMargin),
     };
 }
 
@@ -259,6 +265,8 @@ test "the aux kernels' specs are registry.json's" {
         .{ "aux.gate_logits", &aux_specs.gate, 256 },                                     .{ "aux.gate_logits", &aux_specs.gate32, tri_aux.gate32_block },    .{ "aux.rope_heads", &aux_specs.rope, 256 },
         .{ "aux.route_parts", &aux_specs.rope, tri_aux.route_parts_block },               .{ "aux.markov_race", &aux_specs.rope, tri_aux.markov_race_block },
         .{ "aux.markov_race_part", &aux_specs.rope, tri_aux.markov_race_part_block },     .{ "aux.markov_race_finish", &aux_specs.rope, tri_aux.markov_race_finish_block },
+        .{ "aux.markov_race_top2", &aux_specs.rope, tri_aux.markov_race_block },          .{ "aux.markov_race_part_top2", &aux_specs.rope, tri_aux.markov_race_part_block },
+        .{ "aux.markov_race_finish_top2", &aux_specs.rope, tri_aux.markov_race_finish_block }, .{ "aux.markov_margin", &aux_specs.rope, tri_aux.markov_margin_block },
     };
     for (want) |w| {
         // exactly one entry of the id has this spec (aux.gate_logits has two builds), with the block the launch uses
@@ -631,7 +639,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(x.hcMean4(s, 16, 32, 5120, 4, 5120), .{.{ x.k_hc_mean4, p.HcMean4 }});
 
     // w-tri's kernels for Triton launches, through the Triton wrappers that hand them over (prompt-chunk shapes)
-    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .index_dec = fake(&n), .hc_mix = fake(&n), .hc_finish = fake(&n), .hc_partial = fake(&n), .topk_i64_tiles = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .rope = fake(&n), .route_parts = fake(&n), .markov_race = fake(&n), .markov_race_part = fake(&n), .markov_race_finish = fake(&n) };
+    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .index_dec = fake(&n), .hc_mix = fake(&n), .hc_finish = fake(&n), .hc_partial = fake(&n), .topk_i64_tiles = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .rope = fake(&n), .route_parts = fake(&n), .markov_race = fake(&n), .markov_race_part = fake(&n), .markov_race_finish = fake(&n), .markov_race_top2 = fake(&n), .markov_race_part_top2 = fake(&n), .markov_race_finish_top2 = fake(&n), .markov_margin = fake(&n) };
     const t: @import("tri.zig").Tri = .{ .stream = s, .aux = &ax };
     const attn = @import("tri_attn.zig");
     try expectPacked(attn.sparseAttn(t, .{ .q = 16, .out = 32, .rows = 2048, .h = 32, .hd = 512, .sink = 48, .wsrc = 64, .wsrc_rows = 2048, .wlo = 80, .ring = false, .comp = .{ .fp4 = .{ .codes = 96, .scales = 112 } }, .idx = 128, .n_idx = 512, .pos = 144, .scale = 0.044194173, .window = 128 }), .{.{ ax.attn.?, p.AuxAttn }});
@@ -649,6 +657,10 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     const mk = @import("tri_markov.zig");
     try expectPacked(mk.race(t, ax.markov_race.?, .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }), .{.{ ax.markov_race.?, p.AuxMarkovRace }});
     try expectPacked(mk.raceParts(t, .{ .part = ax.markov_race_part.?, .finish = ax.markov_race_finish.? }, .{ .a = .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }, .pv = 128, .pi = 144, .n_part = 64 }), .{ .{ ax.markov_race_part.?, p.AuxMarkovRaceParts }, .{ ax.markov_race_finish.?, p.AuxMarkovRaceParts } });
+    const top: mk.RaceMargin = .{ .race = ax.markov_race_top2.?, .part = ax.markov_race_part_top2.?, .finish = ax.markov_race_finish_top2.?, .margin = ax.markov_margin.?, .pr = 160, .out = 176 };
+    try expectPacked(mk.race(t, top.race, .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }), .{.{ ax.markov_race_top2.?, p.AuxMarkovRace }});
+    try expectPacked(mk.racePartsTop2(t, top, .{ .a = .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }, .pv = 128, .pi = 144, .n_part = 64 }), .{ .{ ax.markov_race_part_top2.?, p.AuxMarkovRaceTop2 }, .{ ax.markov_race_finish_top2.?, p.AuxMarkovRaceTop2 } });
+    try expectPacked(mk.raceMargin(t, top, 16, 2, 4, 5, 3), .{.{ ax.markov_margin.?, p.AuxMarkovMargin }});
 
     // dense.hip, on a dense pack's shapes (wo_b's rank slice [5120, 4096]; the shared expert's 1152)
     const dk: dense_mod.Kernels = .{ .gemv = fake(&n), .swiglu = fake(&n), .edit = fake(&n) };

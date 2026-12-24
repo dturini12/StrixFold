@@ -148,7 +148,7 @@ fn headRowDiff(whole: []const u8, trimmed: []const u8, bytes: usize, N: usize, n
     return null;
 }
 
-/// TF_DS_DRAFT_CLOCK, TF_DS_DRAFT_PREFETCH: unset or "0" off, "1" on, anything else refused.
+/// TF_DS_DRAFT_CLOCK, TF_DS_DRAFT_PREFETCH, TF_DS_DRAFT_MARGIN: unset or "0" off, "1" on, anything else refused.
 pub fn switchSetting(v: ?[]const u8) error{BadSetting}!bool {
     return tri_markov.racePartsSetting(v);
 }
@@ -334,6 +334,7 @@ pub const Drafter = struct {
     pf: ?*round.Round = null, // TF_DS_DRAFT_PREFETCH: the rounds' prefetch stream, forked under the stages' gathers
     head_mode: HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS
     head_checked: u64 = 0, // check: the trimmed passes compared so far
+    margin: ?tri_markov.RaceMargin = null, // TF_DS_DRAFT_MARGIN: every pass races, and keeps each draft's margin
     clock: ?Clock = null, // TF_DS_DRAFT_CLOCK: the passes' GPU time by phase
     // the pass's graphs (BatchDraftGraph: one a streams and steps; null: eager)
     graphs: ?*PassGraphs = null,
@@ -343,6 +344,7 @@ pub const Drafter = struct {
     head_rows: usize = 0, // the rows its head ran on
     drafts: [max_streams][max_block]i64 = undefined,
     confs: [max_streams][max_block]f32 = undefined,
+    margins: [max_streams][max_block]f32 = undefined, // the race's best value less the runner-up's; NaN: not measured
 
     /// Every buffer for passes of up to max_rows rows and absorbs of up to a ring of rows; the Markov loop's cached
     /// bias rows (Markov.fill, at load as served) for rank s.rank of s.world.
@@ -367,6 +369,7 @@ pub const Drafter = struct {
         dr.steps = 0;
         dr.graphs = null;
         dr.race_parts = null;
+        dr.margin = null;
         dr.clock = null;
         dr.pf = null;
         dr.head_mode = .off;
@@ -565,6 +568,23 @@ pub const Drafter = struct {
         } else std.log.warn("dsv41: TF_DS_MARKOV_RACE_PARTS=1: the kit has no aux.markov_race_part, keeping aux.markov_race", .{});
     }
 
+    /// TF_DS_DRAFT_MARGIN=1, before any pass is captured: a kit without the kernels, or a Markov loop that cannot race,
+    /// keeps the confidences alone.
+    pub fn useMargin(dr: *Drafter, e: *const Engine, a: *prompt.Arena) !void {
+        const ax: tri_aux.Aux = if (e.t.aux) |x| x.* else .{};
+        if (!dr.races(e) or ax.markov_race_top2 == null or ax.markov_race_part_top2 == null or ax.markov_race_finish_top2 == null or ax.markov_margin == null)
+            return std.log.warn("dsv41: TF_DS_DRAFT_MARGIN=1: no aux.markov_race_top2 for this drafter, draft depths from the confidences alone", .{});
+        dr.margin = .{
+            .race = ax.markov_race_top2.?,
+            .part = ax.markov_race_part_top2.?,
+            .finish = ax.markov_race_finish_top2.?,
+            .margin = ax.markov_margin.?,
+            .pr = try a.take(max_streams * dr.mk.n_part * 4),
+            .out = try a.take(max_streams * max_block * 4),
+        };
+        std.log.info("dsv41: TF_DS_DRAFT_MARGIN=1: draft depths from the confidences and the drafts' race margins", .{});
+    }
+
     /// TF_DS_DRAFT_PREFETCH=1, before any pass is captured: needs the rounds' prefetch (`rd`'s stream, TF_DS_L2_PREFETCH).
     pub fn usePrefetch(dr: *Drafter, e: *const Engine, rd: *round.Round) !void {
         if (rd.pf == null or two2d(e) != null) return error.BadSetting; // (Model.open names it)
@@ -663,14 +683,17 @@ pub const Drafter = struct {
         try prompt.upload(e, dr.out, &ho, N * ts * 8);
         const block = if (probe == null) dr.head_mode.block(N, n, steps) else n; // a probe reads the whole head
         if (dr.graphs != null and probe == null) try dr.graphs.?.run(dr, e, ch, pool, N, steps, race) else try dr.body(e, ch, pool, N, steps, race, probe);
-        // one host read: the drafts and the confidences
+        // one host read: the drafts, the confidences and (TF_DS_DRAFT_MARGIN) the margins
         try e.s.synchronize();
         var hc: [max_streams * max_block]f32 = undefined;
         try gpu.copyD2H(e.d, std.mem.sliceAsBytes(ho[0 .. N * ts]), dr.out);
         try gpu.copyD2H(e.d, std.mem.sliceAsBytes(hc[0 .. N * steps]), dr.conf);
+        var hm: [max_streams * max_block]f32 = @splat(std.math.nan(f32));
+        if (race) if (dr.margin) |mg| try gpu.copyD2H(e.d, std.mem.sliceAsBytes(hm[0 .. N * steps]), mg.out);
         for (0..N) |i| for (0..steps) |j| {
             dr.drafts[i][j] = ho[i * ts + 1 + j];
             dr.confs[i][j] = hc[i * steps + j];
+            dr.margins[i][j] = hm[i * steps + j];
         };
         dr.streams = N;
         dr.steps = steps;
@@ -781,7 +804,7 @@ pub const Drafter = struct {
         // the Markov loop: out [N, steps + 1], each stream's last token first
         const ts = steps + 1;
         var g: MarkovGather = .{ .e = e, .dst = dr.mg };
-        const rc: ?tri_markov.Race = if (race) .{ .f = t.aux.?.markov_race.?, .keys = dr.keys, .parts = dr.race_parts } else null;
+        const rc: ?tri_markov.Race = if (race) .{ .f = t.aux.?.markov_race.?, .keys = dr.keys, .parts = dr.race_parts, .margin = dr.margin } else null;
         if (check) {
             // the whole head's drafts beside them, from the same last tokens
             try e.ops.copyRows(e.s, dr.out, N * ts * 8, dr.wholeOut(), N * ts * 8, N * ts * 8, 1);

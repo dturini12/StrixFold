@@ -23,7 +23,12 @@
  * (TF_DS_MARKOV_RACE_PARTS; from Oren Aksakal's 78a14fae0, StrixFold PR #96): a block a tile of 1024 columns, then a
  * reduce of the row's tiles. A column's value is the same fp32 operations on the same bytes, and better() on distinct
  * ids is a strict total order, so any split of the columns has the same best: send is bit for bit
- * tf_ds_aux_markov_race's. */
+ * tf_ds_aux_markov_race's.
+ *
+ * The _top2 kernels (TF_DS_DRAFT_MARGIN) are the same races that also keep the row's runner-up, the second value in
+ * better()'s order: send[r] = (value, token id, runner-up's value, 0). The winner is the same bits: it is chosen by the
+ * same better() on the same values. tf_ds_aux_markov_margin merges the ranks' gathered rows into each row's margin.
+ * (tri_markov.Top2 is their rule on the host.) */
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <stdint.h>
@@ -65,6 +70,71 @@ __device__ inline bool better(float v, int i, float bv, int bi) {
 __device__ inline float race_value(float lg, uint16_t bias, bool sampled, float inv_t, uint64_t h, int id) {
     const float score = lg + __half2float(__ushort_as_half(bias));
     return sampled ? score * inv_t + gumbel(mix64(h ^ (uint64_t)id)) : score;
+}
+
+// the best (v, i) of distinct tokens and the runner-up's value r
+struct top2 {
+    float v = -__int_as_float(0x7f800000);
+    int i = 0x7fffffff;
+    float r = -__int_as_float(0x7f800000);
+};
+
+// the larger of two values, a NaN above everything
+__device__ inline float upper(float a, float b) { return a != a || a > b ? a : b; }
+
+// t with the best and runner-up of other tokens
+__device__ inline void join(top2& t, const top2& o) {
+    if (better(o.v, o.i, t.v, t.i)) {
+        t.r = upper(t.v, o.r);
+        t.v = o.v;
+        t.i = o.i;
+    } else {
+        t.r = upper(t.r, o.v);
+    }
+}
+
+__device__ inline void add(top2& t, float v, int i) {
+    top2 o;
+    o.v = v;
+    o.i = i;
+    join(t, o);
+}
+
+// lane 0's join of the lanes 0 .. 2 off - 1 of its wave (the others' values are not used: a lane whose partner lies
+// past the wave joins itself)
+__device__ inline void join_wave(top2& t, int off) {
+    for (; off > 0; off >>= 1) {
+        top2 o;
+        o.v = __shfl_down(t.v, off, 32);
+        o.i = __shfl_down(t.i, off, 32);
+        o.r = __shfl_down(t.r, off, 32);
+        join(t, o);
+    }
+}
+
+// row r of a race: its logits, bias row and draw
+struct race_row {
+    const TF_GLOBAL float* lg;
+    const TF_GLOBAL uint16_t* bias;
+    float inv_t;
+    uint64_t h;
+    __device__ race_row(const tf_ds_aux_markov_race_args& a, int r) {
+        const int64_t tok = gp<const int64_t>(a.tok)[(int64_t)r * a.t_stride];
+        const int32_t slot = gp<const int32_t>(a.slot)[tok];
+        bias = slot >= 0 ? gp<const uint16_t>(a.cache) + (int64_t)slot * a.c_row : gp<const uint16_t>(a.stage) + (int64_t)r * a.s_row;
+        lg = gp<const float>(a.lg) + (int64_t)r * a.l_row;
+        const TF_GLOBAL tf_ds_markov_key* kp = gp<const tf_ds_markov_key>(a.keys) + r;
+        inv_t = kp->inv_t;
+        h = mix64(mix64(kp->seed + 0x9E3779B97F4A7C15ull) ^ ((kp->position + (uint64_t)a.step) * 0xD1B54A32D192ED03ull));
+    }
+};
+
+__device__ inline void send_top2(const tf_ds_aux_markov_race_args& a, int r, const top2& t) {
+    TF_GLOBAL float* send = gp<float>(a.send) + 4 * (int64_t)r;
+    send[0] = t.v;
+    send[1] = (float)(t.i == 0x7fffffff ? a.id0 : t.i);
+    send[2] = t.r;
+    send[3] = 0.0f;
 }
 }  // namespace
 
@@ -247,4 +317,134 @@ extern "C" __global__ __launch_bounds__(64) void tf_ds_aux_markov_race_finish(tf
     send[1] = (float)(bi == 0x7fffffff ? p.a.id0 : bi);
     send[2] = 0.0f;
     send[3] = 0.0f;
+}
+
+// tf_ds_aux_markov_race with the runner-up's value in send[2]
+extern "C" __global__ __launch_bounds__(1024) void tf_ds_aux_markov_race_top2(tf_ds_aux_markov_race_args a) {
+    const int r = blockIdx.x;
+    if (r >= a.n_rows) return;
+    const race_row w(a, r);
+    top2 t;
+    for (int c = threadIdx.x; c < a.n_cols; c += blockDim.x) add(t, race_value(w.lg[c], w.bias[c], w.inv_t > 0.0f, w.inv_t, w.h, a.id0 + c), a.id0 + c);
+    join_wave(t, 16);
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    __shared__ float sr[32];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) {
+        sv[warp] = t.v;
+        si[warp] = t.i;
+        sr[warp] = t.r;
+    }
+    __syncthreads();
+    if (warp != 0) return;
+    t = top2();
+    if (lane < (int)((blockDim.x + 31) >> 5)) {
+        t.v = sv[lane];
+        t.i = si[lane];
+        t.r = sr[lane];
+    }
+    join_wave(t, 16);
+    if (lane == 0) send_top2(a, r, t);
+}
+
+// tf_ds_aux_markov_race_part with each tile's runner-up in pr [r, tile]
+extern "C" __global__ __launch_bounds__(256) void tf_ds_aux_markov_race_part_top2(tf_ds_aux_markov_race_top2_args q) {
+    const tf_ds_aux_markov_race_parts_args& p = q.p;
+    const tf_ds_aux_markov_race_args& a = p.a;
+    const int tile = blockIdx.x;
+    const int r = blockIdx.y;
+    if (r >= a.n_rows || tile >= p.n_part) return;
+    const race_row w(a, r);
+    const bool sampled = w.inv_t > 0.0f;
+    top2 t;
+    const int c0 = tile * 1024 + (int)threadIdx.x * 4;
+    if (c0 + 3 < a.n_cols && ((uintptr_t)(w.lg + c0) & 15) == 0 && ((uintptr_t)(w.bias + c0) & 7) == 0) {
+        const float4 l4 = *(const TF_GLOBAL float4*)(w.lg + c0);
+        const uint2 b4 = *(const TF_GLOBAL uint2*)(w.bias + c0);
+        const float ls[4] = {l4.x, l4.y, l4.z, l4.w};
+        const uint16_t bs[4] = {(uint16_t)b4.x, (uint16_t)(b4.x >> 16), (uint16_t)b4.y, (uint16_t)(b4.y >> 16)};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) add(t, race_value(ls[j], bs[j], sampled, w.inv_t, w.h, a.id0 + c0 + j), a.id0 + c0 + j);
+    } else {
+        for (int c = c0; c < c0 + 4 && c < a.n_cols; ++c) add(t, race_value(w.lg[c], w.bias[c], sampled, w.inv_t, w.h, a.id0 + c), a.id0 + c);
+    }
+    join_wave(t, 16);
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    __shared__ float sr[8];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) {
+        sv[warp] = t.v;
+        si[warp] = t.i;
+        sr[warp] = t.r;
+    }
+    __syncthreads();
+    if (warp != 0) return;
+    t = top2();
+    if (lane < 8) {
+        t.v = sv[lane];
+        t.i = si[lane];
+        t.r = sr[lane];
+    }
+    join_wave(t, 4);
+    if (lane == 0) {
+        const int64_t at = (int64_t)r * p.n_part + tile;
+        gp<float>(p.pv)[at] = t.v;
+        gp<int32_t>(p.pi)[at] = t.i;
+        gp<float>(q.pr)[at] = t.r;
+    }
+}
+
+// tf_ds_aux_markov_race_finish with the runner-up's value in send[2]
+extern "C" __global__ __launch_bounds__(64) void tf_ds_aux_markov_race_finish_top2(tf_ds_aux_markov_race_top2_args q) {
+    const tf_ds_aux_markov_race_parts_args& p = q.p;
+    const int r = blockIdx.x;
+    if (r >= p.a.n_rows) return;
+    const int64_t row = (int64_t)r * p.n_part;
+    top2 t;
+    for (int c = threadIdx.x; c < p.n_part; c += 64) {
+        top2 o;
+        o.v = gp<const float>(p.pv)[row + c];
+        o.i = gp<const int32_t>(p.pi)[row + c];
+        o.r = gp<const float>(q.pr)[row + c];
+        join(t, o);
+    }
+    join_wave(t, 16);
+    __shared__ float sv[2];
+    __shared__ int si[2];
+    __shared__ float sr[2];
+    const int warp = threadIdx.x >> 5;
+    if ((threadIdx.x & 31) == 0) {
+        sv[warp] = t.v;
+        si[warp] = t.i;
+        sr[warp] = t.r;
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    top2 o;
+    o.v = sv[1];
+    o.i = si[1];
+    o.r = sr[1];
+    join(t, o);
+    send_top2(p.a, r, t);
+}
+
+// Row r's margin into out[r * o_stride]: the best over the ranks' gathered send rows g [world, n_rows, 4] less the
+// runner-up over them, the larger of the losing ranks' bests and the winning rank's runner-up. A thread a row.
+extern "C" __global__ __launch_bounds__(32) void tf_ds_aux_markov_margin(tf_ds_aux_markov_margin_args a) {
+    const int r = blockIdx.x * 32 + threadIdx.x;
+    if (r >= a.n_rows) return;
+    top2 t;
+    for (int w = 0; w < a.world; ++w) {
+        const TF_GLOBAL float* g = gp<const float>(a.g) + 4 * ((int64_t)w * a.n_rows + r);
+        top2 o;
+        o.v = g[0];
+        o.i = (int)g[1];
+        o.r = g[2];
+        join(t, o);
+    }
+    gp<float>(a.out)[(int64_t)r * a.o_stride] = t.v - t.r;
 }

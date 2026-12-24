@@ -47,10 +47,15 @@ pub const Race = struct {
     f: gpu.Function,
     keys: u64,
     parts: ?RaceParts = null, // the race over a row's tiles instead (TF_DS_MARKOV_RACE_PARTS), the same bits
+    margin: ?RaceMargin = null, // the same race, one workgroup or tiles as `parts` says, that keeps the runner-up too
 };
 
 /// aux.markov_race_part and aux.markov_race_finish.
 pub const RaceParts = struct { part: gpu.Function, finish: gpu.Function };
+
+/// TF_DS_DRAFT_MARGIN: the races that keep the runner-up (the same winners), then each step's margins of the ranks'
+/// gathered bests; pr fp32 [rows, n_part]: the tiles' runner-ups, out fp32 [rows, steps]: the pass's margins.
+pub const RaceMargin = struct { race: gpu.Function, part: gpu.Function, finish: gpu.Function, margin: gpu.Function, pr: u64, out: u64 };
 
 /// TF_DS_MARKOV_RACE_PARTS: unset or "0" off, "1" on, anything else refused.
 pub fn racePartsSetting(v: ?[]const u8) error{BadSetting}!bool {
@@ -71,6 +76,19 @@ pub fn raceParts(t: Tri, f: RaceParts, a: tri_aux.MarkovRacePartsArgs) !void {
     try t.runHipBlock("aux.markov_race_finish", f.finish, .{ @intCast(a.a.n_rows), 1, 1 }, tri_aux.markov_race_finish_block, a);
 }
 
+/// raceParts that keeps the runner-ups.
+pub fn racePartsTop2(t: Tri, f: RaceMargin, a: tri_aux.MarkovRacePartsArgs) !void {
+    const b: tri_aux.MarkovRaceTop2Args = .{ .p = a, .pr = f.pr };
+    try t.runHipBlock("aux.markov_race_part_top2", f.part, .{ @intCast(a.n_part), @intCast(a.a.n_rows), 1 }, tri_aux.markov_race_part_block, b);
+    try t.runHipBlock("aux.markov_race_finish_top2", f.finish, .{ @intCast(a.a.n_rows), 1, 1 }, tri_aux.markov_race_finish_block, b);
+}
+
+/// aux.markov_margin's launch: step i of n rows' margins from the gathered bests g [world, n, 4] into f.out [n, count].
+pub fn raceMargin(t: Tri, f: RaceMargin, g: u64, world: usize, n: usize, count: usize, i: usize) !void {
+    const a: tri_aux.MarkovMarginArgs = .{ .g = g, .out = f.out + 4 * i, .o_stride = @intCast(count), .n_rows = @intCast(n), .world = @intCast(world) };
+    return t.runHipBlock("aux.markov_margin", f.margin, .{ tri.cdiv(n, tri_aux.markov_margin_block), 1, 1 }, tri_aux.markov_margin_block, a);
+}
+
 extern "c" fn logf(x: f32) f32;
 extern "c" fn log1pf(x: f32) f32;
 
@@ -89,6 +107,44 @@ fn raceBetter(v: f32, i: u32, bv: f32, bi: u32) bool {
     const n1 = v != v;
     const n2 = bv != bv;
     return (n1 and (!n2 or i < bi)) or (!n1 and !n2 and (v > bv or (v == bv and i < bi)));
+}
+
+/// The best (value, token) of distinct tokens and the runner-up's value, the second in raceBetter's order: the _top2
+/// kernels' rule and, over the ranks' bests, aux.markov_margin's.
+pub const Top2 = struct {
+    v: f32 = -std.math.inf(f32),
+    i: u32 = std.math.maxInt(u32),
+    r: f32 = -std.math.inf(f32),
+
+    /// t with the best and runner-up of other tokens (another tile's, another rank's).
+    pub fn join(t: *Top2, o: Top2) void {
+        if (raceBetter(o.v, o.i, t.v, t.i)) {
+            t.r = upper(t.v, o.r); // (before v: an initializer of t.* would read the new one)
+            t.v = o.v;
+            t.i = o.i;
+        } else t.r = upper(t.r, o.v);
+    }
+
+    /// What the depth rule reads: how far ahead the best is; NaN (no margin) for a NaN best or a row all -inf.
+    pub fn margin(t: Top2) f32 {
+        return t.v - t.r;
+    }
+
+    fn upper(a: f32, b: f32) f32 {
+        return if (a != a or a > b) a else b;
+    }
+};
+
+/// raceRow with the runner-up: send's (value, token, runner-up) of the _top2 kernels.
+pub fn raceRowTop2(lg: []const f32, bias: []const f16, key: tri_aux.MarkovKey, position: u64, id0: u32) Top2 {
+    var t: Top2 = .{};
+    for (lg, bias, 0..) |l, b, c| {
+        const score = l + @as(f32, b);
+        const id = id0 + @as(u32, @intCast(c));
+        t.join(.{ .v = if (key.inv_t > 0) score * key.inv_t + raceGumbel(sampling.keyBits(key.seed, position, id)) else score, .i = id });
+    }
+    if (t.i == std.math.maxInt(u32)) t.i = id0;
+    return t;
 }
 
 /// aux.markov_race's pick of one row on the host, the statement of its rule and its GPU test's reference.
@@ -212,7 +268,9 @@ pub const Markov = struct {
             .t_stride = @intCast(ts),       .c_row = @intCast(m.cols),   .s_row = @intCast(m.cols),   .n_rows = @intCast(n),
             .n_cols = @intCast(nc),         .id0 = @intCast(m.seg0 * nc), .step = @intCast(i),
         };
-        if (rc.parts) |f| try raceParts(t, f, .{ .a = a, .pv = sc.pv, .pi = sc.pi, .n_part = @intCast(m.n_part) }) else try race(t, rc.f, a);
+        if (rc.margin) |f| {
+            if (rc.parts != null) try racePartsTop2(t, f, .{ .a = a, .pv = sc.pv, .pi = sc.pi, .n_part = @intCast(m.n_part) }) else try t.runHipBlock("aux.markov_race_top2", f.race, .{ @intCast(n), 1, 1 }, tri_aux.markov_race_block, a);
+        } else if (rc.parts) |f| try raceParts(t, f, .{ .a = a, .pv = sc.pv, .pi = sc.pi, .n_part = @intCast(m.n_part) }) else try race(t, rc.f, a);
         return sc.send;
     }
 
@@ -225,7 +283,9 @@ pub const Markov = struct {
     pub fn steps(m: Markov, t: Tri, lg: u64, out: u64, ts: usize, n: usize, block: usize, count: usize, sc: Scratch, gather: Gather, rc: ?Race) !void {
         for (0..count) |i| {
             const send = if (rc) |r| try m.raceBest(t, r, lg, out, ts, n, block, i, sc) else (try m.localBest(t, lg, out, ts, n, block, i, sc) orelse continue);
-            try m.pick(t, try gather.run(gather.ctx, send, n, i), m.world, out, ts, n, i);
+            const g = try gather.run(gather.ctx, send, n, i);
+            try m.pick(t, g, m.world, out, ts, n, i);
+            if (rc) |r| if (r.margin) |f| try raceMargin(t, f, g, m.world, n, count, i);
         }
     }
 };
@@ -506,6 +566,112 @@ test "a sampled step over a row's tiles: the race's own arguments, the tiles' be
         try std.testing.expectEqual(sc.pi, a.pi);
         try std.testing.expectEqual(@as(i32, @intCast(m.n_part)), a.n_part);
     }
+}
+
+test "a pass that keeps margins (TF_DS_DRAFT_MARGIN): the _top2 race's arguments, then each step's margins of the gathered bests" {
+    const cfg = try modelConfig();
+    var m = try Markov.init(cfg, .{ .rank = 1, .world = tp }, elsewhere, elsewhere, 0x7a00_0000_0000);
+    m.cache = 0x7a00_0000_1000;
+    const Ranks = struct {
+        fn run(_: *anyopaque, _: u64, _: usize, step: usize) anyerror!u64 {
+            return 0x7d00_0000_0000 + 0x1000 * @as(u64, step);
+        }
+    };
+    var ranks: u8 = 0;
+    const gather: Gather = .{ .ctx = &ranks, .run = Ranks.run };
+    const sc: Scratch = .{ .pv = 0x7c00_0000_0000, .pi = 0x7c00_0000_0100, .send = 0x7c00_0000_0200, .stage = 0x7c00_0000_0300 };
+    const f: gpu.Function = undefined; // the log takes the launch
+    const mg: RaceMargin = .{ .race = f, .part = f, .finish = f, .margin = f, .pr = 0x7c00_0000_0400, .out = 0x7c00_0000_0500 };
+    for ([_]?RaceParts{ null, .{ .part = f, .finish = f } }) |parts| {
+        var stock: tri.Log = .{ .gpa = std.testing.allocator };
+        defer stock.deinit();
+        var log: tri.Log = .{ .gpa = std.testing.allocator };
+        defer log.deinit();
+        try m.steps(.{ .log = &stock }, 0x7900_0000_0000, 0x7b00_0000_0000, 4, 3, cfg.dspark_block, 3, sc, gather, .{ .f = f, .keys = 0x7800_0000_0000, .parts = parts });
+        try m.steps(.{ .log = &log }, 0x7900_0000_0000, 0x7b00_0000_0000, 4, 3, cfg.dspark_block, 3, sc, gather, .{ .f = f, .keys = 0x7800_0000_0000, .parts = parts, .margin = mg });
+        const was: []const []const u8 = if (parts == null) &.{ "_bias", "aux.markov_race", "_pick" } else &.{ "_bias", "aux.markov_race_part", "aux.markov_race_finish", "_pick" };
+        const names: []const []const u8 = if (parts == null) &.{ "_bias", "aux.markov_race_top2", "_pick", "aux.markov_margin" } else &.{ "_bias", "aux.markov_race_part_top2", "aux.markov_race_finish_top2", "_pick", "aux.markov_margin" };
+        try std.testing.expectEqual(3 * was.len, stock.items.items.len);
+        try std.testing.expectEqual(3 * names.len, log.items.items.len);
+        for (log.items.items, 0..) |k, j| {
+            const i = j / names.len;
+            const at = j % names.len;
+            try std.testing.expectEqualStrings(names[at], k.name);
+            if (at + 1 == names.len) {
+                try std.testing.expectEqual([3]u32{ 1, 1, 1 }, k.grid);
+                try std.testing.expectEqual(@as(u32, tri_aux.markov_margin_block), k.block);
+                try std.testing.expectEqual(tri_aux.MarkovMarginArgs{ .g = 0x7d00_0000_0000 + 0x1000 * @as(u64, i), .out = mg.out + 4 * i, .o_stride = 3, .n_rows = 3, .world = tp }, log.hipArgs(tri_aux.MarkovMarginArgs, j));
+                continue;
+            }
+            // every launch before it: the switch-off one's grid, block and arguments
+            const b = i * was.len + at;
+            try std.testing.expectEqualStrings(was[at], stock.items.items[b].name);
+            try std.testing.expectEqual(stock.items.items[b].grid, k.grid);
+            try std.testing.expectEqual(stock.items.items[b].block, k.block);
+            if (at == 0 or at + 2 == names.len) continue;
+            if (parts == null) {
+                try std.testing.expectEqual(stock.hipArgs(tri_aux.MarkovRaceArgs, b), log.hipArgs(tri_aux.MarkovRaceArgs, j));
+            } else {
+                const a = log.hipArgs(tri_aux.MarkovRaceTop2Args, j);
+                try std.testing.expectEqual(stock.hipArgs(tri_aux.MarkovRacePartsArgs, b), a.p);
+                try std.testing.expectEqual(mg.pr, a.pr);
+            }
+        }
+    }
+}
+
+test "the runner-up: the second value in the race's order, the same over any split of the row between ranks and tiles" {
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    var prng: std.Random.DefaultPrng = .init(20261223);
+    const rnd = prng.random();
+    var lg: [96]f32 = undefined;
+    var bias: [96]f16 = undefined;
+    for (0..400) |case| {
+        for (&lg) |*x| x.* = @floatFromInt(rnd.intRangeAtMost(i32, -20, 20)); // ties too
+        for (&bias) |*x| x.* = @floatFromInt(rnd.intRangeAtMost(i32, -2, 2));
+        switch (case % 8) {
+            5 => lg[rnd.uintLessThan(usize, 96)] = nan,
+            6 => @memset(&lg, -inf),
+            7 => { // one finite column
+                @memset(&lg, -inf);
+                lg[rnd.uintLessThan(usize, 96)] = 1;
+            },
+            else => {},
+        }
+        const key: tri_aux.MarkovKey = .{ .seed = case, .position = 7, .inv_t = if (case % 2 == 0) 0 else 1.25 };
+        const whole = raceRowTop2(&lg, &bias, key, 9, 1000);
+        // the winner is raceRow's; the runner-up is raceRow's best with the winner's column gone
+        const best = raceRow(&lg, &bias, key, 9, 1000);
+        try std.testing.expectEqual(best[1], whole.i);
+        try std.testing.expectEqual(@as(u32, @bitCast(best[0])), @as(u32, @bitCast(whole.v)));
+        const w = whole.i - 1000;
+        const left = raceRow(lg[0..w], bias[0..w], key, 9, 1000);
+        const right = raceRow(lg[w + 1 ..], bias[w + 1 ..], key, 9, whole.i + 1);
+        const second = if (raceBetter(left[0], left[1], right[0], right[1])) left[0] else right[0];
+        try std.testing.expect(second == whole.r or (std.math.isNan(second) and std.math.isNan(whole.r)));
+        // two ranks' halves, and four tiles, joined
+        for ([_]usize{ 48, 24 }) |part| {
+            var t: Top2 = .{};
+            var c: usize = 0;
+            while (c < 96) : (c += part) t.join(raceRowTop2(lg[c..][0..part], bias[c..][0..part], key, 9, @intCast(1000 + c)));
+            try std.testing.expectEqual(whole.i, t.i);
+            try std.testing.expectEqual(@as(u32, @bitCast(whole.v)), @as(u32, @bitCast(t.v)));
+            try std.testing.expect(t.r == whole.r or (std.math.isNan(t.r) and std.math.isNan(whole.r)));
+        }
+        switch (case % 8) {
+            5, 6 => try std.testing.expect(std.math.isNan(whole.margin())), // no margin: the confidence alone
+            7 => try std.testing.expect(std.math.isPositiveInf(whole.margin())),
+            else => try std.testing.expect(whole.margin() >= 0),
+        }
+    }
+    // the losing rank's best above the winning rank's runner-up, and the other way
+    var t: Top2 = .{ .v = 5, .i = 3, .r = 1 };
+    t.join(.{ .v = 4, .i = 70000, .r = 3.5 });
+    try std.testing.expectEqual(@as(f32, 1), t.margin());
+    t = .{ .v = 2, .i = 3, .r = 1 };
+    t.join(.{ .v = 5, .i = 70000, .r = 3 });
+    try std.testing.expectEqual(@as(f32, 2), t.margin());
 }
 
 test "raceGumbel is the sampler's draw of the same key bits" {

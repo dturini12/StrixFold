@@ -597,6 +597,8 @@ const Lane = struct {
     first: u64 = 0, // the prompt's draw (a handle)
     held: [draft.max_block]u32 = undefined,
     confs: [draft.max_block]f32 = undefined,
+    margins: [draft.max_block]f32 = undefined, // NaN without TF_DS_DRAFT_MARGIN
+    hot: bool = false, // the held drafts were drawn with the stream's key (the margins are in its race's units)
     nheld: usize = 0,
     grammar: ?*grammar.Constraint = null, // the reply's structure (response_format, a required call)
     grammar_rows: u64 = 0, // rows drawn under it, and the host time those draws took (ns)
@@ -604,6 +606,15 @@ const Lane = struct {
     tel: Telemetry = .{},
     seq: u64 = 0, // round_sha's key: the request's number (Lanes.next_seq when its prompt logits were read)
     round: u64 = 0, // and its verify windows so far
+
+    /// The pass's first k drafts of this stream, each with its confidence and margin.
+    fn hold(l: *Lane, drafts: []const i64, confs: []const f32, margins: []const f32, k: usize, hot: bool) void {
+        for (drafts[0..k], l.held[0..k]) |t, *h| h.* = @intCast(t);
+        @memcpy(l.confs[0..k], confs[0..k]);
+        @memcpy(l.margins[0..k], margins[0..k]);
+        l.hot = hot;
+        l.nheld = k;
+    }
 };
 
 /// A request's rounds as the reply's telemetry (engine_api Stats.telemetry_json, the reply's speculative.proposer):
@@ -1573,8 +1584,9 @@ pub const Lanes = struct {
             n += 1;
         }
         if (n == 0) return;
-        // sampled streams that ask for it race their drafts with their keys, when the kit and the Markov loop can
-        const race = sampled and m.draftRaces();
+        // sampled streams that ask for it race their drafts with their keys, when the kit and the Markov loop can; with
+        // TF_DS_DRAFT_MARGIN every pass does (a greedy row of the race drafts _score's token, bit for bit)
+        const race = (sampled or m.dr.?.margin != null) and m.draftRaces();
         if (try self.begin(.pass)) {
             try PassFrame.write(&self.wire, gpa, tokens[0..n], q0[0..n], slots[0..n], steps, if (race) keys[0..n] else null);
             try self.flush();
@@ -1591,17 +1603,14 @@ pub const Lanes = struct {
         }
         const d = &m.dr.?;
         for (asked[0..n], depths[0..n], 0..) |l, k, i| {
-            for (0..k) |j| {
-                l.held[j] = @intCast(d.drafts[i][j]);
-                l.confs[j] = d.confs[i][j];
-            }
-            l.nheld = k;
+            l.hold(&d.drafts[i], &d.confs[i], &d.margins[i], k, race and keys[i].inv_t > 0);
         }
     }
 
     /// The chance that each held draft lands with every earlier one, as the round loop's allocation reads it: the
     /// running product of the confidences' sigmoids (multi.py's conf rule: a sigmoid is the draft's survival once
-    /// the earlier drafts survived, and the prefix survivals' sum is the expected kept drafts; draft.chooseK).
+    /// the earlier drafts survived, and the prefix survivals' sum is the expected kept drafts; draft.chooseK), or of
+    /// the chances from the confidences and the race margins (TF_DS_DRAFT_MARGIN).
     fn probabilitiesFn(ptr: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
         const self = of(ptr);
         const l = self.streams.getPtr(s) orelse return false;
@@ -1610,7 +1619,7 @@ pub const Lanes = struct {
             for (out, 0..) |*o, j| o.* = if (j < k) 1.0 else 0.0;
             return true;
         }
-        survivals(l.confs[0..out.len], out);
+        marginSurvivals(l.confs[0..out.len], l.margins[0..out.len], l.hot, out);
         return true;
     }
 
@@ -2268,6 +2277,39 @@ pub fn survivals(conf: []const f32, out: []f64) void {
     }
 }
 
+/// TF_DS_DRAFT_MARGIN's landing chance of the draft of step j once the earlier ones landed:
+/// sigmoid(b0 + b1 c + b2 m + b3 m^2 + b4 m hot + b5 c m + s[j] + b6 hot), c the confidence logit within +-12,
+/// m = log(margin + 0.05), hot 1 for a draft drawn with its stream's key, else 0.
+const MarginChance = struct {
+    b: [7]f64,
+    s: [draft.max_block]f64, // steps past the fifth: the fifth's
+
+    /// Fitted offline on recorded coding requests, greedy and sampled (the seed-aware drafting study, 2026-12-23), for
+    /// this drafter and checkpoint: another drafter needs its own fit. (b1 = 1, the rest 0: the confidence's sigmoid.)
+    const table: MarginChance = .{
+        .b = .{ -0.110483, 0.741707, 0.775765, 0.203557, -0.023169, 0.089413, -0.179709 },
+        .s = .{ 0, -0.161422, -0.165268, -0.213369, -0.218903, -0.218903, -0.218903, -0.218903 },
+    };
+
+    fn logit(t: *const MarginChance, conf: f32, margin: f32, step: usize, hot: bool) f64 {
+        if (!std.math.isFinite(margin) or !std.math.isFinite(conf)) return conf; // the confidence alone
+        const b = &t.b;
+        const c = std.math.clamp(@as(f64, conf), -12, 12);
+        const m = @log(@as(f64, margin) + 0.05);
+        const h: f64 = @floatFromInt(@intFromBool(hot));
+        return b[0] + b[1] * c + b[2] * m + b[3] * m * m + b[4] * m * h + b[5] * c * m + t.s[step] + b[6] * h;
+    }
+};
+
+/// survivals of the chances MarginChance gives; without margins (NaN) survivals' own numbers.
+fn marginSurvivals(conf: []const f32, margins: []const f32, hot: bool, out: []f64) void {
+    var surv: f64 = 1.0;
+    for (out, conf[0..out.len], margins[0..out.len], 0..) |*o, cf, mg, j| {
+        surv *= 1.0 / (1.0 + exp(-MarginChance.table.logit(cf, mg, j, hot)));
+        o.* = surv;
+    }
+}
+
 /// TF_DS_TEST_FAULT (recovery tests only; unset: never): one injected image-path failure, the first time it is reached.
 const Fault = enum {
     tower, // rank 0 refuses a picture at its prompt pass
@@ -2874,6 +2916,50 @@ test "draft chances are the prefix survivals chooseK sums" {
     try std.testing.expectApproxEqAbs(@as(f64, 0.5), out[0], 1e-12);
     try std.testing.expectApproxEqAbs(@as(f64, 0.25), out[1], 1e-12);
     try std.testing.expectApproxEqAbs(0.25 / (1.0 + @exp(@as(f64, -2.0))), out[2], 1e-12);
+}
+
+test "TF_DS_DRAFT_MARGIN: a landing chance is the stated formula; no finite margin or confidence, the confidence's sigmoid" {
+    const t: MarginChance = .{ .b = .{ 0.5, 0.75, -0.25, 0.125, 0.3, -0.05, 0.2 }, .s = .{ 0, 0.1, 0.2, 0.3, 0.4, 0.4, 0.4, 0.4 } };
+    // margin 0.95: m = log 1 = 0
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5 + 0.75 * 2.0 + 0.2), t.logit(2.0, 0.95, 2, false), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5 + 0.75 * 2.0 + 0.2 + 0.2), t.logit(2.0, 0.95, 2, true), 1e-6);
+    // the confidence held within 12, and every term of the margin
+    const m = @log(@as(f64, 3.05));
+    try std.testing.expectApproxEqAbs(0.5 + 0.75 * 12.0 - 0.25 * m + 0.125 * m * m + 0.3 * m - 0.05 * 12.0 * m + 0.2, t.logit(40.0, 3.0, 0, true), 1e-6);
+    try std.testing.expectApproxEqAbs(0.5 - 0.75 * 12.0 - 0.25 * m + 0.125 * m * m + 0.05 * 12.0 * m, t.logit(-40.0, 3.0, 0, false), 1e-6);
+    try std.testing.expect(std.math.isFinite(t.logit(0, 0, 0, true))); // a tie
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    for ([_]f32{ nan, inf, -inf }) |x| try std.testing.expectEqual(@as(f64, 1.5), t.logit(1.5, x, 3, true));
+    for ([_]f32{ inf, -inf }) |x| try std.testing.expectEqual(@as(f64, x), t.logit(x, 1.0, 3, true));
+    // the switch off: survivals' bits
+    const conf = [_]f32{ 1.7, -0.3, 14.5, -13.0, 0.0 };
+    var a: [5]f64 = undefined;
+    var b: [5]f64 = undefined;
+    survivals(&conf, &a);
+    for ([_]bool{ false, true }) |hot| {
+        marginSurvivals(&conf, &@as([5]f32, @splat(nan)), hot, &b);
+        try std.testing.expectEqualSlices(f64, &a, &b);
+    }
+    // one draft without a margin falls back alone
+    marginSurvivals(conf[0..2], &.{ 1.0, nan }, true, b[0..2]);
+    try std.testing.expectApproxEqAbs(b[0] / (1.0 + @exp(@as(f64, 0.3))), b[1], 1e-6);
+}
+
+test "a lane's held drafts keep their confidences and margins together" {
+    var l: Lane = .{ .slot = 0, .base = 0, .end = 0 };
+    l.hold(&.{ 11, 12, 13, 14, 15 }, &.{ 1, 2, 3, 4, 5 }, &.{ 0.1, 0.2, 0.3, 0.4, 0.5 }, 4, true);
+    try std.testing.expectEqual(@as(usize, 4), l.nheld);
+    try std.testing.expectEqualSlices(u32, &.{ 11, 12, 13, 14 }, l.held[0..4]);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, l.confs[0..4]);
+    try std.testing.expectEqualSlices(f32, &.{ 0.1, 0.2, 0.3, 0.4 }, l.margins[0..4]);
+    try std.testing.expect(l.hot);
+    // the next pass's replace all of them
+    l.hold(&.{ 21, 22 }, &.{ -1, -2 }, &.{ std.math.nan(f32), 7 }, 2, false);
+    try std.testing.expectEqual(@as(usize, 2), l.nheld);
+    try std.testing.expectEqualSlices(u32, &.{ 21, 22 }, l.held[0..2]);
+    try std.testing.expectEqualSlices(f32, &.{ -1, -2 }, l.confs[0..2]);
+    try std.testing.expect(std.math.isNan(l.margins[0]) and l.margins[1] == 7 and !l.hot);
 }
 
 test "extents take the first chunk-aligned gap" {

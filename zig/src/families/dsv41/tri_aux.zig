@@ -85,6 +85,12 @@ pub const MarkovRacePartsArgs = extern struct { a: MarkovRaceArgs, pv: u64, pi: 
 pub const markov_race_part_block = 256;
 pub const markov_race_finish_block = 64;
 
+/// tf_ds_aux_markov_race_top2_args: the tiles' race with their runner-ups, pr fp32 [n_rows, n_part] (TF_DS_DRAFT_MARGIN).
+pub const MarkovRaceTop2Args = extern struct { p: MarkovRacePartsArgs, pr: u64 };
+/// tf_ds_aux_markov_margin_args: each row's margin of the ranks' gathered bests g fp32 [world, n_rows, 4] into out.
+pub const MarkovMarginArgs = extern struct { g: u64, out: u64, o_stride: i64, n_rows: i32, world: i32 };
+pub const markov_margin_block = 32;
+
 /// Fast HIP MoE router (aux.route_parts): replaces Triton _route_parts (kc > 0) and _route (kc == 0) for ne <= 512.
 pub const RoutePartsArgs = extern struct {
     s: u64,
@@ -203,6 +209,10 @@ pub const Aux = struct {
     markov_race: ?gpu.Function = null, // the drafter's Markov step of a sampled pass (tri_markov.raceBest; no Triton form)
     markov_race_part: ?gpu.Function = null, // the same step over a row's tiles (TF_DS_MARKOV_RACE_PARTS), then
     markov_race_finish: ?gpu.Function = null, // the tiles' reduce
+    markov_race_top2: ?gpu.Function = null, // the three with the runner-up's value too (TF_DS_DRAFT_MARGIN)
+    markov_race_part_top2: ?gpu.Function = null,
+    markov_race_finish_top2: ?gpu.Function = null,
+    markov_margin: ?gpu.Function = null, // the ranks' bests and runner-ups into each row's margin
 };
 
 /// aux.index_rows' grid: groups of 8 rows by key-tile ranges, about 240 workgroups in all.
