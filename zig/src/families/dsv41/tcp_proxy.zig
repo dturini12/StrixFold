@@ -17,7 +17,8 @@
 //! Settings (environment, both ranks, in the handshake): TF_COLL_SLOTS (8), TF_COLL_SLOT_MIB (4.25: a 16-row head
 //! gather fits), TF_COLL_PROXY_CPU (6), TF_COLL_PROXY_STRIPE_KIB (0: every slot gather on the first cable; N: with
 //! TF_TP_STRIPE, a slot gather of at least N KiB is split, its second half moved over the second cable by a second
-//! proxy thread on TF_COLL_PROXY_CPU2, default 7), plus tcp_coll.zig's.
+//! proxy thread on TF_COLL_PROXY_CPU2, default 7), plus tcp_coll.zig's. This rank's own, not in the handshake:
+//! TF_COLL_PIECE_KIB (0 to 63, default 0: whole): the proxy threads send a cable's payload of up to 64 KiB in pieces of N KiB.
 const std = @import("std");
 const builtin = @import("builtin");
 const gpu = @import("gpu");
@@ -547,15 +548,19 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     const proxy_cpu: i32 = @intCast(try envU("TF_COLL_PROXY_CPU", 6));
     const proxy_cpu2: i32 = @intCast(try envU("TF_COLL_PROXY_CPU2", 7));
     const stripe_kib = try envU("TF_COLL_PROXY_STRIPE_KIB", 0);
+    const piece_kib = try envU("TF_COLL_PIECE_KIB", 0);
+    if (piece_kib >= wire.piece_max >> 10) return error.BadSetting;
     var extra_buf: [128]u8 = undefined;
     const extra = try std.fmt.bufPrint(&extra_buf, "kind=proxy slots={d} slot_kib={d} proxy_stripe_kib={d}", .{ nslot, slot_kib, stripe_kib });
     const se = try tcp_coll.handshake(fan, id, extra);
     // the proxy's own links past tcp_host's data ports: thunderbolt0 (the control link's address), and with a stripe
     // size the session's second cable, its own wire for the second thread
-    var w = try wire.Wire.open(@intCast(id.rank), se.addrs[0..1], se.settings.data_port + 8, se.epoch, se.settings.opt);
+    var opt = se.settings.opt;
+    opt.piece = piece_kib << 10;
+    var w = try wire.Wire.open(@intCast(id.rank), se.addrs[0..1], se.settings.data_port + 8, se.epoch, opt);
     errdefer w.close(std.time.ns_per_s);
     var w2: ?wire.Wire = if (stripe_kib > 0 and se.links > 1)
-        try wire.Wire.open(@intCast(id.rank), se.addrs[1..2], se.settings.data_port + 9, se.epoch, se.settings.opt)
+        try wire.Wire.open(@intCast(id.rank), se.addrs[1..2], se.settings.data_port + 9, se.epoch, opt)
     else
         null;
     errdefer if (w2) |*x| x.close(std.time.ns_per_s);
@@ -612,6 +617,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     } else {
         std.log.info("collectives: tcp_proxy with {d} slots of {d} KiB (coherent slab {d} MiB), proxy thread on CPU {d}; larger gathers through tcp_host", .{ nslot, slot_bytes >> 10, slab.bytes.len >> 20, proxy_cpu });
     }
+    if (piece_kib > 0) std.log.info("collectives: a cable's payload of up to {d} KiB is sent in pieces of {d} KiB (TF_COLL_PIECE_KIB)", .{ wire.piece_max >> 10, piece_kib });
     return t.coll_();
 }
 
@@ -711,17 +717,24 @@ fn socketPair() ![2]c.fd_t {
 /// The two ranks' wires over a socketpair; with `stripe_min`, a second socketpair as the second cable, and gathers of
 /// at least that many bytes split over the two (Rank.runSecond moves the second halves).
 fn rankPair(gpa: std.mem.Allocator, stripe_min: ?u64) ![2]*Rank {
+    return rankPairPieces(gpa, stripe_min, .{ 0, 0 });
+}
+
+/// rankPair with each rank's own piece size (TF_COLL_PIECE_KIB).
+fn rankPairPieces(gpa: std.mem.Allocator, stripe_min: ?u64, pieces: [2]usize) ![2]*Rank {
     const epoch: [16]u8 = @splat(3);
     const opt: wire.Options = .{ .busy_poll_us = 0, .rto_min_us = 0, .progress_ns = 500 * std.time.ns_per_ms };
+    var opts = [_]wire.Options{ opt, opt };
+    for (&opts, pieces) |*o, n| o.piece = n;
     const sv = try socketPair();
     const a = try gpa.create(Rank);
     const b = try gpa.create(Rank);
-    a.* = .{ .w = wire.Wire.fromFds(0, &.{sv[0]}, epoch, opt) };
-    b.* = .{ .w = wire.Wire.fromFds(1, &.{sv[1]}, epoch, opt) };
+    a.* = .{ .w = wire.Wire.fromFds(0, &.{sv[0]}, epoch, opts[0]) };
+    b.* = .{ .w = wire.Wire.fromFds(1, &.{sv[1]}, epoch, opts[1]) };
     if (stripe_min) |m| {
         const sv2 = try socketPair();
-        a.w2 = wire.Wire.fromFds(0, &.{sv2[0]}, epoch, opt);
-        b.w2 = wire.Wire.fromFds(1, &.{sv2[1]}, epoch, opt);
+        a.w2 = wire.Wire.fromFds(0, &.{sv2[0]}, epoch, opts[0]);
+        b.w2 = wire.Wire.fromFds(1, &.{sv2[1]}, epoch, opts[1]);
         for ([_]*Rank{ a, b }) |r| {
             r.stripe_min = m;
             r.second = .{ .w = &r.w2.?, .tx = &r.tx, .rx = &r.rx, .shared = &r.shared, .stop = &r.stop };
@@ -731,16 +744,22 @@ fn rankPair(gpa: std.mem.Allocator, stripe_min: ?u64) ![2]*Rank {
 }
 
 test "the slab protocol moves every gather through reused slots and stops cleanly" {
-    try slabRun(null);
+    try slabRun(null, .{ 0, 0 });
 }
 
 test "split gathers (TF_COLL_PROXY_STRIPE_KIB): larger ones in two halves over two wires and threads, smaller ones whole" {
-    try slabRun(8192); // the fake gathers are 1,000 to 25,576 bytes: some split, some whole
+    try slabRun(8192, .{ 0, 0 }); // the fake gathers are 1,000 to 25,576 bytes: some split, some whole
 }
 
-fn slabRun(stripe_min: ?u64) !void {
+test "sends in pieces (TF_COLL_PIECE_KIB), alike or different on the two ranks, move every gather through reused slots" {
+    for ([_]?u64{ null, 8192 }) |stripe_min| {
+        for ([_][2]usize{ .{ 4096, 4096 }, .{ 16384, 16384 }, .{ 24576, 0 }, .{ 777, 4096 } }) |pieces| try slabRun(stripe_min, pieces);
+    }
+}
+
+fn slabRun(stripe_min: ?u64, pieces: [2]usize) !void {
     const gpa = testing.allocator;
-    const rk = try rankPair(gpa, stripe_min);
+    const rk = try rankPairPieces(gpa, stripe_min, pieces);
     defer for (rk) |r| {
         r.close();
         gpa.destroy(r);

@@ -70,6 +70,9 @@ serve_load() {
     *) die "TRANSPORT must be tcp or rdma, not $TRANSPORT";;
   esac
   case $COLL_KIND in host|proxy|rdma) ;; *) die "COLL_KIND must be host or proxy (over tcp), not $COLL_KIND";; esac
+  COLL_PIECE_KIB=${COLL_PIECE_KIB:-0}
+  [[ $COLL_PIECE_KIB =~ ^([0-9]|[1-5][0-9]|6[0-3])$ ]] || die "COLL_PIECE_KIB must be a whole number of KiB from 0 (off) to 63, not $COLL_PIECE_KIB"
+  [ "$COLL_PIECE_KIB" = 0 ] || [ "$COLL_KIND" = proxy ] || die "COLL_PIECE_KIB needs COLL_KIND=proxy (over tcp), not $COLL_KIND"
   [ "$GRAPHS" = 0 ] || [ "$COLL_KIND" = proxy ] || [ "$COLL_KIND" = rdma ] || die "GRAPHS=1 needs COLL_KIND=proxy or TRANSPORT=rdma (tcp_host is not capturable)"
   [ "$GRAPHS" = 0 ] || [ "$COLL_KIND" = host ] || [ $((ROUND_ROWS * 64640 * 4)) -le $((COLL_SLOT_KIB * 1024)) ] ||
     die "GRAPHS=1: the head gather at ROUND_ROWS=$ROUND_ROWS ($((ROUND_ROWS * 64640 * 4)) B) exceeds COLL_SLOT_KIB=$COLL_SLOT_KIB"
@@ -299,6 +302,7 @@ serve_env() {
     [ -n "${COLL_BULK_PRODUCER_POLL_US:-}" ] && SERVE_ENV+=(TF_COLL_BULK_PRODUCER_POLL_US="$COLL_BULK_PRODUCER_POLL_US")
   fi
   [ "$COLL_KIND" = proxy ] && SERVE_ENV+=(TF_COLL_PROXY_STRIPE_KIB="${COLL_PROXY_STRIPE_KIB:-0}" TF_COLL_PROXY_CPU2="${COLL_PROXY_CPU2:-7}")
+  if [ "$COLL_PIECE_KIB" != 0 ]; then SERVE_ENV+=(TF_COLL_PIECE_KIB="$COLL_PIECE_KIB"); fi
   if [ "$TRANSPORT" = rdma ]; then
     SERVE_ENV+=(TF_RDMA_GID_INDEX="$RDMA_GID")
     [ -n "$RDMA_DEV0" ] && SERVE_ENV+=(TF_RDMA_DEVICES="$RDMA_DEV0,$RDMA_DEV1")   # rank order: rank 0's, rank 1's
