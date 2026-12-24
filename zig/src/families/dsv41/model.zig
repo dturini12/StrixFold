@@ -605,6 +605,14 @@ pub const Model = struct {
         tri_hc.fold_mix = try tri_hc.foldSetting(if (std.c.getenv(tri_hc.fold_env)) |v| std.mem.span(v) else null, gpu.backend == .hip and o.world == 2, gpu.backend == .hip and m.kit.find("coll.collect_hc_mix_part", &.{}) != null);
         if (tri_hc.fold_mix) std.log.info("dsv41: " ++ tri_hc.fold_env ++ "=1: a gather's collect and the mixes behind it in one launch", .{});
 
+        // TF_COLL_FOLD_LATE, likewise (the transport is asked once it is open)
+        tri_hc.late_rows = 0;
+        tri_hc.late_rows = tri_hc.lateSetting(if (std.c.getenv(tri_hc.late_env)) |v| std.mem.span(v) else null, gpu.backend == .hip and m.kit.find("coll.collect_hc_row", &.{}) != null) catch |err| {
+            std.log.err("dsv41: " ++ tri_hc.late_env ++ " takes 0 or the least rows, 1 to 64, and needs " ++ tri_hc.fold_env ++ "=1 and a kit with coll.collect_hc_row", .{});
+            return err;
+        };
+        if (tri_hc.late_rows != 0) std.log.info("dsv41: " ++ tri_hc.late_env ++ "={d}: from {d} rows on a site's mixes run behind the next gather's stage", .{ tri_hc.late_rows, tri_hc.late_rows });
+
         // TF_DS_DRAFT_VOCAB's order, whose hash the handshake compares
         var draft_lists: ?short_vocab.Lists = if (draft_arms) |arms| try m.draftLists(o, arms) else null;
         errdefer if (draft_lists) |*l| l.deinit();
@@ -628,6 +636,10 @@ pub const Model = struct {
         errdefer m.coll.close();
         logPhase(io, t_coll, "collectives bootstrap and handshake", 0);
         if (o.graphs and !m.coll.capturable) return error.GraphsNeedCapturableCollective;
+        if (tri_hc.late_rows != 0 and !m.coll.canHcRow()) {
+            std.log.err("dsv41: " ++ tri_hc.late_env ++ "={d} needs a device proxy (TF_COLL_KIND=proxy or rdma)", .{tri_hc.late_rows});
+            return error.BadSetting;
+        }
         // TF_DS_COLL_TIME (coll.Timer): every rank checks the value, rank 0 times its calls (lanes logs them)
         if (try coll.Timer.parseMode(if (std.c.getenv("TF_DS_COLL_TIME")) |v| std.mem.span(v) else null)) |mode| {
             if (o.graphs) return error.CollTimeNeedsEagerRounds; // a replayed graph makes no host call to time
@@ -1011,7 +1023,7 @@ pub const Model = struct {
     /// This rank's side of the peers' handshake (coll.Identity): the kit, the modalities, and the settings that decide
     /// which collectives it issues and their sizes, as text in `buf`.
     fn identity(m: *const Model, o: Options, buf: []u8) !coll.Identity {
-        var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @intFromEnum(o.modalities), .plan = "", .draft_margin = m.draft_margin, .fold_mix = tri_hc.fold_mix, .draft_vocab = m.draft_vocab };
+        var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @intFromEnum(o.modalities), .plan = "", .draft_margin = m.draft_margin, .fold_mix = tri_hc.fold_mix, .fold_late = tri_hc.late_rows, .draft_vocab = m.draft_vocab };
         if (gpu.backend == .hip) {
             id.kit_abi = gpu.kit.abi_version;
             id.kit_sha256 = m.kit.manifest_sha256;

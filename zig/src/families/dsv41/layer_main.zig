@@ -641,6 +641,7 @@ pub fn main(init: std.process.Init) !u8 {
     // the rounds' mixes without the side work (TF_DS_HC_INLINE or --hc-inline, as the server: Round.useSide refuses it)
     dsv41.tri_hc.inline_mix = try dsv41.tri_hc.inlineSetting(hc_inline);
     dsv41.tri_hc.fold_mix = try dsv41.tri_hc.foldSetting(if (std.c.getenv(dsv41.tri_hc.fold_env)) |v| std.mem.span(v) else null, gpu.backend == .hip and world == 2, gpu.backend == .hip and kit.find("coll.collect_hc_mix_part", &.{}) != null);
+    dsv41.tri_hc.late_rows = try dsv41.tri_hc.lateSetting(if (std.c.getenv(dsv41.tri_hc.late_env)) |v| std.mem.span(v) else null, gpu.backend == .hip and kit.find("coll.collect_hc_row", &.{}) != null);
 
     // the weights (the DSpark blocks with --drafts) from the lane's rank cache
     const t0 = std.Io.Timestamp.now(io, .awake);
@@ -681,8 +682,10 @@ pub fn main(init: std.process.Init) !u8 {
             .modalities = 0, // text: the gate runs no vision tower
             .plan = try std.fmt.bufPrint(&plan, "gate=tf-dsv41-layer layers={d} chunks={d} check_from={d} rounds={d} drafts={d} anchor={} light={} replay_cut={} aux={s}{s}", .{ layers, chunks, check_from, rounds, budgets.len, anchor, light, !no_replay_cut, aux_which.name(&aux_name), if (dsv41.tri_hc.inline_mix) " hc_inline=1" else "" }),
             .fold_mix = dsv41.tri_hc.fold_mix,
+            .fold_late = dsv41.tri_hc.late_rows,
         };
         coll_ = try dsv41.tcp_coll.open(gpa, io, &ctx, kit, &fan.?, &id);
+        if (dsv41.tri_hc.late_rows != 0 and !coll_.canHcRow()) return error.BadSetting;
     }
     defer if (gpu.backend == .cuda and !replay_gather) nccl.deinit();
     defer if (gpu.backend == .hip and !replay_gather) coll_.close(); // (before the links: defers run in reverse)

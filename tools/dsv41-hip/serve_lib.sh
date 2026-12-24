@@ -195,6 +195,10 @@ serve_load() {
   COLL_FOLD_HCPRE2=${COLL_FOLD_HCPRE2:-0}
   case "$COLL_FOLD_HCPRE2" in 0|1) ;; *) die "COLL_FOLD_HCPRE2 must be 0 or 1, not $COLL_FOLD_HCPRE2";; esac
   [ "$COLL_FOLD_HCPRE2" = 0 ] || [ "$HC_INLINE" = 1 ] || die "COLL_FOLD_HCPRE2=1 needs HC_INLINE=1 (with the mixes on the side stream there is no mix behind a gather)"
+  COLL_FOLD_LATE=${COLL_FOLD_LATE:-0}
+  [[ $COLL_FOLD_LATE =~ ^(0|[1-9][0-9]?)$ ]] && [ "$COLL_FOLD_LATE" -le 64 ] || die "COLL_FOLD_LATE must be 0 or a row count from 1 to 64, not $COLL_FOLD_LATE"
+  [ "$COLL_FOLD_LATE" = 0 ] || [ "$COLL_FOLD_HCPRE2" = 1 ] || die "COLL_FOLD_LATE=$COLL_FOLD_LATE needs COLL_FOLD_HCPRE2=1"
+  [ "$COLL_FOLD_LATE" = 0 ] || [ "$COLL_KIND" != host ] || die "COLL_FOLD_LATE=$COLL_FOLD_LATE needs COLL_KIND=proxy or TRANSPORT=rdma"
   case "$DENSE_KERNEL" in 0|r|rp|rows) ;; *) die "DENSE_KERNEL must be 0, r, rp, or rows, not $DENSE_KERNEL";; esac
   case "$EXPERTS_FUSED" in ""|0|1) ;; *) die "EXPERTS_FUSED must be empty, 0, or 1, not $EXPERTS_FUSED";; esac
   EXPERTS_SPLIT_ROWS=${EXPERTS_SPLIT_ROWS:-0}
@@ -423,6 +427,8 @@ serve_env() {
   if [ "$HC_INLINE" = 1 ]; then SERVE_ENV+=(TF_DS_HC_INLINE=1); fi
   # a gather's collect and the mixes behind it in one launch, both ranks (compared in the handshake); nothing when off
   if [ "$COLL_FOLD_HCPRE2" = 1 ]; then SERVE_ENV+=(TF_COLL_FOLD_HCPRE2=1); fi
+  # the least rows whose mixes wait for the next gather, both ranks (compared too); nothing when off
+  if [ "$COLL_FOLD_LATE" != 0 ]; then SERVE_ENV+=(TF_COLL_FOLD_LATE="$COLL_FOLD_LATE"); fi
   # the drafter's sampled Markov step over a row's tiles, both ranks (the same bits either way: not in the handshake)
   if [ "$MARKOV_RACE_PARTS" = 1 ]; then SERVE_ENV+=(TF_DS_MARKOV_RACE_PARTS=1); fi
   # the drafter's head on the rows its steps read, both ranks (the same bits and gathers: 1 is not in the handshake's

@@ -91,6 +91,58 @@ pub fn foldSetting(v: ?[]const u8, tp2_hip: bool, has_kernel: bool) error{BadSet
     return true;
 }
 
+/// TF_COLL_FOLD_LATE=N (set by Model.open with fold_mix; the handshake compares it): from N rows on a fold's gather
+/// ends in the next sublayer's input row alone (coll.collect_hc_row: the post, the collapse, the norm, which need the
+/// coefficients of the mix before), and the site's own coefficients follow behind the next gather's stage, where this
+/// stream only waits (Owed). 0: off. Below N rows that wait is shorter than the work.
+pub var late_rows: usize = 0;
+
+/// The engine's variable for late_rows.
+pub const late_env = "TF_COLL_FOLD_LATE";
+
+pub fn lateAt(rows: usize) bool {
+    return late_rows != 0 and rows >= late_rows;
+}
+
+/// late_rows' value on this build: unset, "" or 0 off, else 1 to 64 rows; refused where nothing could take it.
+pub fn lateSetting(v: ?[]const u8, has_kernel: bool) error{BadSetting}!usize {
+    const s = v orelse return 0;
+    if (s.len == 0) return 0;
+    for (s) |ch| if (ch < '0' or ch > '9') return error.BadSetting;
+    const n = std.fmt.parseInt(usize, s, 10) catch return error.BadSetting;
+    if (n > 64) return error.BadSetting;
+    if (n == 0) return 0;
+    if (!fold_mix) {
+        std.log.warn("dsv41: " ++ late_env ++ "={d} needs " ++ fold_env ++ "=1", .{n});
+        return error.BadSetting;
+    }
+    if (!has_kernel) {
+        std.log.warn("dsv41: " ++ late_env ++ "={d}: the kit has no coll.collect_hc_row", .{n});
+        return error.BadSetting;
+    }
+    return n;
+}
+
+/// A site's coefficients, not computed yet: its stored streams' mixes and Sinkhorn into pre_out, post and comb. Nothing
+/// reads those before the next gather's post, so whoever begins that gather settles them behind its stage.
+pub const Owed = struct {
+    src: u64,
+    fn_w: u64,
+    scale: u64,
+    base: u64,
+    pre_out: u64,
+    post: u64,
+    comb: u64,
+    part: u64,
+    rows: usize,
+
+    pub fn settle(o: *?Owed, t: Tri, c: anytype) !void {
+        const w = o.* orelse return;
+        o.* = null;
+        try hcCoef(t, w.src, w.fn_w, w.scale, w.base, c.eps, c.hc_eps, c.hc_iters, w.pre_out, w.post, w.comb, w.part, w.rows, c.hidden);
+    }
+};
+
 /// inline_mix's value from TF_DS_HC_INLINE: unset or "0" off, "1" on, anything else refused.
 pub fn inlineSetting(v: ?[]const u8) error{BadSetting}!bool {
     const s = v orelse return false;
@@ -478,6 +530,24 @@ test "aux.hc_mix_pf takes hc_mix_pf at every row count; Triton keeps another wid
     try std.testing.expectEqual(tri_aux.hcGrid(64), it[2].grid);
     try std.testing.expectEqualStrings("_hc_mix_pf", it[3].name);
     try std.testing.expectEqualStrings("_hc_mix_pf", it[4].name);
+}
+
+test "TF_COLL_FOLD_LATE: a row count, 0 off; refused without the fold or the kernel" {
+    const was = .{ fold_mix, late_rows };
+    defer fold_mix, late_rows = was;
+    fold_mix = true;
+    for ([_]?[]const u8{ null, "", "0" }) |v| try std.testing.expectEqual(@as(usize, 0), try lateSetting(v, false));
+    try std.testing.expectEqual(@as(usize, 3), try lateSetting("3", true));
+    try std.testing.expectEqual(@as(usize, 64), try lateSetting("64", true));
+    for ([_][]const u8{ "65", "-1", "on", "+3", "3 ", "1_0" }) |v| try std.testing.expectError(error.BadSetting, lateSetting(v, true));
+    try std.testing.expectError(error.BadSetting, lateSetting("3", false));
+    fold_mix = false;
+    try std.testing.expectError(error.BadSetting, lateSetting("3", true));
+    try std.testing.expectEqual(@as(usize, 0), try lateSetting("0", true));
+    late_rows = 3;
+    try std.testing.expect(!lateAt(2) and lateAt(3) and lateAt(16));
+    late_rows = 0;
+    try std.testing.expect(!lateAt(1) and !lateAt(16));
 }
 
 test "TF_COLL_FOLD_HCPRE2: off unless 1, and 1 refused where no gather could take it" {

@@ -366,6 +366,8 @@ pub const Drafter = struct {
     ao: u64,
     apos: u64,
     arows: u64,
+    owed: ?tri_hc.Owed = null, // the last mix's coefficients, still to compute (tri_hc.late_rows): settled in gatherBegin
+    late: bool = false, // whether this pass's mixes behind a gather leave theirs owed
     pf: ?*round.Round = null, // TF_DS_DRAFT_PREFETCH: the rounds' prefetch stream, forked under the stages' gathers
     pf_wo: bool = false, // =2: and behind wq_b, the stage's wo_a and wo_b
     head_mode: HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS
@@ -412,6 +414,8 @@ pub const Drafter = struct {
         dr.short = null;
         dr.on_list = false;
         dr.pf = null;
+        dr.owed = null;
+        dr.late = false;
         dr.head_mode = .off;
         dr.head_checked = 0;
         dr.conf_kernel = null;
@@ -648,7 +652,8 @@ pub const Drafter = struct {
         const gate = @as(u64, lay.experts.count - 1) * c.hidden;
         // past decode_rows rows the gate reads its fp32 copy (moe)
         const gw: [2]u64 = if (R <= tri.decode_rows) .{ lay.gate_w, gate * 2 } else .{ dr.gate_f[j], gate * 4 };
-        try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], round.hcFnBytes(c) }, gw, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, round.prefetch_budget / 2, true);
+        const fw, const left = round.warmMix(lay.hc_ffn[0], c, round.prefetch_budget / 2, dr.late);
+        try rd.prefetch(e, &.{ fw, gw, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, left, true);
     }
 
     /// The prefetch under stage j's MoE gather: the next stage's attention mix and input linears, after the last the head.
@@ -656,7 +661,8 @@ pub const Drafter = struct {
         const rd = dr.pf orelse return;
         if (j + 1 == dr.ds.blocks.len) return rd.prefetch(e, &.{if (dr.on_list) dr.short.?.first() else round.linearBytes(e.w.head)}, round.prefetch_budget, true);
         const nx = dr.ds.blocks[j + 1];
-        try rd.prefetch(e, &.{ .{ nx.hc_attn[0], round.hcFnBytes(e.c) }, round.linearBytes(nx.wq_a), round.linearBytes(nx.wkv), round.linearBytes(nx.wq_b) }, round.prefetch_budget, true);
+        const fw, const left = round.warmMix(nx.hc_attn[0], e.c, round.prefetch_budget, dr.late);
+        try rd.prefetch(e, &.{ fw, round.linearBytes(nx.wq_a), round.linearBytes(nx.wkv), round.linearBytes(nx.wq_b) }, left, true);
     }
 
     /// The prefetch behind stage j's wq_b: its wo_a and wo_b (the rounds' first launch of a layer).
@@ -682,9 +688,10 @@ pub const Drafter = struct {
     }
 
     /// The begin half of `gather`, for a gather whose end is fused into the kernel behind it.
-    fn gatherBegin(dr: *Drafter, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !coll.Coll.Pending {
-        if (dr.pf) |rd| return rd.gatherBeginPf(e, src, dst, count, site);
-        return e.comm.gatherBegin(site, src, dst, count, .f32, e.s);
+    pub fn gatherBegin(dr: *Drafter, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !coll.Coll.Pending {
+        const p = if (dr.pf) |rd| try rd.gatherBeginPf(e, src, dst, count, site) else try e.comm.gatherBegin(site, src, dst, count, .f32, e.s);
+        try round.settleBegun(e, &dr.owed);
+        return p;
     }
 
     /// TF_DS_DRAFT_HEAD_ROWS, before any pass is captured. The check keeps its second head past the whole one's rows and
@@ -827,6 +834,8 @@ pub const Drafter = struct {
         var pending_fold: ?PendingFold = null;
         const can_fold = probe == null and e.ring == null and two2d(e) == null and e.comm.canFold();
         const can_fold_hcpre2 = can_fold and tri_hc.fold_mix;
+        dr.owed = null; // (a pass that failed may have left one)
+        dr.late = can_fold_hcpre2 and tri_hc.lateAt(R);
         for (dr.ds.blocks, 0..) |lay, j| {
             if (try Probe.reanchor(probe, j, h, pre)) {
                 pending = null;
@@ -1030,15 +1039,20 @@ pub const Drafter = struct {
         }
     }
 
-    const PendingFold = struct { p: coll.Coll.Pending, own: u64, recv: u64 };
+    pub const PendingFold = struct { p: coll.Coll.Pending, own: u64, recv: u64 };
 
     /// pre_mix of _stages_fused: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare
     /// buffer, which becomes the streams; no side stream in the drafter); returns the streams.
-    fn mix(dr: *Drafter, e: *const Engine, h: u64, spare: *u64, pending: *?u64, pending_fold: *?PendingFold, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
+    pub fn mix(dr: *Drafter, e: *const Engine, h: u64, spare: *u64, pending: *?u64, pending_fold: *?PendingFold, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
         const c = e.c;
         if (pending_fold.*) |pf| {
             pending_fold.* = null;
             const h_out = spare.*;
+            if (tri_hc.lateAt(R) and try e.comm.gatherEndHcRow(pf.p, pf.own, h, h_out, dr.post, dr.comb, pre_in, norm, dr.x, c.eps, R, c.hidden, e.s)) {
+                spare.* = h;
+                dr.owed = .{ .src = h_out, .fn_w = params[0], .scale = params[1], .base = params[2], .pre_out = pre_out, .post = dr.post, .comb = dr.comb, .part = dr.part, .rows = R };
+                return h_out;
+            }
             if (try e.comm.gatherEndHcMixPart(pf.p, pf.own, h, h_out, dr.post, dr.comb, params[0], dr.part, R, c.hidden, e.s)) {
                 spare.* = h;
                 return tri_hc.hcPre2Finish(e.t, h_out, params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, null, R, c.hidden);
@@ -1326,7 +1340,10 @@ test "TF_DS_DRAFT_PREFETCH: each stage's gather forks the next weights between i
     rd.pf = null;
     rd.pf_out = false;
     rd.pf_pending = null;
+    rd.owed = null;
     var dr: Drafter = undefined;
+    dr.owed = null;
+    dr.late = false;
     dr.ds.blocks = &blocks;
     dr.gate_f = @splat(0xf000_0000);
     dr.pf = null;
@@ -1364,6 +1381,17 @@ test "TF_DS_DRAFT_PREFETCH: each stage's gather forks the next weights between i
         try dr.gather(&e, 0x5000, 0x6000, 96, .at(.draft_attn, 1));
         try F.expect("BRWLRE");
     }
+    // TF_COLL_FOLD_LATE: without the mixing weights, whose mix runs a gather later, and with that much less in all
+    dr.late = true;
+    for ([_]bool{ true, false }, [_]u64{ round.prefetch_budget / 2, round.prefetch_budget }) |moe_half, budget| {
+        try if (moe_half) dr.warmMoe(&e, 1, 16) else dr.warmNext(&e, 0);
+        var all: u64 = 0;
+        for (rd.pf_pending.?.bytes) |b| all += b;
+        try std.testing.expect(all <= budget - round.hcFnBytes(&c));
+        try std.testing.expectEqual(if (moe_half) blocks[1].gate_w else blocks[1].wq_a.words, rd.pf_pending.?.ptr[0]);
+        rd.pf_pending = null;
+    }
+    dr.late = false;
     // the next stage's under a MoE gather, at most the rounds' budget; the head's first bytes under the last one
     try dr.warmNext(&e, 0);
     var sum: u64 = 0;

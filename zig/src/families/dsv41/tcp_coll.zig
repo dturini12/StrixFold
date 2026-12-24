@@ -435,12 +435,18 @@ const margin_on = "draft_margin=1"; // a rank without margins says nothing: its 
 
 const fold_on = "coll_fold_hcpre2=1"; // likewise: off, the text is the one before the setting
 
+/// The keys of settings that are off say nothing.
+fn lateText(buf: *[32]u8, rows: usize) ![]const u8 {
+    return if (rows == 0) "" else std.fmt.bufPrint(buf, " coll_fold_late={d}", .{rows});
+}
+
 /// This rank's handshake text: the identity and the transport settings, as space-separated key=value pairs.
 fn identityText(buf: []u8, id: *const coll.Identity, s: Settings, data_links: usize) ![]u8 {
+    var lb: [32]u8 = undefined;
     var vb: [32]u8 = undefined; // (nothing without a list, as the margin)
     const vocab: []const u8 = if (id.draft_vocab == 0) "" else try std.fmt.bufPrint(&vb, " draft_vocab={x:0>16}", .{id.draft_vocab});
-    return std.fmt.bufPrint(buf, "world={d} kit_abi={d} kit_sha256={s} modalities={d} {s}{s}{s}{s} wire={d} data_port={d} links={d} stripe_mib={d} rto_min_us={d} progress_ms={d} gpu_wait_s={d} staging={s} pipe_mib={d} chunk_mib={d}", .{
-        id.world,               id.kit_abi,       &id.kit_sha256,                         id.modalities,                     id.plan,             if (id.draft_margin) " " ++ margin_on else "", if (id.fold_mix) " " ++ fold_on else "", vocab, wire.version, s.data_port, data_links,
+    return std.fmt.bufPrint(buf, "world={d} kit_abi={d} kit_sha256={s} modalities={d} {s}{s}{s}{s}{s} wire={d} data_port={d} links={d} stripe_mib={d} rto_min_us={d} progress_ms={d} gpu_wait_s={d} staging={s} pipe_mib={d} chunk_mib={d}", .{
+        id.world,               id.kit_abi,       &id.kit_sha256,                         id.modalities,                     id.plan,             if (id.draft_margin) " " ++ margin_on else "", if (id.fold_mix) " " ++ fold_on else "", try lateText(&lb, id.fold_late), vocab, wire.version, s.data_port, data_links,
         s.opt.stripe_min >> 20, s.opt.rto_min_us, s.opt.progress_ns / std.time.ns_per_ms, s.gpu_wait_ns / std.time.ns_per_s, @tagName(s.staging), s.pipe_min >> 20, s.chunk >> 20,
     });
 }
@@ -612,6 +618,15 @@ test "TF_COLL_FOLD_HCPRE2 in the handshake text: off, the text is the one before
     const on = try identityText(&b, &id, s, 1);
     try std.testing.expect(std.mem.indexOf(u8, on, " p=1 coll_fold_hcpre2=1 wire=") != null);
     try std.testing.expect(compareText(on, on) and !compareText(on, off) and !compareText(off, on));
+    // TF_COLL_FOLD_LATE beside it: its row count too
+    id.fold_late = 3;
+    var x: [1024]u8 = undefined;
+    const three = try identityText(&x, &id, s, 1);
+    try std.testing.expect(std.mem.indexOf(u8, three, " p=1 coll_fold_hcpre2=1 coll_fold_late=3 wire=") != null);
+    id.fold_late = 4;
+    var y: [1024]u8 = undefined;
+    const four = try identityText(&y, &id, s, 1);
+    try std.testing.expect(compareText(three, three) and !compareText(three, four) and !compareText(three, on) and !compareText(on, three));
 }
 
 test "two ranks that differ in the margin mode both refuse the handshake at once, with the same line" {

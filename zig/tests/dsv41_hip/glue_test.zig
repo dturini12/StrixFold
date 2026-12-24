@@ -11,7 +11,8 @@
 //! - the same selection split between two ranks by keys (tri_index.topkKeysPruned, topkMerge) against the whole row's and
 //!   the host's, eager and replayed over changed rows, and both forms' times with the caches swept before each launch;
 //! - a gather's collect and the mHC mixes behind it in one launch (TF_COLL_FOLD_HCPRE2) against the two launches, a host
-//!   thread in the peer's place: every output byte, and the ways a gather fails; its times with --only coll_fold_times;
+//!   thread in the peer's place: every output byte, and the ways a gather fails; TF_COLL_FOLD_LATE
+//!   through the engine's own mixes and gathers (coll_late); times with --only coll_fold_times;
 //! - hipBLAS's fp32 GEMMs in the family's four call shapes against an FP64 reference: every element within
 //!   γ_k·Σ|x·w| (u = 2^-24), and a second run bit-identical.
 //! With --cross LABEL=DIR (repeatable): another implementation's code objects (CUDA kernel names), each glue operation
@@ -2448,6 +2449,225 @@ fn collFold(r: *Receipt, e: *const Env) !void {
     std.debug.print("GATE fold bytes=ok sites={d} changed={d}\n", .{ sites, changed });
 }
 
+/// The engine's own path (round.mix, Drafter.mix, their gathers and prefetch, tcp_proxy's callbacks; the peer thread in
+/// place of the wire) over what a stretch holds: five layers of two mixes, a tap, an Engram layer in the middle (its post
+/// in place, then a mix of its own), the post at the end, the head's collapse. The two launches, the fold and
+/// TF_COLL_FOLD_LATE=3 leave the same bytes, eager and as two graphs replayed in turn, at 1 to 16 rows and the drafter's.
+fn collLate(r: *Receipt, e: *const Env) !void {
+    const round = dsv41.round;
+    const Drafter = dsv41.draft.Drafter;
+    const was = .{ tri_hc.inline_mix, tri_hc.late_rows };
+    defer tri_hc.inline_mix, tri_hc.late_rows = was;
+    tri_hc.inline_mix = true;
+    var set = try gpu.aot.Set.fromKit(e.gpa, e.kit);
+    defer set.deinit();
+    var f = try Fold.init(e, &set);
+    defer f.deinit();
+    const sh = f.shared();
+    var c: @typeInfo(@FieldType(dsv41.prompt.Engine, "c")).pointer.child = undefined;
+    c.hidden = fold_d;
+    c.hc = 4;
+    c.eps = 1e-20;
+    c.hc_eps = 1e-6;
+    c.hc_iters = 20;
+    // the buffers a Fold has not: the third pre, a tap, the head's row, the own blocks the sublayers leave in turn
+    const row_bytes = (fold_rows + 1) * fold_d * 2;
+    const Extra = enum { pre_f, tapped, head };
+    var more: [3]gpu.DeviceBuffer = undefined;
+    for (&more, [_]usize{ Fold.size(.pre_a), row_bytes, row_bytes }) |*b, n| b.* = try gpu.DeviceBuffer.alloc(e.d, n);
+    defer for (&more) |*b| b.free();
+    var owns = try gpu.DeviceBuffer.alloc(e.d, fold_blocks * fold_rows * fold_d * 4);
+    defer owns.free();
+    var total: usize = 0;
+    for (Fold.outs) |b| total += Fold.size(b);
+    const fold_total = total;
+    for (more) |b| total += b.len;
+    var got: [3][]u8 = undefined;
+    for (&got) |*g| g.* = try e.gpa.alloc(u8, total);
+    defer for (got) |g| e.gpa.free(g);
+
+    const Arm = enum { two, fold, late };
+    const Walk = struct {
+        const Walk = @This();
+        f: *Fold,
+        eng: *const dsv41.prompt.Engine,
+        more: *const [3]gpu.DeviceBuffer,
+        owns: u64,
+        arm: Arm,
+        R: usize,
+        h: u64,
+        spare: u64,
+        pre: u64,
+        pre_f: u64,
+        site: usize = 0,
+        owed: usize = 0, // the mixes that left their coefficients to the next gather
+
+        fn extra(w: *const Walk, x: Extra) u64 {
+            return w.more[@backingInt(x)].ptr;
+        }
+
+        /// Layers `from` to `end` with `x` the round's or the drafter's state, as stretch() walks them.
+        fn stretch(w: *Walk, x: anytype, from: usize, end: usize) !void {
+            const Pf = if (@TypeOf(x) == *round.Round) round.PendingFold else Drafter.PendingFold;
+            var pending: ?u64 = null;
+            var pf: ?Pf = null;
+            for (from..end) |l| {
+                if (l == 3) try w.post(&pending, &pf); // an Engram layer
+                w.h = try w.mix(x, &pending, &pf, w.pre, w.f.at(.pre_a));
+                if (l == 1) try dsv41.tri_basic.tap(w.eng.t, w.h, w.extra(.tapped), fold_d, w.R, fold_d);
+                try w.gather(x, &pending, &pf, true);
+                w.h = try w.mix(x, &pending, &pf, w.f.at(.pre_a), w.pre_f);
+                try w.gather(x, &pending, &pf, l + 1 < end and l != 2);
+                std.mem.swap(u64, &w.pre, &w.pre_f);
+            }
+            try w.post(&pending, &pf);
+            try w.eng.s.wait(w.f.join);
+            if (end == 5) try dsv41.tri_basic.collapseNorm(w.eng.t, w.h, w.pre, w.f.at(.norm), w.extra(.head), 1e-20, w.R, fold_d);
+        }
+
+        fn weights(w: *const Walk) u64 {
+            return w.f.fn_w.ptr + (w.site % 2) * 24 * fold_wide * 4;
+        }
+
+        fn mix(w: *Walk, x: anytype, pending: *?u64, pf: anytype, pre_in: u64, pre_out: u64) !u64 {
+            const params: [3]u64 = .{ w.weights(), w.f.at(.scale), w.f.at(.base) };
+            const norm = w.f.at(.norm);
+            const h = if (@TypeOf(x) == *round.Round) try round.mix(w.eng, x, w.h, &w.spare, pending, pf, params, pre_in, norm, pre_out, w.R) else try x.mix(w.eng, w.h, &w.spare, pending, pf, params, pre_in, norm, pre_out, w.R);
+            w.owed += @intFromBool(x.owed != null);
+            return h;
+        }
+
+        /// The sublayer (it leaves the next own block), then its gather with the next weights' prefetch under it.
+        fn gather(w: *Walk, x: anytype, pending: *?u64, pf: anytype, to_mix: bool) !void {
+            const bytes = w.R * fold_d * 4;
+            const recv = w.f.at(.g);
+            const own = recv + w.f.rank * bytes;
+            w.site += 1;
+            try w.eng.ops.copyRows(w.eng.s, w.owns + (w.site % fold_blocks) * bytes, bytes, own, bytes, bytes, 1);
+            const rd = if (@TypeOf(x) == *round.Round) x else x.pf.?;
+            const first, const left = round.warmMix(w.weights(), w.eng.c, 4 << 20, w.arm == .late and to_mix and tri_hc.lateAt(w.R));
+            try rd.prefetch(w.eng, &.{ first, .{ w.f.fn_w.ptr, w.f.fn_w.len } }, left, true);
+            const p = if (@TypeOf(x) == *round.Round) try x.gatherBeginPf(w.eng, own, recv, w.R * fold_d, .at(.round_attn, 0)) else try x.gatherBegin(w.eng, own, recv, w.R * fold_d, .at(.draft_attn, 0));
+            if (w.arm != .two) {
+                pf.* = .{ .p = p, .own = own, .recv = recv };
+                return;
+            }
+            try w.eng.comm.gatherEnd(p, w.eng.s);
+            pending.* = recv;
+        }
+
+        fn post(w: *Walk, pending: *?u64, pf: anytype) !void {
+            const post_ = w.f.at(.post);
+            const comb = w.f.at(.comb);
+            if (pf.*) |p| {
+                if (!try w.eng.comm.gatherEndHcPost(p.p, p.own, w.h, w.h, post_, comb, w.R, fold_d, w.eng.s)) return error.NotFolded;
+            } else if (pending.*) |g| try dsv41.tri_basic.hcPost(w.eng.t, g, w.h, post_, comb, w.h, 2, w.R, fold_d);
+            pf.* = null;
+            pending.* = null;
+        }
+    };
+    var peer: FoldPeer = .{ .shared = sh, .rx = f.slab.bytes[Fold.rx_off..], .blocks = undefined, .stride = undefined };
+    var walks: usize = 0;
+    var owed: usize = 0;
+    for (0..2) |rank| for ([_]bool{ true, false }) |rounds| for (1..fold_rows + 1) |R| for ([_]FoldKind{ .plain, .ties }) |kind| {
+        if (if (rounds) R > 16 else R % 5 != 0) continue;
+        f.rank = @intCast(rank);
+        var v = try FoldHost.make(e.gpa, kind, R, rank, R * 7000 + rank * 100 + @backingInt(kind));
+        defer v.free(e.gpa);
+        const bytes = R * fold_d * 4;
+        peer.blocks = v.peer;
+        peer.stride = bytes;
+        f.reset();
+        // the transport as tcp_proxy.open leaves it, less its wire and tcp_host (nothing here is larger than a slot or fails)
+        var t: tcp_proxy.TcpProxy = .{
+            .gpa = e.gpa, .d = e.d, .rank = f.rank, .host = undefined, .w = undefined, .slab = f.slab, .shared = sh, .dev = f.dev,
+            .tx_off = Fold.tx_off, .rx_off = Fold.rx_off, .nslot = fold_nslot, .slot_bytes = fold_slot_bytes, .deadline_ticks = f.deadline,
+            .stage = f.stage, .collect = f.collect, .collect_hc_mix_part = f.mix, .collect_hc_row = f.row, .proxy_cpu = -1,
+            .collect_hc_post = try gpu.Kernel("coll.collect_hc_post", tcp_proxy.params.CollectHcPost).bind(e.kit, &.{}),
+        };
+        const comm = t.coll_();
+        try r.expect(comm.canHcRow(), "the transport has no gather_end_hc_row", .{});
+        var eng: dsv41.prompt.Engine = undefined;
+        eng.d = e.d;
+        eng.s = e.s;
+        eng.t = f.t;
+        eng.comm = &comm;
+        eng.ops = &e.o;
+        eng.c = &c;
+        eng.world = 2;
+        eng.ring = null;
+        eng.two = null;
+        try peer.start();
+        defer peer.end();
+        for ([_]bool{ false, true }) |graph| {
+            for (std.enums.values(Arm), &got) |arm, g| {
+                tri_hc.late_rows = if (arm == .late) 3 else 0;
+                try v.load(&f);
+                for (more) |b| try b.fill8(0x55, null);
+                try more[@backingInt(Extra.pre_f)].upload(0, v.in.get(.pre_b));
+                // (the sublayers' blocks: the peer's, another place in the turn)
+                try owns.upload(0, v.peer);
+                var rd: round.Round = undefined;
+                var dr: Drafter = undefined;
+                rd.side = null;
+                rd.side_out = false;
+                rd.pf = f.pf;
+                rd.pf_fork = f.fork;
+                rd.pf_join = f.join;
+                rd.pf_out = false;
+                rd.pf_pending = null;
+                dr.pf = &rd;
+                inline for (.{ &rd, &dr }) |x| {
+                    x.owed = null;
+                    x.x = f.at(.x);
+                    x.post = f.at(.post);
+                    x.comb = f.at(.comb);
+                    x.part = f.at(.part);
+                }
+                var w: Walk = .{ .f = &f, .eng = &eng, .more = &more, .owns = owns.ptr, .arm = arm, .R = R, .h = f.at(.h), .spare = f.at(.spare), .pre = f.at(.pre_b), .pre_f = more[@backingInt(Extra.pre_f)].ptr };
+                peer.first.store(sh.seq + 1, .release);
+                var x: [2]gpu.graph.Exec = undefined;
+                for ([_][2]usize{ .{ 0, 3 }, .{ 3, 5 } }, 0..) |part, i| {
+                    if (graph) try gpu.graph.beginCapture(e.s, .thread_local);
+                    if (rounds) try w.stretch(&rd, part[0], part[1]) else try w.stretch(&dr, part[0], part[1]);
+                    if (!graph) continue;
+                    var gr = try gpu.graph.endCapture(e.s);
+                    defer gr.deinit();
+                    x[i] = try gr.instantiate();
+                }
+                if (graph) {
+                    for (0..2) |_| for (&x) |*one| try one.launchOn(e.s);
+                    try e.s.synchronize();
+                    for (&x) |*one| one.deinit();
+                } else {
+                    // once more without the cut: the Engram layer's post meets the gather of the layer before
+                    if (rounds) try w.stretch(&rd, 0, 5) else try w.stretch(&dr, 0, 5);
+                }
+                try foldOutputs(&f, g[0..fold_total]);
+                var n = fold_total;
+                for (more) |b| {
+                    try b.download(0, g[n..][0..b.len]);
+                    n += b.len;
+                }
+                try r.expect(sh.abort == 0 and t.failed.load(.acquire) == 0 and rd.owed == null and dr.owed == null and sh.slot[@intCast(sh.seq % fold_nslot)].consumed == sh.seq, "{s}, {d} rows: abort {d}, gather {d}", .{ @tagName(arm), R, sh.abort, sh.seq });
+                // a stretch's first mix and an Engram layer's have no gather before them: 5 + 3 of the two parts' ten, 8 of the whole's
+                const some: usize = if (arm == .late and R >= 3) (if (graph) 8 else 16) else 0;
+                try r.expect(w.owed == some, "{s}, {d} rows: {d} mixes left their coefficients, {d} should", .{ @tagName(arm), R, w.owed, some });
+                walks += 1;
+                owed += w.owed;
+            }
+            for ([_]Arm{ .fold, .late }) |arm| {
+                const g = got[@backingInt(arm)];
+                if (std.mem.eql(u8, got[0], g)) continue;
+                try foldSame(r, @tagName(arm), R, f.rank, kind, got[0][0..fold_total], g[0..fold_total]);
+                try r.expect(false, "{s}, {s}, {s}, {d} rows, rank {d}: the third pre, the tap or the head's row differs at {d}", .{ @tagName(arm), if (rounds) "round" else "pass", if (graph) "graph" else "eager", R, f.rank, std.mem.indexOfDiff(u8, got[0], g).? - fold_total });
+            }
+        }
+    };
+    r.note("{d} walks of five layers through the engine's mixes and gathers, {d} mixes' coefficients behind the next gather's stage: one set of bytes", .{ walks, owed });
+    std.debug.print("GATE late bytes=ok walks={d} owed={d}\n", .{ walks, owed });
+}
+
 /// The main stream reads `bytes` from `at` on, as fast as it can, and ends when it has them.
 fn foldRead(e: *const Env, at: u64, bytes: u64) !void {
     var span: ops_mod.Prefetch = .{ .n = 1 }; // (mode 0: every byte, plain loads; no pacing)
@@ -3026,6 +3246,7 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("index_tiles", indexTiles, &env);
     try r.run("key_split", keySplit, &env);
     try r.run("coll_fold", collFold, &env);
+    try r.run("coll_late", collLate, &env);
     // (times, no check of any kernel: only when asked for)
     if (only) |one| if (std.mem.eql(u8, one, "coll_fold_times")) try r.run("coll_fold_times", collFoldTimes, &env);
     try r.run("clock", clock, &env);
