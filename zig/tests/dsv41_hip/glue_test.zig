@@ -1705,6 +1705,7 @@ fn exl3Bindings(r: *Receipt, e: *const Env) !void {
     defer lg.unload();
     _ = try hip_load.exl3Linear(e.kit, .r); // TF_DS_DENSE_KERNEL's forms
     _ = try hip_load.exl3Linear(e.kit, .rp);
+    _ = try hip_load.exl3Linear(e.kit, .rows);
     var xk = try hip_load.exl3Experts(e.kit);
     defer xk.unload();
     var missing: usize = 0;
