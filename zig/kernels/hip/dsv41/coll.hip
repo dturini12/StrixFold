@@ -227,6 +227,173 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_coll_collect_hc_post(tf_
     tf_ds_coll_release(s, q, nslot);
 }
 
+/* Exact gfx1151 wave32 DPP helpers matching aux_hc.hip / Triton _hc_mix_part & _hc_partial reductions. */
+template <int S>
+__device__ __forceinline__ float tf_ds_coll_dpp_shr16_add(float v) {
+    const float prev = __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x110 | S, 0xF, 0xF, true));
+    return prev + v;
+}
+
+__device__ __forceinline__ float tf_ds_coll_warp_sum_lane31(float v) {
+    v = tf_ds_coll_dpp_shr16_add<8>(v);
+    v = tf_ds_coll_dpp_shr16_add<4>(v);
+    v = tf_ds_coll_dpp_shr16_add<2>(v);
+    v = tf_ds_coll_dpp_shr16_add<1>(v);
+    const float other = __shfl_xor(v, 16, 32);
+    return v + other;
+}
+
+/* Fused collect + _hc_mix_part(POSTED=1, WORLD=2, D=5120, NB=40, SUB=128): RB=8, preloads FN/comb/post before wait. */
+extern "C" __global__ void __launch_bounds__(256) tf_ds_coll_collect_hc_mix_part(tf_ds_coll_shared* s,
+        const uint8_t* rx, const float* own, const uint16_t* h_in, uint16_t* h_out, const float* post,
+        const float* comb, const float* fn_w, float* part, uint32_t rows, uint32_t d, uint64_t slot_bytes,
+        uint32_t nslot, uint32_t rank, uint64_t deadline_ticks) {
+    (void)d;
+    constexpr uint32_t D = 5120u;
+    constexpr uint32_t WIDE = 20480u;
+    constexpr uint32_t NB = 40u;
+    constexpr uint32_t KB = 512u;
+    constexpr uint32_t RB = 8u;
+
+    const uint32_t bid = blockIdx.x;
+    const uint32_t r0 = (bid / NB) * RB;
+    const uint32_t b = bid % NB;
+    const uint32_t st = b / 10u;
+    const uint32_t col_b = (b - st * 10u) * KB;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t nr = (r0 + RB < rows) ? RB : (rows > r0 ? rows - r0 : 0u);
+    const uint32_t m0 = 3u * wave;
+
+    // Preload all 4 sub-tiles of FN weights + comb/post BEFORE waiting on RX slot (hides RDMA/proxy latency).
+    float4 w0_all[4], w1_all[4], w2_all[4];
+#pragma unroll
+    for (uint32_t t = 0; t < 4u; ++t) {
+        const uint32_t fn_col = b * KB + t * 128u + lane * 4u;
+        w0_all[t] = *reinterpret_cast<const float4*>(fn_w + (uint64_t)(m0 + 0u) * WIDE + fn_col);
+        w1_all[t] = *reinterpret_cast<const float4*>(fn_w + (uint64_t)(m0 + 1u) * WIDE + fn_col);
+        w2_all[t] = *reinterpret_cast<const float4*>(fn_w + (uint64_t)(m0 + 2u) * WIDE + fn_col);
+    }
+
+    float c0_w = 0.f, c1_w = 0.f, c2_w = 0.f, c3_w = 0.f, ps_w = 0.f;
+    if (wave < nr) {
+        const uint32_t rw = r0 + wave;
+        c0_w = comb[(uint64_t)rw * 16u + 0u * 4u + st];
+        c1_w = comb[(uint64_t)rw * 16u + 1u * 4u + st];
+        c2_w = comb[(uint64_t)rw * 16u + 2u * 4u + st];
+        c3_w = comb[(uint64_t)rw * 16u + 3u * 4u + st];
+        ps_w = post[(uint64_t)rw * 4u + st];
+    }
+
+    uint64_t q = 0;
+    if (!tf_ds_coll_wait_done(s, nslot, deadline_ticks, q)) return;
+
+    const uint32_t slot = (uint32_t)(q % nslot);
+    const float* peer = reinterpret_cast<const float*>(rx + (uint64_t)slot * slot_bytes);
+    const float* g0 = (rank == 0) ? own : peer;
+    const float* g1 = (rank == 0) ? peer : own;
+
+    __shared__ __attribute__((aligned(16))) float xs[RB][128];
+    __shared__ float ss_s[RB];
+    __shared__ float out_s[RB][24];
+
+    float acc[RB][3];
+#pragma unroll
+    for (uint32_t ri = 0; ri < RB; ++ri) {
+        acc[ri][0] = 0.f;
+        acc[ri][1] = 0.f;
+        acc[ri][2] = 0.f;
+    }
+
+    float ss0 = 0.f, ss1 = 0.f, ss2 = 0.f, ss3 = 0.f;
+
+#pragma unroll
+    for (uint32_t t = 0; t < 4u; ++t) {
+        const uint32_t col = col_b + t * 128u + lane * 4u;
+        if (wave < nr) {
+            const uint32_t rw = r0 + wave;
+            const uint64_t g_off = (uint64_t)rw * D + col;
+            const float4 a = *reinterpret_cast<const float4*>(g0 + g_off);
+            const float4 bv = *reinterpret_cast<const float4*>(g1 + g_off);
+            const float yb[4] = {
+                __bfloat162float(__float2bfloat16(a.x + bv.x)),
+                __bfloat162float(__float2bfloat16(a.y + bv.y)),
+                __bfloat162float(__float2bfloat16(a.z + bv.z)),
+                __bfloat162float(__float2bfloat16(a.w + bv.w)),
+            };
+            const uint64_t hbase = (uint64_t)rw * WIDE + col;
+            float xv[4][4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint2 u = *reinterpret_cast<const uint2*>(h_in + hbase + (uint64_t)j * D);
+                xv[j][0] = __uint_as_float(u.x << 16);
+                xv[j][1] = __uint_as_float(u.x & 0xFFFF0000u);
+                xv[j][2] = __uint_as_float(u.y << 16);
+                xv[j][3] = __uint_as_float(u.y & 0xFFFF0000u);
+            }
+            uint32_t ob[4];
+            float xf[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float v = fmaf(ps_w, yb[e], fmaf(c3_w, xv[3][e], fmaf(c2_w, xv[2][e], fmaf(c0_w, xv[0][e], c1_w * xv[1][e]))));
+                ob[e] = __bfloat16_as_ushort(__float2bfloat16(v));
+                xf[e] = __uint_as_float(ob[e] << 16);
+            }
+            *reinterpret_cast<uint2*>(h_out + hbase + (uint64_t)st * D) = make_uint2(ob[0] | (ob[1] << 16), ob[2] | (ob[3] << 16));
+            *reinterpret_cast<float4*>(&xs[wave][lane * 4u]) = make_float4(xf[0], xf[1], xf[2], xf[3]);
+            ss0 = fmaf(xf[0], xf[0], ss0);
+            ss1 = fmaf(xf[1], xf[1], ss1);
+            ss2 = fmaf(xf[2], xf[2], ss2);
+            ss3 = fmaf(xf[3], xf[3], ss3);
+        }
+        __syncthreads();
+
+        const float4 w0 = w0_all[t];
+        const float4 w1 = w1_all[t];
+        const float4 w2 = w2_all[t];
+#pragma unroll
+        for (uint32_t ri = 0; ri < RB; ++ri) {
+            if (ri < nr) {
+                const float4 x = *reinterpret_cast<const float4*>(&xs[ri][lane * 4u]);
+                acc[ri][0] = acc[ri][0] + tf_ds_coll_warp_sum_lane31(fmaf(w0.x, x.x, w0.y * x.y) + fmaf(w0.z, x.z, w0.w * x.w));
+                acc[ri][1] = acc[ri][1] + tf_ds_coll_warp_sum_lane31(fmaf(w1.x, x.x, w1.y * x.y) + fmaf(w1.z, x.z, w1.w * x.w));
+                acc[ri][2] = acc[ri][2] + tf_ds_coll_warp_sum_lane31(fmaf(w2.x, x.x, w2.y * x.y) + fmaf(w2.z, x.z, w2.w * x.w));
+            }
+        }
+        __syncthreads();
+    }
+
+    if (wave < nr) {
+        float sa = ss0 + ss1;
+        float sb = ss2 + ss3;
+        sa = tf_ds_coll_dpp_shr16_add<4>(sa); sb = tf_ds_coll_dpp_shr16_add<4>(sb);
+        sa = tf_ds_coll_dpp_shr16_add<2>(sa); sb = tf_ds_coll_dpp_shr16_add<2>(sb);
+        sa = tf_ds_coll_dpp_shr16_add<1>(sa); sb = tf_ds_coll_dpp_shr16_add<1>(sb);
+        const float sp = sa + sb;
+        const float sum_w0 = __shfl(sp, 7, 32) + __shfl(sp, 15, 32);
+        const float sum_w1 = __shfl(sp, 23, 32) + __shfl(sp, 31, 32);
+        if (lane == 0) ss_s[wave] = sum_w0 + sum_w1;
+    }
+    if (lane == 31) {
+#pragma unroll
+        for (uint32_t ri = 0; ri < RB; ++ri) {
+            if (ri < nr) {
+                out_s[ri][m0 + 0u] = acc[ri][0];
+                out_s[ri][m0 + 1u] = acc[ri][1];
+                out_s[ri][m0 + 2u] = acc[ri][2];
+            }
+        }
+    }
+    __syncthreads();
+    if (wave < nr && lane < 25u) {
+        const uint32_t rw = r0 + wave;
+        float* pr = part + ((uint64_t)rw * NB + b) * 32u;
+        pr[lane] = (lane < 24u) ? out_s[wave][lane] : ss_s[wave];
+    }
+    tf_ds_coll_release(s, q, nslot);
+}
+
 /* Fused collect + 2x copyRows transpose for R > 1 head logits (COLL_FOLD): writes rank 0's and rank 1's rows
  * directly into row-interleaved [rows, 2, row_bytes] `out` in one pass, skipping rd.hg[peer] and both copyRows. */
 extern "C" __global__ void __launch_bounds__(256) tf_ds_coll_collect_head_rows(tf_ds_coll_shared* s,

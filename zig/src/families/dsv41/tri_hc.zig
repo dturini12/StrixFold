@@ -159,18 +159,21 @@ pub fn hcPre2(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, nor
             p("X", "*bf16", h),       p("XO", "*bf16", ps.h_out), p("G", "*fp32", ps.gathered), aot.int("RS", @intCast(rows * d)),
             p("POST", "*fp32", post), p("COMB", "*fp32", comb),
         }, &.{ ci("WIDE", 4 * d), ci("D", d), ci("KB", 4 * d / hc_blocks), ci("WORLD", ps.world), t.pdlConst() });
-        if (fuse and sink.?.cnt != 0) {
-            try fused(t, ps.h_out, fn_w, part, sink.?.cnt, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps, iters, rows, d);
-            return ps.h_out;
-        }
-        try finishSplit(t, ps.h_out, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps, iters, true, rows, d);
-        const st = try sinkTri(t, sink.?);
-        try mixPart(st, ps.h_out, null, post, comb, fn_w, part, rows, d);
-        try sinkhorn(st, part, base, scale, pre_out, post, comb, eps, hc_eps, iters, rows, d);
-        return ps.h_out;
+        return hcPre2PostDone(t, ps.h_out, fn_w, scale, base, pre_in, norm_w, eps, hc_eps, iters, out, pre_out, post, comb, part, sink.?, rows, d);
     }
     try mixPart(t, h, posted, post, comb, fn_w, part, rows, d);
     const src = if (posted) |ps| ps.h_out else h;
+    return hcPre2Finish(t, src, scale, base, pre_in, norm_w, eps, hc_eps, iters, out, pre_out, post, comb, part, sink, rows, d);
+}
+
+/// TF_COLL_FOLD_HCPRE2=0 disables COLL_FOLD into hcPre2 (default on when the transport supports COLL_FOLD).
+pub fn collFoldHcPre2Enabled() bool {
+    const v = std.c.getenv("TF_COLL_FOLD_HCPRE2") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(v), "0");
+}
+
+/// The finish half of hcPre2 after mixPart (e.g. after COLL_FOLD coll.collect_hc_mix_part wrote `src` and `part`).
+pub fn hcPre2Finish(t: Tri, src: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, sink: ?Sink, rows: usize, d: usize) !u64 {
     if (d % 1024 == 0) {
         // the split finish (switch "hc_split" on in the served build); with `sink` its Sinkhorn half on the side stream
         if (sink) |sk| try sinkhorn(try sinkTri(t, sk), part, base, scale, pre_out, post, comb, eps, hc_eps, iters, rows, d);
@@ -178,6 +181,19 @@ pub fn hcPre2(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, nor
     } else {
         try t.run("_hc_finish_u", .{ u(rows), 1, 1 }, &finishArgs(src, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps), &.{ ci("D", d), ci("NB", hc_blocks), ci("ITERS", iters), ci("BLOCK", 1024), t.pdlConst() });
     }
+    return src;
+}
+
+/// The post-done tail of hcPre2 on the hc_dots path (sink != null, hcDotsOn) after COLL_FOLD gatherEndHcPost wrote `src`.
+pub fn hcPre2PostDone(t: Tri, src: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, sink: Sink, rows: usize, d: usize) !u64 {
+    if (fuse and sink.cnt != 0) {
+        try fused(t, src, fn_w, part, sink.cnt, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps, iters, rows, d);
+        return src;
+    }
+    try finishSplit(t, src, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps, iters, true, rows, d);
+    const st = try sinkTri(t, sink);
+    try mixPart(st, src, null, post, comb, fn_w, part, rows, d);
+    try sinkhorn(st, part, base, scale, pre_out, post, comb, eps, hc_eps, iters, rows, d);
     return src;
 }
 

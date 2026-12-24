@@ -271,6 +271,7 @@
     {"id": "coll.collect", "symbol": "tf_ds_coll_collect", "block": [256, 1, 1], "numerics": "exact"},
     {"id": "coll.collect_add2_bf16", "symbol": "tf_ds_coll_collect_add2_bf16", "block": [256, 1, 1], "numerics": "add2_bf16"},
     {"id": "coll.collect_hc_post", "symbol": "tf_ds_coll_collect_hc_post", "block": [256, 1, 1], "numerics": "exact"},
+    {"id": "coll.collect_hc_mix_part", "symbol": "tf_ds_coll_collect_hc_mix_part", "block": [256, 1, 1], "numerics": "exact"},
     {"id": "coll.collect_head_rows", "symbol": "tf_ds_coll_collect_head_rows", "block": [256, 1, 1], "numerics": "exact"},
     {"id": "coll.bulk_signal", "symbol": "tf_ds_coll_bulk_signal", "block": [32, 1, 1], "numerics": "exact"}
    ]

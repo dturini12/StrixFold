@@ -12,6 +12,7 @@
 //! RDMA gathers are NCCL all-gathers (the same bytes).
 const std = @import("std");
 const gpu = @import("gpu");
+const coll = @import("coll.zig");
 const prompt = @import("prompt.zig");
 const weights = @import("weights.zig");
 const plan = @import("plan.zig");
@@ -22,7 +23,6 @@ const tri = @import("tri.zig");
 const tri_attn = @import("tri_attn.zig");
 const tri_markov = @import("tri_markov.zig");
 const tri_aux = @import("tri_aux.zig");
-const coll = @import("coll.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const markov_tokens = @import("markov_tokens.zig");
@@ -676,6 +676,12 @@ pub const Drafter = struct {
         return e.gatherF32(src, dst, count, site);
     }
 
+    /// The begin half of `gather`, for a gather whose end is fused into the kernel behind it.
+    fn gatherBegin(dr: *Drafter, e: *const Engine, src: u64, dst: u64, count: usize, site: coll.Site) !coll.Coll.Pending {
+        if (dr.pf) |rd| return rd.gatherBeginPf(e, src, dst, count, site);
+        return e.comm.gatherBegin(site, src, dst, count, .f32, e.s);
+    }
+
     /// TF_DS_DRAFT_HEAD_ROWS, before any pass is captured. The check keeps its second head past the whole one's rows and
     /// its second drafts in the later half of `out`: up to 8 streams.
     pub fn useHeadRows(dr: *Drafter, mode: HeadRows, streams: usize) !void {
@@ -806,42 +812,60 @@ pub const Drafter = struct {
         var pre = dr.pre;
         var pre_f = dr.pre_f;
         var pending: ?u64 = null;
+        var pending_fold: ?PendingFold = null;
+        const can_fold = probe == null and e.ring == null and two2d(e) == null and e.comm.canFold();
+        const can_fold_hcpre2 = can_fold and tri_hc.collFoldHcPre2Enabled();
         for (dr.ds.blocks, 0..) |lay, j| {
-            if (try Probe.reanchor(probe, j, h, pre)) pending = null;
-            h = try dr.mix(e, h, &spare, &pending, lay.hc_attn, pre, lay.attn_norm, dr.pre_a, R);
+            if (try Probe.reanchor(probe, j, h, pre)) {
+                pending = null;
+                pending_fold = null;
+            }
+            h = try dr.mix(e, h, &spare, &pending, &pending_fold, lay.hc_attn, pre, lay.attn_norm, dr.pre_a, R);
             try Probe.check(probe, .attn_in, j, dr.x);
             try Probe.check(probe, .attn_ring, j, pool.rings[j]);
             try dr.attention(e, ch, pool, j, R);
             try Clock.mark(dr.clock, e, .attn);
-            try Probe.check(probe, .attn_out, j, e.sendOf(dr.pa, dr.ga, R * d * 4));
-            if (two2d(e)) |tw| try tw.pairGather(e, dr.pa, dr.ga, R, d, 4) else {
+            const attn_own = e.sendOf(dr.pa, dr.ga, R * d * 4);
+            try Probe.check(probe, .attn_out, j, attn_own);
+            if (can_fold_hcpre2) {
                 try dr.warmMoe(e, j, R);
-                try dr.gather(e, e.sendOf(dr.pa, dr.ga, R * d * 4), dr.ga, R * d, .at(.draft_attn, j));
+                pending_fold = .{ .p = try dr.gatherBegin(e, attn_own, dr.ga, R * d, .at(.draft_attn, j)), .own = attn_own, .recv = dr.ga };
+                pending = null;
+            } else {
+                if (two2d(e)) |tw| try tw.pairGather(e, dr.pa, dr.ga, R, d, 4) else {
+                    try dr.warmMoe(e, j, R);
+                    try dr.gather(e, attn_own, dr.ga, R * d, .at(.draft_attn, j));
+                }
+                try Probe.check(probe, .attn_gather, j, dr.ga);
+                pending = dr.ga;
             }
-            try Clock.mark(dr.clock, e, .gather_attn);
-            try Probe.check(probe, .attn_gather, j, dr.ga);
-            pending = dr.ga;
-            h = try dr.mix(e, h, &spare, &pending, lay.hc_ffn, dr.pre_a, lay.ffn_norm, pre_f, R);
+            if (!can_fold_hcpre2) try Clock.mark(dr.clock, e, .gather_attn);
+            h = try dr.mix(e, h, &spare, &pending, &pending_fold, lay.hc_ffn, dr.pre_a, lay.ffn_norm, pre_f, R);
+            if (can_fold_hcpre2) try Clock.mark(dr.clock, e, .gather_attn); // (with its fused mix)
             try Probe.check(probe, .moe_in, j, dr.x);
             try dr.moe(e, j, R);
             try Clock.mark(dr.clock, e, .moe);
-            try Probe.check(probe, .moe_out, j, e.sendOf(dr.pm, dr.gm, R * d * 4));
+            const moe_own = e.sendOf(dr.pm, dr.gm, R * d * 4);
+            try Probe.check(probe, .moe_out, j, moe_own);
             if (two2d(e)) |tw| {
                 try tw.pairGather(e, dr.pm, dr.gm, R, d, 4);
                 try Probe.check(probe, .moe_gather, j, dr.gm);
                 pending = dr.gm;
-            } else if (j + 1 == dr.ds.blocks.len and probe == null and e.ring == null and e.comm.canFold()) {
-                const own = e.sendOf(dr.pm, dr.gm, R * d * 4);
+            } else if (j + 1 == dr.ds.blocks.len and can_fold) {
                 try dr.warmNext(e, j);
-                const p = if (dr.pf) |rd| try rd.gatherBeginPf(e, own, dr.gm, R * d, .at(.draft_moe, j)) else try e.comm.gatherBegin(.at(.draft_moe, j), own, dr.gm, R * d, .f32, e.s);
-                if (!try e.comm.gatherEndHcPost(p, own, h, h, dr.post, dr.comb, R, d, e.s)) {
+                const p = try dr.gatherBegin(e, moe_own, dr.gm, R * d, .at(.draft_moe, j));
+                if (!try e.comm.gatherEndHcPost(p, moe_own, h, h, dr.post, dr.comb, R, d, e.s)) {
                     try e.comm.gatherEnd(p, e.s);
                     try tri_basic.hcPost(t, dr.gm, h, dr.post, dr.comb, h, e.world, R, d);
                 }
                 pending = null;
+            } else if (can_fold_hcpre2) {
+                try dr.warmNext(e, j);
+                pending_fold = .{ .p = try dr.gatherBegin(e, moe_own, dr.gm, R * d, .at(.draft_moe, j)), .own = moe_own, .recv = dr.gm };
+                pending = null;
             } else {
                 try dr.warmNext(e, j);
-                try dr.gather(e, e.sendOf(dr.pm, dr.gm, R * d * 4), dr.gm, R * d, .at(.draft_moe, j));
+                try dr.gather(e, moe_own, dr.gm, R * d, .at(.draft_moe, j));
                 try Probe.check(probe, .moe_gather, j, dr.gm);
                 pending = dr.gm;
             }
@@ -991,10 +1015,24 @@ pub const Drafter = struct {
         }
     }
 
+    const PendingFold = struct { p: coll.Coll.Pending, own: u64, recv: u64 };
+
     /// pre_mix of _stages_fused: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare
     /// buffer, which becomes the streams; no side stream in the drafter); returns the streams.
-    fn mix(dr: *Drafter, e: *const Engine, h: u64, spare: *u64, pending: *?u64, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
+    fn mix(dr: *Drafter, e: *const Engine, h: u64, spare: *u64, pending: *?u64, pending_fold: *?PendingFold, params: [3]u64, pre_in: u64, norm: u64, pre_out: u64, R: usize) !u64 {
         const c = e.c;
+        if (pending_fold.*) |pf| {
+            pending_fold.* = null;
+            const h_out = spare.*;
+            if (try e.comm.gatherEndHcMixPart(pf.p, pf.own, h, h_out, dr.post, dr.comb, params[0], dr.part, R, c.hidden, e.s)) {
+                spare.* = h;
+                return tri_hc.hcPre2Finish(e.t, h_out, params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, null, R, c.hidden);
+            }
+            try e.comm.gatherEnd(pf.p, e.s);
+            const out = try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, .{ .gathered = pf.recv, .world = e.world, .h_out = h_out }, null, R, c.hidden);
+            spare.* = h;
+            return out;
+        }
         if (pending.*) |gp| {
             const out = try tri_hc.hcPre2(e.t, h, params[0], params[1], params[2], pre_in, norm, c.eps, c.hc_eps, c.hc_iters, dr.x, pre_out, dr.post, dr.comb, dr.part, .{ .gathered = gp, .world = e.world, .h_out = spare.* }, null, R, c.hidden);
             pending.* = null;

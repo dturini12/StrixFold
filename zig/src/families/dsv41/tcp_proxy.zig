@@ -64,6 +64,7 @@ pub const params = struct {
     pub const Collect = extern struct { s: u64, rx: u64, peer: u64, bytes: u64, slot_bytes: u64, nslot: u32, deadline: u64 };
     pub const CollectAdd2Bf16 = extern struct { s: u64, rx: u64, own: u64, out: u64, count: u64, slot_bytes: u64, nslot: u32, rank: u32, deadline: u64 };
     pub const CollectHcPost = extern struct { s: u64, rx: u64, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, rows: u32, d: u32, slot_bytes: u64, nslot: u32, rank: u32, deadline: u64 };
+    pub const CollectHcMixPart = extern struct { s: u64, rx: u64, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, fn_w: u64, part: u64, rows: u32, d: u32, slot_bytes: u64, nslot: u32, rank: u32, deadline: u64 };
     pub const CollectHeadRows = extern struct { s: u64, rx: u64, own: u64, out: u64, row_bytes: u64, slot_bytes: u64, rows: u32, nslot: u32, deadline: u64, rank: u32 };
 };
 
@@ -89,6 +90,7 @@ const StageK = gpu.Kernel("coll.stage", params.Stage);
 const CollectK = gpu.Kernel("coll.collect", params.Collect);
 const CollectAdd2Bf16K = gpu.Kernel("coll.collect_add2_bf16", params.CollectAdd2Bf16);
 const CollectHcPostK = gpu.Kernel("coll.collect_hc_post", params.CollectHcPost);
+const CollectHcMixPartK = gpu.Kernel("coll.collect_hc_mix_part", params.CollectHcMixPart);
 const CollectHeadRowsK = gpu.Kernel("coll.collect_head_rows", params.CollectHeadRows);
 
 /// The proxy's loop on a slab, GPU-free (the host test drives it with threads standing in for the kernels): wait for
@@ -303,6 +305,7 @@ pub const TcpProxy = struct {
     collect: CollectK,
     collect_add2_bf16: ?CollectAdd2Bf16K = null,
     collect_hc_post: ?CollectHcPostK = null,
+    collect_hc_mix_part: ?CollectHcMixPartK = null,
     collect_head_rows: ?CollectHeadRowsK = null,
     proxy_cpu: i32,
     thread: ?std.Thread = null,
@@ -321,7 +324,7 @@ pub const TcpProxy = struct {
     begun: ?Begun = null,
 
     const Begun = struct { host: bool, recv: u64, bytes: usize };
-    const vtable: coll.Coll.VTable = .{ .all_gather = allGather, .abort = abort, .close = close, .gather_begin = gatherBegin, .gather_end = gatherEnd, .gather_end_add2_bf16 = gatherEndAdd2Bf16, .gather_end_hc_post = gatherEndHcPost, .gather_end_head_rows = gatherEndHeadRows, .check = check, .counts = counts };
+    const vtable: coll.Coll.VTable = .{ .all_gather = allGather, .abort = abort, .close = close, .gather_begin = gatherBegin, .gather_end = gatherEnd, .gather_end_add2_bf16 = gatherEndAdd2Bf16, .gather_end_hc_post = gatherEndHcPost, .gather_end_hc_mix_part = gatherEndHcMixPart, .gather_end_head_rows = gatherEndHeadRows, .check = check, .counts = counts };
 
     /// (read after the stream synchronized: the proxy threads' wire counts are then settled)
     fn counts(ptr: *anyopaque) coll.Coll.Counts {
@@ -490,6 +493,21 @@ pub const TcpProxy = struct {
         return true;
     }
 
+    fn gatherEndHcMixPart(ptr: *anyopaque, stream: gpu.Stream, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, fn_w: u64, part: u64, rows: usize, d: usize) coll.Error!bool {
+        const t: *TcpProxy = @ptrCast(@alignCast(ptr));
+        const k = t.collect_hc_mix_part orelse return false;
+        const b = t.begun orelse return t.misuse("a gather ended that was never begun");
+        if (b.host or b.bytes == 0 or rows == 0 or d != 5120 or b.bytes != rows * d * 4 or h_in == h_out or (own & 15) != 0 or ((h_in | h_out) & 7) != 0 or ((fn_w | part) & 15) != 0) return false;
+        t.begun = null;
+        if (t.status()) |e| return e;
+        const cfg: gpu.Config = .{ .grid = .{ .x = @intCast(((rows + 7) / 8) * 40), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
+        k.launch(stream, cfg, .{ .s = t.dev, .rx = t.dev + t.rx_off, .own = own, .h_in = h_in, .h_out = h_out, .post = post, .comb = comb, .fn_w = fn_w, .part = part, .rows = @intCast(rows), .d = @intCast(d), .slot_bytes = t.slot_bytes, .nslot = t.nslot, .rank = t.rank, .deadline = t.deadline_ticks }) catch {
+            t.poison(5);
+            return error.CollectiveFailed;
+        };
+        return true;
+    }
+
     fn gatherEndHeadRows(ptr: *anyopaque, stream: gpu.Stream, own: u64, out: u64, rows: usize, row_bytes: usize) coll.Error!bool {
         const t: *TcpProxy = @ptrCast(@alignCast(ptr));
         const k = t.collect_head_rows orelse return false;
@@ -571,6 +589,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     const collect = try CollectK.bind(kit, &.{});
     const collect_add2_bf16: ?CollectAdd2Bf16K = if (kit.find("coll.collect_add2_bf16", &.{}) != null) try CollectAdd2Bf16K.bind(kit, &.{}) else null;
     const collect_hc_post: ?CollectHcPostK = if (kit.find("coll.collect_hc_post", &.{}) != null) try CollectHcPostK.bind(kit, &.{}) else null;
+    const collect_hc_mix_part: ?CollectHcMixPartK = if (kit.find("coll.collect_hc_mix_part", &.{}) != null) try CollectHcMixPartK.bind(kit, &.{}) else null;
     const collect_head_rows: ?CollectHeadRowsK = if (kit.find("coll.collect_head_rows", &.{}) != null) try CollectHeadRowsK.bind(kit, &.{}) else null;
     const caps = try ctx.caps();
     const tx_off: u64 = 4096;
@@ -598,6 +617,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
         .collect = collect,
         .collect_add2_bf16 = collect_add2_bf16,
         .collect_hc_post = collect_hc_post,
+        .collect_hc_mix_part = collect_hc_mix_part,
         .collect_head_rows = collect_head_rows,
         .proxy_cpu = proxy_cpu,
         .w2 = w2,
