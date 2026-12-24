@@ -1,4 +1,4 @@
-//! tf-dsv41-hip-glue-test --kit DIR [--receipt PATH]: w-arch's glue kernels and the hipBLAS binding on the GPU (plan
+//! tf-dsv41-hip-glue-test --kit DIR [--receipt PATH] [--only CHECK]: w-arch's glue kernels and the hipBLAS binding on the GPU (plan
 //! step 6), launched through the family's own code (ops.zig's launchers bound by hip_load.zig, hipblas.zig) and compared
 //! with host references that share nothing with the kernels:
 //! - the casts bit for bit over every one of the 65,536 bf16 and fp16 inputs (fp16 through Zig's own conversion);
@@ -28,8 +28,9 @@ const Receipt = struct {
     checks: std.ArrayList(u8) = .empty,
     passed: u32 = 0,
     failed: u32 = 0,
-    detail: [1536]u8 = undefined,
+    detail: [2048]u8 = undefined,
     detail_len: usize = 0,
+    only: ?[]const u8 = null, // --only: the one check to run
 
     fn note(r: *Receipt, comptime fmt: []const u8, args: anytype) void {
         const s = std.fmt.bufPrint(r.detail[r.detail_len..], fmt, args) catch return;
@@ -43,6 +44,7 @@ const Receipt = struct {
     }
 
     fn run(r: *Receipt, name: []const u8, comptime f: anytype, ctx: anytype) !void {
+        if (r.only) |o| if (!std.mem.eql(u8, o, name)) return;
         r.detail_len = 0;
         const t0 = nowNs();
         const ok = if (f(r, ctx)) |_| true else |e| blk: {
@@ -948,6 +950,199 @@ fn markovRace(r: *Receipt, e: *const Env) !void {
     try r.expect(nans == 6, "{d} rows with NaNs, 6 placed", .{nans});
 }
 
+// ---- the drafter's confidences
+
+/// A bf16 value of row `row`, column `k` of the confidence test, by the row's kind: spread normals, subnormals, terms that
+/// cancel, signed zeros, large values that overflow, infinities, NaNs of several payloads.
+fn confValue(row: usize, k: usize) u16 {
+    const m = mix(@as(u64, row) << 32 | k);
+    const sign: u16 = @truncate(m >> 63 << 15);
+    const frac: u16 = @truncate(m & 0x7f);
+    const near1 = sign | @as(u16, @intCast(127 - 6 + (m >> 8) % 12)) << 7 | frac;
+    return switch (row % 8) {
+        0, 1 => near1,
+        2 => sign | frac, // subnormal or zero
+        3 => sign | @as(u16, @intCast(1 + (m >> 8) % 40)) << 7 | frac, // products and sums in the fp32 subnormals
+        4 => @as(u16, @intCast(k & 1)) << 15 | 0x4080, // against the paired weights: every other term cancels the last
+        5 => sign | if (m >> 20 & 3 == 0) near1 & 0x7fff else 0,
+        6 => if (m >> 20 & 1023 == 0) sign | 0x7f80 else if (m >> 30 & 63 == 0) sign | 0x7f00 | frac else near1,
+        else => if (m >> 20 & 2047 == 0) sign | 0x7f81 | frac else near1,
+    };
+}
+
+/// aux.draft_conf against the installed hipBLAS, both through Drafter.confidences (the served launches and strides, its
+/// check form: the library into conf_lib, the kernel into conf), at every streams x steps the drafter takes, on the whole
+/// head's rows and on trimmed ones, eager and replayed from a graph, over poisoned outputs. Every byte, NaNs' too.
+fn draftConf(r: *Receipt, e: *const Env) !void {
+    const draft = dsv41.draft;
+    const d = dsv41.tri_aux.conf_d;
+    const rank = dsv41.tri_aux.conf_rank;
+    const vocab = 1024;
+    const n = 5; // the drafter's block
+    const R = draft.max_rows;
+    const ax = try hip_load.aux(e.kit, dsv41.tri_aux.Which.triton);
+    const kernel = ax.draft_conf orelse return r.expect(false, "the kit has no aux.draft_conf", .{});
+    var ws = try gpu.DeviceBuffer.alloc(e.d, Blas.workspace_bytes);
+    defer ws.free();
+    var b = try Blas.open(e.s, ws.ptr);
+    defer b.close();
+    const xc = try e.gpa.alloc(u16, R * d);
+    defer e.gpa.free(xc);
+    for (xc, 0..) |*v, i| v.* = confValue(i / d, i % d);
+    const emb = try e.gpa.alloc(u16, vocab * rank);
+    defer e.gpa.free(emb);
+    for (emb, 0..) |*v, i| v.* = confValue(if (i / rank % 5 == 0) 2 else 0, i + (1 << 24));
+    // the weight as served (fp16 widened), columns 2j and 2j + 1 alike, then with zeros, subnormals and large values
+    var wt: [2][d + rank]f32 = undefined;
+    for (&wt[0], 0..) |*v, k| v.* = @as(f16, @floatCast((@as(f32, @floatFromInt(mix(k / 2 + (1 << 40)) >> 40)) / 16777216.0 - 0.5) * 0.1));
+    for (&wt[1], 0..) |*v, k| {
+        const m = mix(k + (1 << 41));
+        v.* = switch (m % 8) {
+            0 => 0.0,
+            1 => -0.0,
+            2 => @bitCast(@as(u32, @truncate(m >> 32)) & 0x807fffff),
+            3 => wt[0][k] * 0x1p100,
+            else => wt[0][k],
+        };
+    }
+    var dxc = try upload(e, xc);
+    defer dxc.free();
+    var demb = try upload(e, emb);
+    defer demb.free();
+    var dw = try gpu.DeviceBuffer.alloc(e.d, (d + rank) * 4);
+    defer dw.free();
+    var dtok = try gpu.DeviceBuffer.alloc(e.d, draft.max_streams * (n + 1) * 8);
+    defer dtok.free();
+    var bufs: [6]gpu.DeviceBuffer = undefined;
+    for (&bufs, [_]usize{ R * rank * 2, R * d * 4, R * rank * 4, R * (d + rank) * 4, (R + 1) * 4, (R + 1) * 4 }) |*x, bytes| x.* = try gpu.DeviceBuffer.alloc(e.d, bytes);
+    defer for (&bufs) |*x| x.free();
+    var dinv = try gpu.DeviceBuffer.alloc(e.d, 4);
+    defer dinv.free();
+    var c: dsv41.Config = undefined;
+    c.hidden = d;
+    c.markov_rank = rank;
+    c.vocab = vocab;
+    var eng: dsv41.prompt.Engine = undefined;
+    eng.d = e.d;
+    eng.s = e.s;
+    eng.t = .{ .stream = e.s, .aux = &ax };
+    eng.blas = &b;
+    eng.ops = &e.o;
+    eng.c = &c;
+    var ch: dsv41.prompt.Chunk = undefined;
+    ch.invalid = dinv.ptr;
+    var dr: draft.Drafter = undefined;
+    dr.ds.markov_embed = demb.ptr;
+    dr.embs = bufs[0].ptr;
+    dr.xcf = bufs[1].ptr;
+    dr.ef = bufs[2].ptr;
+    dr.conf_in = bufs[3].ptr;
+    dr.confw = dw.ptr;
+    dr.conf = bufs[4].ptr;
+    dr.conf_kernel = kernel;
+    dr.conf_lib = bufs[5].ptr;
+
+    const poison: u32 = 0xA5A5A5A5;
+    var got: [2][R + 1]u32 = undefined;
+    var tok: [draft.max_streams * (n + 1)]i64 = undefined;
+    var shapes: usize = 0;
+    var rows: usize = 0;
+    var nans: usize = 0;
+    for (0..2) |wk| {
+        try dw.upload(0, std.mem.sliceAsBytes(wt[wk][0..]));
+        for (1..draft.max_streams + 1) |N| for (1..n + 1) |steps| for ([_]usize{ n, steps }, 0..) |block, trimmed| {
+            if (trimmed == 1 and steps == n) continue;
+            const ts = steps + 1;
+            for (tok[0 .. N * ts], 0..) |*v, i| v.* = @intCast(mix(i + 97 * N + 13 * steps) % vocab);
+            try dtok.upload(0, std.mem.sliceAsBytes(tok[0 .. N * ts]));
+            // eager, then a graph's two replays
+            var exec: ?gpu.graph.Exec = null;
+            defer if (exec) |*x| x.deinit();
+            for (0..3) |k| {
+                try bufs[4].fill8(0xA5, null);
+                try bufs[5].fill8(0xA5, null);
+                if (k == 0) try dr.confidences(&eng, &ch, dxc.ptr, block, dtok.ptr, dr.conf, N, steps) else {
+                    if (k == 1) {
+                        try gpu.graph.beginCapture(e.s, .thread_local);
+                        try dr.confidences(&eng, &ch, dxc.ptr, block, dtok.ptr, dr.conf, N, steps);
+                        var g = try gpu.graph.endCapture(e.s);
+                        defer g.deinit();
+                        exec = try g.instantiate();
+                    }
+                    try exec.?.launchOn(e.s);
+                }
+                for (&got, bufs[4..6]) |*g, buf| try download(e, buf, 0, g[0..]);
+                for (0..R + 1) |q| {
+                    if (q >= N * steps) {
+                        try r.expect(got[0][q] == poison and got[1][q] == poison, "{d} streams, {d} steps: row {d} past the pass written", .{ N, steps, q });
+                        continue;
+                    }
+                    if (got[0][q] != got[1][q]) {
+                        // which of the two is the chain k = 0, 1, ... from +0
+                        var acc: f32 = 0;
+                        const row = q / steps * block + q % steps;
+                        const t: usize = @intCast(tok[q / steps * ts + q % steps]);
+                        for (0..d + rank) |i| {
+                            const v = if (i < d) xc[row * d + i] else emb[t * rank + i - d];
+                            acc = @mulAdd(f32, wt[wk][i], @bitCast(@as(u32, v) << 16), acc);
+                        }
+                        try r.expect(false, "weights {d}, {d} streams, {d} steps, block {d}, run {d}, row {d}: {x:0>8}, hipBLAS {x:0>8}, the host's chain {x:0>8}", .{ wk, N, steps, block, k, q, got[0][q], got[1][q], @as(u32, @bitCast(acc)) });
+                    }
+                    nans += @intFromBool(isNan32(got[0][q]));
+                    rows += 1;
+                }
+                var flag: [1]u32 = undefined;
+                try download(e, dinv, 0, flag[0..]);
+                try r.expect(flag[0] == 0, "invalid set by tokens in range", .{});
+            }
+            shapes += 1;
+        };
+    }
+    // a token outside the vocabulary: the flag, and a NaN in its row alone
+    try dw.upload(0, std.mem.sliceAsBytes(wt[0][0..]));
+    for ([_]i64{ -1, vocab }) |bad| {
+        for (tok[0..12], 0..) |*v, i| v.* = @intCast(i);
+        tok[4] = bad; // stream 1's step 1 of 2
+        try dtok.upload(0, std.mem.sliceAsBytes(tok[0..12]));
+        try dr.confidences(&eng, &ch, dxc.ptr, n, dtok.ptr, dr.conf, 4, 2);
+        for (&got, bufs[4..6]) |*g, buf| try download(e, buf, 0, g[0..]);
+        var flag: [1]u32 = undefined;
+        try download(e, dinv, 0, flag[0..]);
+        try r.expect(flag[0] == 1 and got[0][3] == 0x7fc00000, "token {d}: flag {d}, confidence {x:0>8}", .{ bad, flag[0], got[0][3] });
+        for (0..8) |q| if (q != 3) try r.expect(got[0][q] == got[1][q], "token {d}: row {d} differs", .{ bad, q });
+    }
+    r.note("{d} shapes (1-{d} streams, 1-{d} steps, whole and trimmed heads, two weights), {d} rows eager and replayed: hipBLAS's bytes ({d} NaNs among them), nothing written past a pass, a bad token flagged; GPU us, median of 21 with the L2 cache swept before each, hipBLAS and its copies / the kernel:", .{ shapes, draft.max_streams, @as(usize, n), rows, nans });
+
+    // its time as a pass meets it: after 64 MiB of other traffic, between two clock kernels
+    var sweep = try gpu.DeviceBuffer.alloc(e.d, 64 << 20);
+    defer sweep.free();
+    const cap = 2;
+    var dclock = try gpu.DeviceBuffer.alloc(e.d, (1 + 2 * cap) * 8);
+    defer dclock.free();
+    dr.conf_lib = null;
+    for (tok[0 .. 4 * (n + 1)], 0..) |*v, i| v.* = @intCast(mix(i) % vocab);
+    try dtok.upload(0, std.mem.sliceAsBytes(tok[0 .. 4 * (n + 1)]));
+    for ([_][2]usize{ .{ 1, 1 }, .{ 1, 3 }, .{ 1, 5 }, .{ 2, 5 }, .{ 3, 5 }, .{ 4, 5 } }) |shape| {
+        var us: [2]f64 = undefined;
+        for (&us, 0..) |*out, k| {
+            dr.conf_kernel = if (k == 0) null else kernel;
+            var t: [21]u64 = undefined;
+            for (0..t.len + 3) |i| {
+                try gpu.fill8Async(e.d, e.s.handle, sweep.ptr, @truncate(i), 64 << 20);
+                try e.o.gpuClock(e.s, dclock.ptr, 0, true, cap);
+                try dr.confidences(&eng, &ch, dxc.ptr, n, dtok.ptr, dr.conf, shape[0], shape[1]);
+                try e.o.gpuClock(e.s, dclock.ptr, 1, false, cap);
+                var h: [1 + 2 * cap]u64 = undefined;
+                try download(e, dclock, 0, h[0..]);
+                if (i >= 3) t[i - 3] = h[3] - h[1]; // (the first ones load code)
+            }
+            std.mem.sort(u64, &t, {}, std.sort.asc(u64));
+            out.* = @as(f64, @floatFromInt(t[t.len / 2])) / 1e3;
+        }
+        r.note(" {d} rows {d:.1} / {d:.1}{s}", .{ shape[0] * shape[1], us[0], us[1], if (shape[0] == 1 and shape[1] == 5) (if (us[1] > 80) " (over its 80 us limit)" else " (within its 80 us limit)") else "" });
+    }
+}
+
 // ---- the profile clock
 
 fn clock(r: *Receipt, e: *const Env) !void {
@@ -1365,15 +1560,17 @@ pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(gpa);
     var kit_dir: ?[]const u8 = null;
     var receipt_path: ?[]const u8 = null;
+    var only: ?[]const u8 = null;
     var crosses: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     while (i + 1 < args.len) : (i += 2) {
         if (std.mem.eql(u8, args[i], "--kit")) kit_dir = args[i + 1];
         if (std.mem.eql(u8, args[i], "--receipt")) receipt_path = args[i + 1];
+        if (std.mem.eql(u8, args[i], "--only")) only = args[i + 1];
         if (std.mem.eql(u8, args[i], "--cross")) try crosses.append(gpa, args[i + 1]);
     }
     if (kit_dir == null) {
-        std.debug.print("usage: tf-dsv41-hip-glue-test --kit DIR [--receipt PATH] [--cross LABEL=DIR]...\n", .{});
+        std.debug.print("usage: tf-dsv41-hip-glue-test --kit DIR [--receipt PATH] [--only CHECK] [--cross LABEL=DIR]...\n", .{});
         return 2;
     }
     var d = try gpu.Driver.open();
@@ -1392,7 +1589,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer x.unload();
     std.debug.print("kit {s}: {d} objects, {d} kernels, manifest sha256 {s}, strict {}; every helper bound\n", .{ kit_dir.?, kit.m.objects.len, kit.m.kernels.len, &kit.manifest_sha256, kit.strict });
     const env: Env = .{ .gpa = std.heap.page_allocator, .d = &d, .s = s, .kit = kit, .o = o, .wall_clock_hz = caps.wall_clock_hz };
-    var r: Receipt = .{ .gpa = gpa };
+    var r: Receipt = .{ .gpa = gpa, .only = only };
     try r.run("bf16_to_f32", bf16ToF32, &env);
     try r.run("f16_to_f32", f16ToF32, &env);
     try r.run("add2_bf16", add2Bf16, &env);
@@ -1403,6 +1600,7 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("head_argmax", headArgmax, &env);
     try r.run("head_sample", headSample, &env);
     try r.run("markov_race", markovRace, &env);
+    try r.run("draft_conf", draftConf, &env);
     try r.run("clock", clock, &env);
     try r.run("hipblas_fp64", hipblas, &env);
     try r.run("exl3_bindings", exl3Bindings, &env);
@@ -1414,7 +1612,7 @@ pub fn main(init: std.process.Init) !u8 {
     // strict mode counted every launch: the glue kernels each ran
     var unlaunched: usize = 0;
     for (kit.entries, 0..) |entry, j| {
-        if (kit.strict and std.mem.startsWith(u8, entry.k.id, "glue.") and kit.launches(@intCast(j)) == 0) {
+        if (kit.strict and only == null and std.mem.startsWith(u8, entry.k.id, "glue.") and kit.launches(@intCast(j)) == 0) {
             std.debug.print("never launched: {s}\n", .{entry.k.id});
             unlaunched += 1;
         }
@@ -1424,5 +1622,5 @@ pub fn main(init: std.process.Init) !u8 {
         const text = try std.fmt.allocPrint(gpa, "{{\n  \"receipt\": \"tf-dsv41-hip-glue-test\",\n  \"schema\": 1,\n  \"arch\": \"{s}\",\n  \"kit\": \"{s}\",\n  \"kit_manifest_sha256\": \"{s}\",\n  \"strict\": {},\n  \"wall_clock_hz\": {d},\n  \"glue_never_launched\": {d},\n  \"passed\": {d},\n  \"failed\": {d},\n  \"checks\": [\n{s}\n  ]\n}}\n", .{ caps.archName(), kit_dir.?, &kit.manifest_sha256, kit.strict, caps.wall_clock_hz, unlaunched, r.passed, r.failed, r.checks.items });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = text });
     }
-    return if (r.failed == 0 and unlaunched == 0) 0 else 1;
+    return if (r.failed == 0 and r.passed > 0 and unlaunched == 0) 0 else 1;
 }
