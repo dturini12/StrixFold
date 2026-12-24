@@ -132,6 +132,8 @@ serve_load() {
   INDEX_DEC=${INDEX_DEC:-0} INDEX_DEC_ROWS=${INDEX_DEC_ROWS:-4}
   case "$INDEX_DEC" in 0|1|check) ;; *) die "INDEX_DEC must be 0, 1, or check, not $INDEX_DEC";; esac
   [[ $INDEX_DEC_ROWS =~ ^([2-9]|1[0-6])$ ]] || die "INDEX_DEC_ROWS must be a whole number of rows from 2 to 16, not $INDEX_DEC_ROWS"
+  INDEX_TILE_SELECT=${INDEX_TILE_SELECT:-0}
+  case "$INDEX_TILE_SELECT" in 0|1|check) ;; *) die "INDEX_TILE_SELECT must be 0, 1, or check, not $INDEX_TILE_SELECT";; esac
   ROUND_ENGRAM_ROWS=${ROUND_ENGRAM_ROWS:-}
   case "$ROUND_ENGRAM_ROWS" in ""|0|1|check) ;; *) die "ROUND_ENGRAM_ROWS must be empty, 0, 1, or check, not $ROUND_ENGRAM_ROWS";; esac
   PREFILL_INDEX_ROWS=${PREFILL_INDEX_ROWS:-}
@@ -308,6 +310,7 @@ serve_env() {
   [ -n "$ROUND_MS" ] && SERVE_ENV+=(TF_DS_ROUND_MS="$ROUND_MS")
   [ -n "$DRAFT_MS" ] && SERVE_ENV+=(TF_DS_DRAFT_MS="$DRAFT_MS")
   [ -n "${EXPERTS_FUSED:-}" ] && SERVE_ENV+=(TF_DS_EXPERTS_FUSED="$EXPERTS_FUSED")
+  if [ "$INDEX_TILE_SELECT" != 0 ]; then SERVE_ENV+=(TF_DS_INDEX_TILE_SELECT="$INDEX_TILE_SELECT"); fi
   if [ "$DENSE_FUSE" != 0 ]; then SERVE_ENV+=(TF_DS_DENSE_FUSE="$DENSE_FUSE"); fi
   [ -n "${FIX_K:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_FIX_K="$FIX_K")
   [ -n "${FROZEN_TIMING:-}" ] && [ "$RANK" = 0 ] && SERVE_ENV+=(TF_LANES_FROZEN_TIMING="$FROZEN_TIMING")

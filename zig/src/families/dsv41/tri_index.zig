@@ -242,6 +242,8 @@ pub const TopK = struct {
     top: u64,
     ctx: ?*anyopaque = null,
     run: *const fn (ctx: ?*anyopaque, t: Tri, keys: u64, ks: usize, rows: usize, n: usize, k: usize, top: u64) anyerror!void,
+    /// TF_DS_INDEX_TILE_SELECT, decode rounds only: topkSelectPruned picks its tiles with this top-k where tileTakes.
+    tiles: bool = false,
 };
 
 /// topk_select: keys int64 [R, n] (row stride ks) -> out [R, k] int64, the k largest keys' indices sorted, -1 past vis[r].
@@ -250,6 +252,11 @@ pub fn topkSelect(t: Tri, keys: u64, ks: usize, k: usize, vis: u64, out: u64, to
     if (pow2(n) and pow2(k) and k <= n and n <= topk_fused_max and (ks == n or rows <= 1)) {
         return t.run("_topk_sel", .{ u(rows), 1, 1 }, &.{ p("KEYS", "*i64", keys), p("VIS", "*i64", vis), p("OUT", "*i64", out) }, &.{ ci("N", n), ci("KK", k), t.pdlConst() });
     }
+    return topkRunFinish(t, keys, ks, k, vis, out, top, rows, n);
+}
+
+/// topk_select's other form, at any n: torch's top-k into top.top [R, k], then its keys' indices sorted, -1 past vis[r].
+fn topkRunFinish(t: Tri, keys: u64, ks: usize, k: usize, vis: u64, out: u64, top: TopK, rows: usize, n: usize) !void {
     try top.run(top.ctx, t, keys, ks, rows, n, k, top.top);
     try t.run("_topk_finish", .{ u(rows), 1, 1 }, &.{ p("TOP", "*i64", top.top), p("VIS", "*i64", vis), p("OUT", "*i64", out) }, &.{ ci("KK", k), t.pdlConst() });
 }
@@ -260,6 +267,17 @@ pub fn prunes(n: usize, k: usize) bool {
     return k > 0 and n > topk_fused_max and tri.cdiv(n, tile) > k;
 }
 
+/// The least tiles whose selection TF_DS_INDEX_TILE_SELECT moves off _topk_sel, a full sort: 36 us at 2,048 tiles and 80
+/// at 4,096, against about 25 for the top-k and its finish at 8,192 (a trace of 2026-11-29); fewer were not measured.
+pub const tile_select_min = 2048;
+
+/// Whether TF_DS_INDEX_TILE_SELECT changes the tile selection of a pruned row of n keys: past TOPK_FUSED_MAX tiles, or at
+/// a count that is no power of two, topkSelect takes the top-k and its finish anyway.
+pub fn tileTakes(n: usize, k: usize) bool {
+    const nt = tri.cdiv(n, tile);
+    return prunes(n, k) and pow2(k) and pow2(nt) and nt >= tile_select_min and nt <= topk_fused_max;
+}
+
 /// topk_select_pruned's buffers: tpos [R, k], cand [R, k * 64], every [>= R] all every_vis (constant: filled once).
 pub const PrunedBufs = struct { tpos: u64, cand: u64, every: u64 };
 
@@ -268,7 +286,11 @@ pub fn topkSelectPruned(t: Tri, keys: u64, ks: usize, tmax: u64, k: usize, vis: 
     // kernels.py also falls back to topk_select when keys.stride(1) != 1: every caller's keys have unit column stride
     if (!prunes(n, k)) return topkSelect(t, keys, ks, k, vis, out, top, rows, n);
     const nt = tri.cdiv(n, tile);
-    try topkSelect(t, tmax, nt, k, bufs.every, bufs.tpos, top, rows, nt);
+    // both forms pick the same set (live maxima are unique keys, dead tiles' all PAD_KEY) and store it ascending, a dead
+    // tile as 0xffffffff
+    if (top.tiles and tileTakes(n, k)) {
+        try topkRunFinish(t, tmax, nt, k, bufs.every, bufs.tpos, top, rows, nt);
+    } else try topkSelect(t, tmax, nt, k, bufs.every, bufs.tpos, top, rows, nt);
     if (t.aux) |x| if (x.topk_i64_tiles) |f| if (k <= tri_aux.topk_tiles_max_k) {
         const a: tri_aux.TopkTilesArgs = .{ .keys = keys, .tpos = bufs.tpos, .vis = vis, .out = out, .ks = @intCast(ks), .rows = @intCast(rows), .n = @intCast(n), .k = @intCast(k) };
         return t.runHipBlock("aux.topk_i64_tiles", f, .{ u(rows), 1, 1 }, tri_aux.topk_tiles_block, a);
@@ -376,6 +398,60 @@ test "topk_select_pruned launches _gather_tiles as recorded" {
             try topkSelectPruned(t, c.ptr("KEYS"), c.stride("KEYS", 0), 0x7e00_0000_0200, c.dim("TPOS", 1), 0x7e00_0000_0300, 0x7e00_0000_0400, bufs, top, c.dim("KEYS", 0), c.dim("KEYS", 1));
         }
     }.call);
+}
+
+test "TF_DS_INDEX_TILE_SELECT: 2,048 and 4,096 tiles leave _topk_sel, with the 8,192-tile launches' arguments; the rest stays" {
+    const F = struct {
+        var calls: [4][7]u64 = undefined;
+        var n: usize = 0;
+        fn run(_: ?*anyopaque, _: Tri, keys: u64, ks: usize, rows: usize, nk: usize, k: usize, top: u64) anyerror!void {
+            calls[n] = .{ keys, ks, rows, nk, k, top, 0 };
+            n += 1;
+        }
+    };
+    const f: gpu.Function = undefined; // a logging Tri launches nothing
+    const bufs: PrunedBufs = .{ .tpos = 0x1000, .cand = 0x2000, .every = 0x3000 };
+    // the keys a row at each context: 64K, 128K, 256K, 512K, and the cap that is no power of two (ratios 1 and 2)
+    for ([_]usize{ 4096, 32768, 65536, 131072, 262144, 524288, 524264, 1048527 }) |n| for ([_]bool{ false, true }) |fused| for (1..17) |rows| {
+        const aux: tri_aux.Aux = .{ .topk_i64_tiles = if (fused) f else null };
+        var logs: [2]tri.Log = undefined;
+        var got: [2][4][7]u64 = undefined;
+        var ns: [2]usize = undefined;
+        for (&logs, [_]bool{ false, true }, 0..) |*l, on, i| {
+            l.* = .{ .gpa = std.testing.allocator };
+            F.n = 0;
+            const t: Tri = .{ .log = l, .aux = &aux };
+            try topkSelectPruned(t, 0x4000, n, 0x5000, 512, 0x6000, 0x7000, bufs, .{ .top = 0x8000, .run = F.run, .tiles = on }, rows, n);
+            got[i] = F.calls;
+            ns[i] = F.n;
+        }
+        defer for (&logs) |*l| l.deinit();
+        const off = logs[0].items.items;
+        const on = logs[1].items.items;
+        const takes = n == 131072 or n == 262144;
+        try std.testing.expectEqual(takes, tileTakes(n, 512));
+        try std.testing.expectEqual(off.len, on.len);
+        try std.testing.expectEqual(ns[0] + @intFromBool(takes), ns[1]);
+        const nt = tri.cdiv(n, tile);
+        if (takes) {
+            try std.testing.expectEqualStrings("_topk_sel", off[0].name);
+            try std.testing.expectEqualStrings("_topk_finish", on[0].name);
+            try std.testing.expectEqual([7]u64{ 0x5000, nt, rows, nt, 512, 0x8000, 0 }, got[1][0]);
+            // the launch a wider row's selection makes already: the same variant
+            var wide: tri.Log = .{ .gpa = std.testing.allocator };
+            defer wide.deinit();
+            try topkSelectPruned(.{ .log = &wide, .aux = &aux }, 0x4000, 524288, 0x5000, 512, 0x6000, 0x7000, bufs, .{ .top = 0x8000, .run = F.run }, rows, 524288);
+            try std.testing.expectEqualDeep(wide.items.items[0].args, on[0].args);
+            try std.testing.expectEqualDeep(wide.items.items[0].consts, on[0].consts);
+            try std.testing.expectEqual(wide.items.items[0].grid, on[0].grid);
+        }
+        // everything else launches as before
+        for (off[@intFromBool(takes)..], on[@intFromBool(takes)..]) |a, b| {
+            try std.testing.expectEqualStrings(a.name, b.name);
+            try std.testing.expectEqual(a.grid, b.grid);
+            try std.testing.expectEqualDeep(a.args, b.args);
+        }
+    };
 }
 
 test "score_keys launches _score_keys as recorded" {
