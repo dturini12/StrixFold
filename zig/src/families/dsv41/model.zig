@@ -530,7 +530,7 @@ pub const Model = struct {
         m.draft_head = try draft.HeadRows.parse(if (std.c.getenv("TF_DS_DRAFT_HEAD_ROWS")) |v| std.mem.span(v) else null);
         const draft_conf = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_DRAFT_CONF")) |v| std.mem.span(v) else null);
         const draft_clock = try draft.switchSetting(if (std.c.getenv("TF_DS_DRAFT_CLOCK")) |v| std.mem.span(v) else null);
-        const draft_prefetch = try draft.switchSetting(if (std.c.getenv("TF_DS_DRAFT_PREFETCH")) |v| std.mem.span(v) else null);
+        const draft_prefetch = try draft.PrefetchMode.parse(if (std.c.getenv("TF_DS_DRAFT_PREFETCH")) |v| std.mem.span(v) else null);
         m.image_rows = o.image_rows;
         m.snap_reuse = o.reply_states;
         m.window_dir = if (std.c.getenv("TF_DS_WINDOW_LOGITS")) |v| std.mem.span(v) else null;
@@ -800,8 +800,8 @@ pub const Model = struct {
             if (m.draft_margin) try m.dr.?.useMargin(&m.eng, &m.arena);
             try m.dr.?.useHeadRows(m.draft_head, m.streams);
             if (draft_conf != .off) try m.dr.?.useConfKernel(&m.eng, &m.arena, draft_conf);
-            if (draft_prefetch) m.dr.?.usePrefetch(&m.eng, &m.rd) catch |err| {
-                std.log.err("dsv41: TF_DS_DRAFT_PREFETCH=1 needs TF_DS_L2_PREFETCH=1 (rank 1: --prefetch 1) on TP2", .{});
+            m.dr.?.usePrefetch(&m.eng, &m.rd, draft_prefetch) catch |err| {
+                std.log.err("dsv41: TF_DS_DRAFT_PREFETCH needs TF_DS_L2_PREFETCH=1 (rank 1: --prefetch 1) on TP2", .{});
                 return err;
             };
             if (draft_clock) try m.dr.?.useClock(&m.eng, &m.arena);
