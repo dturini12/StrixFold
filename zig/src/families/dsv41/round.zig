@@ -1700,7 +1700,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     var pending: ?u64 = null;
     var pending_fold: ?PendingFold = null;
     const can_fold = probe == null and rd.timer == null and two2d(e) == null and e.ring == null and e.comm.canFold();
-    const can_fold_hcpre2 = can_fold and !rd.clk_layers and tri_hc.collFoldHcPre2Enabled();
+    const can_fold_hcpre2 = can_fold and !rd.clk_layers and tri_hc.fold_mix;
     for (li..end) |l| {
         const lay = w.layers[l];
         rd.cur_ratio = lay.ratio;
@@ -2148,6 +2148,131 @@ test "candidate merge: the per-half top lists' union is topCandidates' first wan
             const pos: u64 = 400 + 3 * r;
             try std.testing.expectEqual(try sampling.sampleRow(&x[r], pos, s), sampling.chooseCandidates(values[0..n], ids[0..n], pos, s));
         }
+    }
+}
+
+/// A transport for the mixes' tests: B begin, E end, F the fold it takes (or refuses), in order; the fold's operands kept.
+pub const FoldFake = struct {
+    log: [16]u8 = undefined,
+    n: usize = 0,
+    takes: bool = true,
+    fails: bool = false,
+    got: [9]u64 = undefined,
+
+    fn of(p: *anyopaque) *FoldFake {
+        return @ptrCast(@alignCast(p));
+    }
+    fn push(f: *FoldFake, k: u8) void {
+        f.log[f.n] = k;
+        f.n += 1;
+    }
+    fn all(p: *anyopaque, _: gpu.Stream, _: coll.Site, _: u64, _: u64, _: usize) coll.Error!void {
+        of(p).push('G');
+    }
+    fn begin(p: *anyopaque, _: gpu.Stream, _: coll.Site, _: u64, _: u64, _: usize) coll.Error!void {
+        of(p).push('B');
+    }
+    fn end(p: *anyopaque, _: gpu.Stream) coll.Error!void {
+        of(p).push('E');
+    }
+    fn fold(p: *anyopaque, _: gpu.Stream, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, fn_w: u64, part: u64, rows: usize, d: usize) coll.Error!bool {
+        const f = of(p);
+        f.push('F');
+        if (f.fails) return error.PeerLost;
+        f.got = .{ own, h_in, h_out, post, comb, fn_w, part, rows, d };
+        return f.takes;
+    }
+    fn abort(_: *anyopaque, _: coll.Reason) void {}
+    fn close(_: *anyopaque) void {}
+    const vt: coll.Coll.VTable = .{ .all_gather = all, .abort = abort, .close = close, .gather_begin = begin, .gather_end = end, .gather_end_hc_mix_part = fold };
+
+    pub fn comm(f: *FoldFake) coll.Coll {
+        return .{ .ptr = f, .vtable = &vt, .rank = 0, .world = 2, .capturable = true };
+    }
+
+    /// The order so far, then empty.
+    pub fn expect(f: *FoldFake, want: []const u8) !void {
+        defer f.n = 0;
+        try std.testing.expectEqualStrings(want, f.log[0..f.n]);
+    }
+
+    /// The launches of `one` are those of `two` from the `skip`th on, argument for argument.
+    pub fn sameLaunches(two: *const tri.Log, skip: usize, one: *const tri.Log) !void {
+        try std.testing.expectEqual(two.items.items.len, one.items.items.len + skip);
+        for (two.items.items[skip..], one.items.items) |x, y| {
+            try std.testing.expectEqualStrings(x.name, y.name);
+            try std.testing.expectEqual(x.grid, y.grid);
+            try std.testing.expectEqualDeep(x.args, y.args);
+            try std.testing.expectEqualDeep(x.consts, y.consts);
+        }
+    }
+};
+
+test "TF_COLL_FOLD_HCPRE2: a round's fold leaves the finish and the streams of the two launches; refused, it is them; failed, it ends the round" {
+    const gpa = std.testing.allocator;
+    const was = tri_hc.inline_mix;
+    defer tri_hc.inline_mix = was;
+    tri_hc.inline_mix = true;
+    var c: @import("config.zig").Config = undefined;
+    c.hidden = 5120;
+    c.hc = 4;
+    c.eps = 1e-20;
+    c.hc_eps = 1e-6;
+    c.hc_iters = 20;
+    var f: FoldFake = .{};
+    const cm = f.comm();
+    var e: Engine = undefined;
+    e.c = &c;
+    e.s = undefined;
+    e.comm = &cm;
+    e.world = 2;
+    var rd: Round = undefined;
+    rd.side = null;
+    rd.side_out = false;
+    rd.x = 0x10_0000;
+    rd.post = 0x20_0000;
+    rd.comb = 0x30_0000;
+    rd.part = 0x40_0000;
+    const params: [3]u64 = .{ 0x50_0000, 0x60_0000, 0x70_0000 };
+    const h: u64 = 0x80_0000;
+    const other: u64 = 0x90_0000;
+    const own: u64 = 0xa0_0000;
+    for (1..max_rows + 1) |R| {
+        var logs: [3]tri.Log = @splat(.{ .gpa = gpa });
+        defer for (&logs) |*l| l.deinit();
+        for (&logs, 0..) |*l, form| {
+            e.t = .{ .log = l };
+            var spare = other;
+            var pending: ?u64 = null;
+            var pending_fold: ?PendingFold = null;
+            f.takes = form == 1;
+            const p = try cm.gatherBegin(.at(.round_attn, 0), own, own, R * 5120, .f32, e.s);
+            if (form == 0) {
+                try cm.gatherEnd(p, e.s);
+                pending = own;
+            } else pending_fold = .{ .p = p, .own = own, .recv = own };
+            const out = try mix(&e, &rd, h, &spare, &pending, &pending_fold, params, 0xb0_0000, 0xc0_0000, 0xd0_0000, R);
+            try std.testing.expectEqual(other, out);
+            try std.testing.expectEqual(h, spare);
+            try std.testing.expect(pending == null and pending_fold == null);
+            try f.expect(([_][]const u8{ "BE", "BF", "BFE" })[form]);
+            if (form == 1) try std.testing.expectEqual([9]u64{ own, h, other, rd.post, rd.comb, params[0], rd.part, R, 5120 }, f.got);
+        }
+        try std.testing.expectEqualStrings("_hc_mix_part", logs[0].items.items[0].name);
+        try FoldFake.sameLaunches(&logs[0], 1, &logs[1]);
+        try FoldFake.sameLaunches(&logs[0], 0, &logs[2]);
+        // the transport fails while the fold is launched: the error goes up, nothing is launched after it
+        var l: tri.Log = .{ .gpa = gpa };
+        defer l.deinit();
+        e.t = .{ .log = &l };
+        var spare = other;
+        var pending: ?u64 = null;
+        var pending_fold: ?PendingFold = .{ .p = try cm.gatherBegin(.at(.round_attn, 0), own, own, R * 5120, .f32, e.s), .own = own, .recv = own };
+        f.fails = true;
+        defer f.fails = false;
+        try std.testing.expectError(error.PeerLost, mix(&e, &rd, h, &spare, &pending, &pending_fold, params, 0xb0_0000, 0xc0_0000, 0xd0_0000, R));
+        try std.testing.expectEqual(@as(usize, 0), l.items.items.len);
+        try f.expect("BF");
     }
 }
 

@@ -162,6 +162,9 @@ serve_load() {
   DENSE_FUSE=${DENSE_FUSE:-0}
   case "$DENSE_FUSE" in 0|1|check) ;; *) die "DENSE_FUSE must be 0, 1, or check, not $DENSE_FUSE";; esac
   DENSE_KERNEL=${DENSE_KERNEL:-0}
+  COLL_FOLD_HCPRE2=${COLL_FOLD_HCPRE2:-0}
+  case "$COLL_FOLD_HCPRE2" in 0|1) ;; *) die "COLL_FOLD_HCPRE2 must be 0 or 1, not $COLL_FOLD_HCPRE2";; esac
+  [ "$COLL_FOLD_HCPRE2" = 0 ] || [ "$HC_INLINE" = 1 ] || die "COLL_FOLD_HCPRE2=1 needs HC_INLINE=1 (with the mixes on the side stream there is no mix behind a gather)"
   case "$DENSE_KERNEL" in 0|r|rp|rows) ;; *) die "DENSE_KERNEL must be 0, r, rp, or rows, not $DENSE_KERNEL";; esac
   case "$EXPERTS_FUSED" in ""|0|1) ;; *) die "EXPERTS_FUSED must be empty, 0, or 1, not $EXPERTS_FUSED";; esac
   EXPERTS_SPLIT_ROWS=${EXPERTS_SPLIT_ROWS:-0}
@@ -387,6 +390,8 @@ serve_env() {
   [ -n "${WINDOW_LOGITS:-}" ] && SERVE_ENV+=(TF_DS_WINDOW_LOGITS="$WINDOW_LOGITS")
   # the inline mixes, both ranks alike (the handshake's plan says hc_inline=1); nothing at all when off
   if [ "$HC_INLINE" = 1 ]; then SERVE_ENV+=(TF_DS_HC_INLINE=1); fi
+  # a gather's collect and the mixes behind it in one launch, both ranks (compared in the handshake); nothing when off
+  if [ "$COLL_FOLD_HCPRE2" = 1 ]; then SERVE_ENV+=(TF_COLL_FOLD_HCPRE2=1); fi
   # the drafter's sampled Markov step over a row's tiles, both ranks (the same bits either way: not in the handshake)
   if [ "$MARKOV_RACE_PARTS" = 1 ]; then SERVE_ENV+=(TF_DS_MARKOV_RACE_PARTS=1); fi
   # the drafter's head on the rows its steps read, both ranks (the same bits and gathers: 1 is not in the handshake's

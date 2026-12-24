@@ -500,7 +500,7 @@ pub const TcpProxy = struct {
         if (b.host or b.bytes == 0 or rows == 0 or d != 5120 or b.bytes != rows * d * 4 or h_in == h_out or (own & 15) != 0 or ((h_in | h_out) & 7) != 0 or ((fn_w | part) & 15) != 0) return false;
         t.begun = null;
         if (t.status()) |e| return e;
-        const cfg: gpu.Config = .{ .grid = .{ .x = @intCast(((rows + 7) / 8) * 40), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
+        const cfg: gpu.Config = .{ .grid = .{ .x = mixBlocks(rows), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
         k.launch(stream, cfg, .{ .s = t.dev, .rx = t.dev + t.rx_off, .own = own, .h_in = h_in, .h_out = h_out, .post = post, .comb = comb, .fn_w = fn_w, .part = part, .rows = @intCast(rows), .d = @intCast(d), .slot_bytes = t.slot_bytes, .nslot = t.nslot, .rank = t.rank, .deadline = t.deadline_ticks }) catch {
             t.poison(5);
             return error.CollectiveFailed;
@@ -546,6 +546,11 @@ pub const TcpProxy = struct {
         gpa.destroy(t);
     }
 };
+
+/// coll.collect_hc_mix_part's blocks: 40 column blocks a group of 8 rows.
+pub fn mixBlocks(rows: usize) u32 {
+    return @intCast((rows + 7) / 8 * 40);
+}
 
 /// The device waits' deadline in wall-clock ticks (u128: 600 s at 100 MHz is past u64 as a product of nanoseconds).
 pub fn deadlineTicks(wall_clock_hz: u64, wait_ns: u64) u64 {

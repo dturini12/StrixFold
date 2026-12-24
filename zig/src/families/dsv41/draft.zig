@@ -12,7 +12,6 @@
 //! RDMA gathers are NCCL all-gathers (the same bytes).
 const std = @import("std");
 const gpu = @import("gpu");
-const coll = @import("coll.zig");
 const prompt = @import("prompt.zig");
 const weights = @import("weights.zig");
 const plan = @import("plan.zig");
@@ -23,6 +22,7 @@ const tri = @import("tri.zig");
 const tri_attn = @import("tri_attn.zig");
 const tri_markov = @import("tri_markov.zig");
 const tri_aux = @import("tri_aux.zig");
+const coll = @import("coll.zig");
 const exl3_linear = @import("exl3_linear.zig");
 const exl3_experts = @import("exl3_experts.zig");
 const markov_tokens = @import("markov_tokens.zig");
@@ -814,7 +814,7 @@ pub const Drafter = struct {
         var pending: ?u64 = null;
         var pending_fold: ?PendingFold = null;
         const can_fold = probe == null and e.ring == null and two2d(e) == null and e.comm.canFold();
-        const can_fold_hcpre2 = can_fold and tri_hc.collFoldHcPre2Enabled();
+        const can_fold_hcpre2 = can_fold and tri_hc.fold_mix;
         for (dr.ds.blocks, 0..) |lay, j| {
             if (try Probe.reanchor(probe, j, h, pre)) {
                 pending = null;
@@ -1390,6 +1390,56 @@ test "TF_DS_DRAFT_PREFETCH: each stage's gather forks the next weights between i
     defer F.fail = false;
     try std.testing.expectError(error.CollectiveFailed, dr.warmOut(&e, 0));
     try F.expect("RWA");
+}
+
+test "TF_COLL_FOLD_HCPRE2: a drafter pass's fold leaves the finish and the streams of the two launches; refused, it is them" {
+    const gpa = std.testing.allocator;
+    var c: @import("config.zig").Config = undefined;
+    c.hidden = 5120;
+    c.hc = 4;
+    c.eps = 1e-20;
+    c.hc_eps = 1e-6;
+    c.hc_iters = 20;
+    var f: round.FoldFake = .{};
+    const cm = f.comm();
+    var e: Engine = undefined;
+    e.c = &c;
+    e.s = undefined;
+    e.comm = &cm;
+    e.world = 2;
+    var dr: Drafter = undefined;
+    dr.x = 0x10_0000;
+    dr.post = 0x20_0000;
+    dr.comb = 0x30_0000;
+    dr.part = 0x40_0000;
+    const params: [3]u64 = .{ 0x50_0000, 0x60_0000, 0x70_0000 };
+    const h: u64 = 0x80_0000;
+    const other: u64 = 0x90_0000;
+    const own: u64 = 0xa0_0000;
+    for ([_]usize{ 5, 10, 15, 20 }) |R| { // a pass's rows: five a stream
+        var logs: [3]tri.Log = @splat(.{ .gpa = gpa });
+        defer for (&logs) |*l| l.deinit();
+        for (&logs, 0..) |*l, form| {
+            e.t = .{ .log = l };
+            var spare = other;
+            var pending: ?u64 = null;
+            var pending_fold: ?Drafter.PendingFold = null;
+            f.takes = form == 1;
+            const p = try cm.gatherBegin(.at(.draft_attn, 0), own, own, R * 5120, .f32, e.s);
+            if (form == 0) {
+                try cm.gatherEnd(p, e.s);
+                pending = own;
+            } else pending_fold = .{ .p = p, .own = own, .recv = own };
+            const out = try dr.mix(&e, h, &spare, &pending, &pending_fold, params, 0xb0_0000, 0xc0_0000, 0xd0_0000, R);
+            try std.testing.expectEqual(other, out);
+            try std.testing.expectEqual(h, spare);
+            try std.testing.expect(pending == null and pending_fold == null);
+            try f.expect(([_][]const u8{ "BE", "BF", "BFE" })[form]);
+        }
+        try std.testing.expectEqualStrings("_hc_mix_part", logs[0].items.items[0].name);
+        try round.FoldFake.sameLaunches(&logs[0], 1, &logs[1]);
+        try round.FoldFake.sameLaunches(&logs[0], 0, &logs[2]);
+    }
 }
 
 test "TF_DS_DRAFT_PREFETCH: 0, 1, 2, unset off, anything else refused" {

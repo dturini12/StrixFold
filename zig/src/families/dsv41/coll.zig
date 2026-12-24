@@ -446,6 +446,8 @@ pub const Identity = struct {
     /// whether this rank's drafter keeps race margins (draft.marginMode: the mode it runs, after a fallback). Not in
     /// `plan`, which names the prompt cache's disk namespace: a kept state does not depend on it.
     draft_margin: bool = false,
+    /// TF_COLL_FOLD_HCPRE2 (tri_hc.fold_mix). Not in `plan` either: the bytes are the same.
+    fold_mix: bool = false,
 };
 
 /// Opens a rank's collectives over its links (handshake first): the transport a HIP build plugs in. Errors here are

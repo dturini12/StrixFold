@@ -394,7 +394,7 @@ pub const RdmaProxy = struct {
         t.begun = null;
         if (b.stream.handle != stream.handle) return t.misuse("a gather ended on a different stream from its begin");
         if (t.status()) |e| return e;
-        const cfg: gpu.Config = .{ .grid = .{ .x = @intCast(((rows + 7) / 8) * 40), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
+        const cfg: gpu.Config = .{ .grid = .{ .x = tcp_proxy.mixBlocks(rows), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } };
         if (t.trace) |tr| tr.record(.consume_queued, b.trace_seq, b.trace_site, b.bytes, 0);
         k.launch(stream, cfg, .{ .s = t.dev, .rx = t.dev + t.rx_off, .own = own, .h_in = h_in, .h_out = h_out, .post = post, .comb = comb, .fn_w = fn_w, .part = part, .rows = @intCast(rows), .d = @intCast(d), .slot_bytes = t.slot_bytes, .nslot = t.nslot, .rank = t.rank, .deadline = t.deadline_ticks }) catch {
             t.poison(5);

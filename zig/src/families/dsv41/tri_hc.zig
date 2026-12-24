@@ -66,6 +66,31 @@ pub var inline_mix = false;
 /// The engine's variable for inline_mix.
 pub const inline_env = "TF_DS_HC_INLINE";
 
+/// TF_COLL_FOLD_HCPRE2=1 (set by Model.open before the handshake, which compares it): a round's and a drafter pass's
+/// gathers in front of a mix end in coll.collect_hc_mix_part, collect and mixes in one launch; off: today's launches.
+pub var fold_mix = false;
+
+/// The engine's variable for fold_mix (inlineSetting's values).
+pub const fold_env = "TF_COLL_FOLD_HCPRE2";
+
+/// fold_mix's value on this build: refused where no gather could take it, so that "on" is never silently "off".
+pub fn foldSetting(v: ?[]const u8, tp2_hip: bool, has_kernel: bool) error{BadSetting}!bool {
+    if (!try inlineSetting(v)) return false;
+    if (!tp2_hip) {
+        std.log.warn("dsv41: " ++ fold_env ++ "=1 needs a TP2 HIP build", .{});
+        return error.BadSetting;
+    }
+    if (!inline_mix) {
+        std.log.warn("dsv41: " ++ fold_env ++ "=1 needs " ++ inline_env ++ "=1: with the mixes on the side stream there is no mix behind a gather", .{});
+        return error.BadSetting;
+    }
+    if (!has_kernel) {
+        std.log.warn("dsv41: " ++ fold_env ++ "=1: the kit has no coll.collect_hc_mix_part", .{});
+        return error.BadSetting;
+    }
+    return true;
+}
+
 /// inline_mix's value from TF_DS_HC_INLINE: unset or "0" off, "1" on, anything else refused.
 pub fn inlineSetting(v: ?[]const u8) error{BadSetting}!bool {
     const s = v orelse return false;
@@ -164,12 +189,6 @@ pub fn hcPre2(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, nor
     try mixPart(t, h, posted, post, comb, fn_w, part, rows, d);
     const src = if (posted) |ps| ps.h_out else h;
     return hcPre2Finish(t, src, scale, base, pre_in, norm_w, eps, hc_eps, iters, out, pre_out, post, comb, part, sink, rows, d);
-}
-
-/// TF_COLL_FOLD_HCPRE2=0 disables COLL_FOLD into hcPre2 (default on when the transport supports COLL_FOLD).
-pub fn collFoldHcPre2Enabled() bool {
-    const v = std.c.getenv("TF_COLL_FOLD_HCPRE2") orelse return true;
-    return !std.mem.eql(u8, std.mem.span(v), "0");
 }
 
 /// The finish half of hcPre2 after mixPart (e.g. after COLL_FOLD coll.collect_hc_mix_part wrote `src` and `part`).
@@ -450,6 +469,22 @@ test "aux.hc_mix_pf takes hc_mix_pf at every row count; Triton keeps another wid
     try std.testing.expectEqual(tri_aux.hcGrid(64), it[2].grid);
     try std.testing.expectEqualStrings("_hc_mix_pf", it[3].name);
     try std.testing.expectEqualStrings("_hc_mix_pf", it[4].name);
+}
+
+test "TF_COLL_FOLD_HCPRE2: off unless 1, and 1 refused where no gather could take it" {
+    const was = inline_mix;
+    defer inline_mix = was;
+    inline_mix = true;
+    try std.testing.expect(!try foldSetting(null, true, true));
+    try std.testing.expect(!try foldSetting("0", false, false));
+    try std.testing.expect(try foldSetting("1", true, true));
+    try std.testing.expectError(error.BadSetting, foldSetting("", true, true));
+    try std.testing.expectError(error.BadSetting, foldSetting("check", true, true));
+    try std.testing.expectError(error.BadSetting, foldSetting("1", false, true));
+    try std.testing.expectError(error.BadSetting, foldSetting("1", true, false));
+    inline_mix = false;
+    try std.testing.expect(!try foldSetting(null, true, true));
+    try std.testing.expectError(error.BadSetting, foldSetting("1", true, true));
 }
 
 test "TF_DS_HC_INLINE: values 0 and 1 only, unset off" {
