@@ -437,8 +437,9 @@ pub fn exl3Prefill(kit: *const gpu.Kit) !exl3_prefill.Kernels {
     return k;
 }
 
-/// The dense decode path: exl3.rot_many, exl3.glinear by {k2, cb, warps 4 | 8}, and (kits that have it) exl3.glinear_pair by k2.
-pub fn exl3Linear(kit: *const gpu.Kit) !exl3_linear.Kernels {
+/// The dense decode path: exl3.rot_many, exl3.glinear by {k2, cb, warps 4 | 8}, and (kits that have it) exl3.glinear_pair by k2;
+/// under TF_DS_DENSE_KERNEL `form`'s copies in their places for K2 form_k2, all of them or error.NoDenseForm.
+pub fn exl3Linear(kit: *const gpu.Kit, form: exl3_linear.Kernels.Form) !exl3_linear.Kernels {
     var k: exl3_linear.Kernels = .{ .module = undefined, .rot_many = try bind(kit, "exl3.rot_many", params.Exl3RotMany), .kit_owned = true };
     for (kit.entries, 0..) |*e, i| if (std.mem.eql(u8, e.k.id, "exl3.glinear")) {
         const warps = try specValue(e, "warps", 8);
@@ -448,7 +449,28 @@ pub fn exl3Linear(kit: *const gpu.Kit) !exl3_linear.Kernels {
         if (try specValue(e, "cb", 2) != exl3_linear.codebook_mul1 or try specValue(e, "warps", 4) != 4) return error.KitManifest;
         k.glinear_pair[try specValue(e, "k2", 16)] = try bindAt(kit, i, "exl3.glinear_pair", params.Exl3GLinearPair);
     };
+    switch (form) {
+        .off => {},
+        inline .r, .rp => |f| {
+            const one = "exl3.glinear_" ++ @tagName(f);
+            const pair = "exl3.glinear_pair_" ++ @tagName(f);
+            for (exl3_linear.Kernels.form_k2) |k2| {
+                const cb = exl3_linear.codebook_mul1;
+                k.glinear[k2][cb] = .{ try formAt(kit, one, params.Exl3GLinear, k2, 4), try formAt(kit, one, params.Exl3GLinear, k2, 8) };
+                k.glinear_pair[k2] = try formAt(kit, pair, params.Exl3GLinearPair, k2, 4);
+            }
+        },
+    }
     return k;
+}
+
+/// The kit's entry `id` for {k2, mul1, warps}.
+fn formAt(kit: *const gpu.Kit, comptime id: []const u8, comptime P: type, k2: usize, warps: usize) !gpu.Function {
+    for (kit.entries, 0..) |*e, i| {
+        if (!std.mem.eql(u8, e.k.id, id)) continue;
+        if (try specValue(e, "k2", 16) == k2 and try specValue(e, "cb", 2) == exl3_linear.codebook_mul1 and try specValue(e, "warps", 8) == warps) return bindAt(kit, i, id, P);
+    }
+    return error.NoDenseForm;
 }
 
 /// The routed experts: the seven plain kernels, and the grouped GEMMs by K2 range (exl3_experts.range of {lo, hi}) for
@@ -779,6 +801,83 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(exl3_experts.decode(&xk, s, ex, dsc_fused, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 4, 10.0), .{
         .{ xk.decode_prep, p.DecodePrep }, .{ xk.cp_fused[rg].?, p.GroupedCpFused },
     });
+}
+
+/// A kit entry `id` {k2, mul1, warps} (warps 0: no spec) whose compiled arguments are `P`'s, its function's handle `handle`.
+fn fakeEntry(a: std.mem.Allocator, comptime P: type, id: []const u8, k2: usize, warps: usize, handle: usize) !gpu.kit.Entry {
+    const t = comptime gpu.kernelTable.table(P);
+    const explicit = try a.alloc(gpu.hsaco.Arg, t.len);
+    for (t, explicit) |q, *x| x.* = .{ .offset = q.offset, .size = q.size, .kind = "by_value" };
+    var spec: std.json.ArrayHashMap(i64) = .{};
+    if (warps != 0) {
+        try spec.map.put(a, "k2", @intCast(k2));
+        try spec.map.put(a, "cb", exl3_linear.codebook_mul1);
+        try spec.map.put(a, "warps", @intCast(warps));
+    }
+    return .{
+        .k = .{ .id = id, .symbol = id, .object = "", .spec = spec, .args = &.{}, .kernarg_size = 0, .wave = 32, .max_flat_workgroup_size = 256, .lds_static = 0, .scratch = 0, .vgpr = 0, .sgpr = 0 },
+        .f = .{ .d = &fake_driver, .handle = @ptrFromInt(handle) },
+        .explicit = explicit,
+        .max_threads = 256,
+    };
+}
+
+test "TF_DS_DENSE_KERNEL: off launches today's kernels whatever forms the kit holds; a form replaces K2 8, 10 and 12 at both warps and the pair" {
+    const saved = gpu.launch.before;
+    defer gpu.launch.before = saved;
+    gpu.launch.before = record;
+    fake_driver.api.hipModuleLaunchKernel = accept;
+    seen.n = 0;
+    const Form = exl3_linear.Kernels.Form;
+    const cb = exl3_linear.codebook_mul1;
+    const s: gpu.Stream = .{ .d = &fake_driver, .handle = @ptrFromInt(0x20) };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // the registry's dense entries under their ids; a handle names (form, pair, K2, warps)
+    const H = struct {
+        fn of(form: Form, pair: bool, k2: usize, warps: usize) usize {
+            return 0x100000 + (@as(usize, @intFromEnum(form)) << 16 | @as(usize, @intFromBool(pair)) << 12 | k2 << 4 | warps);
+        }
+    };
+    var entries: std.ArrayList(gpu.kit.Entry) = .empty;
+    try entries.append(a, try fakeEntry(a, params.Exl3RotMany, "exl3.rot_many", 0, 0, 0x90000));
+    inline for (.{ Form.off, Form.r, Form.rp }) |f| {
+        const tail = if (f == .off) "" else "_" ++ @tagName(f);
+        for ([_]usize{ 4, 6, 8, 10, 12, 16 }) |k2| {
+            const formed = std.mem.indexOfScalar(usize, &exl3_linear.Kernels.form_k2, k2) != null;
+            if (f != .off and !formed) continue;
+            for ([_]usize{ 4, 8 }) |w| try entries.append(a, try fakeEntry(a, params.Exl3GLinear, "exl3.glinear" ++ tail, k2, w, H.of(f, false, k2, w)));
+            if (formed) try entries.append(a, try fakeEntry(a, params.Exl3GLinearPair, "exl3.glinear_pair" ++ tail, k2, 4, H.of(f, true, k2, 4)));
+        }
+    }
+    var kit: gpu.Kit = undefined;
+    kit.entries = entries.items;
+    for ([_]Form{ .off, .r, .rp }) |form| {
+        const lg = try exl3Linear(&kit, form);
+        for ([_]usize{ 4, 6, 8, 10, 12, 16 }) |k2| {
+            const formed = std.mem.indexOfScalar(usize, &exl3_linear.Kernels.form_k2, k2) != null;
+            const want: Form = if (formed) form else .off;
+            // what the launchers hand the runtime, at one row, both sides of eight, sixteen and the wide blocks' 64
+            for ([_]usize{ 1, 8, 9, 16, 17, 63, 64, 128 }) |m| for ([_][2]usize{ .{ 512, 4 }, .{ 16384, 8 } }) |shape| {
+                const lin: weights.Linear = .{ .words = 0x10000, .suh = 0x20000, .svh = 0x30000, .k = 1280, .n = @intCast(shape[0]), .k2 = @intCast(k2) };
+                const call: exl3_linear.Call = .{ .layer = lin, .x = 0x1000, .ldx = 1280, .x_dtype = .bf16, .xh = 0x2000, .y = 0x3000, .ldy = @intCast(lin.n), .y_dtype = .bf16, .counters = 0x4000 };
+                try std.testing.expectEqual(@as(u32, @intCast(shape[1])), exl3_linear.plan(lin.k, lin.n).wk);
+                try expectPacked(exl3_linear.glinear(&lg, s, &.{call}, m, 0x5000, false, false), .{.{ gpu.Function{ .d = &fake_driver, .handle = @ptrFromInt(H.of(want, false, k2, shape[1])) }, params.Exl3GLinear }});
+            };
+            if (formed) try std.testing.expectEqual(H.of(want, true, k2, 4), @intFromPtr(lg.glinear_pair[k2].?.handle)) else try std.testing.expect(lg.glinear_pair[k2] == null);
+            try std.testing.expect(lg.glinear[k2][0][0] == null and lg.glinear[k2][cb][0] != null);
+        }
+    }
+    // a kit built before the forms: off as ever, a form refused; one entry short is refused too
+    var today: std.ArrayList(gpu.kit.Entry) = .empty;
+    for (entries.items) |e| if (std.mem.indexOf(u8, e.k.id, "_r") == null or std.mem.eql(u8, e.k.id, "exl3.rot_many")) try today.append(a, e);
+    kit.entries = today.items;
+    _ = try exl3Linear(&kit, .off);
+    try std.testing.expectError(error.NoDenseForm, exl3Linear(&kit, .r));
+    kit.entries = entries.items[0 .. entries.items.len - 1];
+    _ = try exl3Linear(&kit, .r);
+    try std.testing.expectError(error.NoDenseForm, exl3Linear(&kit, .rp));
 }
 
 test "coverage names each missing specialization the weights reach, once" {
