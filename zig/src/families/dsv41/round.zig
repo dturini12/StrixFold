@@ -2815,6 +2815,111 @@ test "TF_DS_INDEX_SPLIT_KEYS: a layer scores half as wide for every row, gathers
     };
 }
 
+test "TF_DS_INDEX_SPLIT_KEYS: a replayed graph's second round reads its own streams' key glue, nothing of the first's" {
+    if (gpu.backend != .hip) return error.SkipZigTest; // the fake runtime below is HIP's
+    const abi = gpu.abi;
+    const F = struct {
+        fn capturing(_: abi.Stream, out: *abi.CaptureStatus) callconv(.c) abi.Result {
+            out.* = .none;
+            return 0;
+        }
+        fn copy(dst: ?*anyopaque, src: ?*anyopaque, n: usize, _: abi.Stream) callconv(.c) abi.Result {
+            @memcpy(@as([*]u8, @ptrCast(dst.?))[0..n], @as([*]const u8, @ptrCast(src.?))[0..n]);
+            return 0;
+        }
+        fn record(_: abi.Event, _: abi.Stream) callconv(.c) abi.Result {
+            return 0;
+        }
+        fn query(_: abi.Event) callconv(.c) abi.Result {
+            return 0;
+        }
+    };
+    const cap = 1048527;
+    var driver: gpu.Driver = undefined;
+    driver.api.hipStreamIsCapturing = F.capturing;
+    driver.api.hipMemcpyHtoDAsync = F.copy;
+    driver.api.hipEventRecord = F.record;
+    driver.api.hipEventQuery = F.query;
+    var pinned: [32 << 10]u8 align(16) = undefined;
+    var st: gpu.Staging = .{ .d = &driver, .ring = .{ .d = &driver, .bytes = &pinned }, .events = undefined };
+    for (&st.events, &st.free_events, 0..) |*ev, *free, i| {
+        ev.* = .{ .d = &driver, .handle = null };
+        free.* = i;
+    }
+    st.free_len = st.events.len;
+    var c: @import("config.zig").Config = undefined;
+    c.window = 128;
+    c.candidate_blocks = 2048;
+    c.candidate_block = 8;
+    var e: Engine = undefined;
+    e.d = &driver;
+    e.s = .{ .d = &driver, .handle = null };
+    e.staging = &st;
+    e.c = &c;
+    e.round_rows = max_rows;
+    e.round_index = .split;
+    e.split_keys = .split;
+    const ids = [_]i64{ 1, 2, 3, 4, 5 };
+    // the same 5 rows and 512K bucket: a long stream then a short one; then another long one behind another short one.
+    // Between them a 2-row round, whose glue (split by rows) is shorter
+    const first: Rows = .{ .ids = &ids, .pos = &.{ 400000, 400001, 400002, 60, 61 }, .slots = &.{ 0, 0, 0, 1, 1 }, .bases = &.{ 0, 0, 0, 524288, 524288 }, .ends = &.{ 524288, 524288, 524288, 532480, 532480 } };
+    const between: Rows = .{ .ids = ids[0..2], .pos = &.{ 300000, 300001 }, .end = 524288 };
+    const second: Rows = .{ .ids = &ids, .pos = &.{ 2000, 2001, 300007, 300008, 300009 }, .slots = &.{ 3, 3, 2, 2, 2 }, .bases = &.{ 532480, 532480, 8192, 8192, 8192 }, .ends = &.{ 540672, 540672, 532480, 532480, 532480 } };
+    const Set = struct {
+        fn round(x: *const Engine, rd: *Round, rows: Rows) !void {
+            var deepest: usize = 0;
+            for (rows.pos) |p| deepest = @max(deepest, @as(usize, @intCast(p)) + 1);
+            rd.r = rows.ids.len;
+            rd.bucket = bucketFor(deepest, cap);
+            rd.own = try indexSplit(x, rd.r, rd.bucket);
+            rd.by_keys = keysOn(x, rd.own, rd.r, rd.bucket);
+            try setGlue(x, rd, rows);
+        }
+    };
+    const total = (glue_n + own_glue.len + key_glue_n) * max_rows;
+    for (0..2) |rank| {
+        var cm: coll.Coll = undefined;
+        cm.rank = @intCast(rank);
+        e.comm = &cm;
+        var used: [total]i64 align(16) = @splat(-7);
+        var fresh: [total]i64 align(16) = @splat(-9);
+        var in: [5 * evenRows(max_rows)]i64 align(16) = undefined;
+        var rd: Round = undefined;
+        rd.glue = @intFromPtr(&used);
+        rd.inputs = @intFromPtr(&in);
+        try Set.round(&e, &rd, first);
+        try std.testing.expect(rd.by_keys);
+        const key = .{ rd.r, rd.bucket };
+        const at = .{ rd.keyG(.base), rd.keyG(.vis), rd.keyG(.cut) };
+        const was = used;
+        try Set.round(&e, &rd, between);
+        try std.testing.expect(rd.own != null and !rd.by_keys);
+        try Set.round(&e, &rd, second);
+        // the same graph (Graphs.Key) and addresses, other values
+        try std.testing.expect(rd.by_keys);
+        try std.testing.expectEqual(key, .{ rd.r, rd.bucket });
+        try std.testing.expectEqual(at, .{ rd.keyG(.base), rd.keyG(.vis), rd.keyG(.cut) });
+        const keys = (glue_n + own_glue.len) * max_rows;
+        const cut = 75008; // 150,005 / 2 up to a tile edge
+        const short = 512; // 1,001 / 2 up to a tile edge
+        const cb = [5]i64{ 266240, 266240, 4096, 4096, 4096 };
+        const vis = [5]i64{ 1000, 1001, 150004, 150004, 150005 };
+        const cuts = [5]i64{ short, short, cut, cut, cut };
+        for (0..5) |r| {
+            const o: i64 = if (rank == 0) 0 else cuts[r];
+            try std.testing.expectEqual(cb[r] + o, used[keys + r]);
+            try std.testing.expectEqual(if (rank == 0) cuts[r] else vis[r] - cuts[r], used[keys + max_rows + r]);
+            try std.testing.expectEqual(cuts[r], used[keys + 2 * max_rows + r]);
+            try std.testing.expect(was[keys + 2 * max_rows + r] != cuts[r]);
+        }
+        // every glue row is written: what a round on untouched memory has
+        rd.glue = @intFromPtr(&fresh);
+        try Set.round(&e, &rd, second);
+        try std.testing.expectEqualSlices(i64, &fresh, &used);
+        try std.testing.expect(std.mem.indexOfScalar(i64, &fresh, -9) == null);
+    }
+}
+
 test "TF_DS_ROUND_ENGRAM_ROWS: the rows exchange from 2 rows on, its own rows read straight into the gather" {
     const li = 1;
     var c: @import("config.zig").Config = undefined;
