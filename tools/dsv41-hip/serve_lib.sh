@@ -151,7 +151,7 @@ serve_load() {
   DENSE_FUSE=${DENSE_FUSE:-0}
   case "$DENSE_FUSE" in 0|1|check) ;; *) die "DENSE_FUSE must be 0, 1, or check, not $DENSE_FUSE";; esac
   DENSE_KERNEL=${DENSE_KERNEL:-0}
-  case "$DENSE_KERNEL" in 0|r|rp) ;; *) die "DENSE_KERNEL must be 0, r, or rp, not $DENSE_KERNEL";; esac
+  case "$DENSE_KERNEL" in 0|r|rp|rows) ;; *) die "DENSE_KERNEL must be 0, r, rp, or rows, not $DENSE_KERNEL";; esac
   case "$EXPERTS_FUSED" in ""|0|1) ;; *) die "EXPERTS_FUSED must be empty, 0, or 1, not $EXPERTS_FUSED";; esac
   EXPERTS_SPLIT_ROWS=${EXPERTS_SPLIT_ROWS:-0}
   [[ $EXPERTS_SPLIT_ROWS =~ ^(0|([0-9]|[1-5][0-9]|6[0-3]),([0-9]|[1-5][0-9]|6[0-3]))$ ]] ||
