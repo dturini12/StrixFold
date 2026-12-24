@@ -75,11 +75,12 @@ fn always(vocab: usize, token: u32) bool {
 pub const Order = struct {
     place: []u32, // [vocab]: a token's place
     token: []u32, // [vocab]: a place's token
-    hash: u64, // of the order and the longest list: the handshake's
+    hash: u64, // of the order and the whole setting (its sizes in turn): the handshake's
 
-    /// `text`: token ids in order, apart by white space, `#` to the line's end a comment. It must name enough tokens for
-    /// `most`, each once.
-    pub fn parse(a: std.mem.Allocator, vocab: usize, text: []const u8, most: u32) !Order {
+    /// `text`: token ids in order, apart by white space, `#` to the line's end a comment. It must name each token once,
+    /// and at least as many as the longest list of `arms` takes, the tokens every list has (`always`) not counted.
+    pub fn parse(a: std.mem.Allocator, vocab: usize, text: []const u8, arms: Arms) !Order {
+        const most = arms.most();
         if (vocab % 2 != 0 or most > vocab) return error.BadDraftVocab;
         const none = std.math.maxInt(u32);
         const place = try a.alloc(u32, vocab);
@@ -97,6 +98,7 @@ pub const Order = struct {
             }
         }.put;
         for (0..vocab) |t| if (always(vocab, @intCast(t))) put(place, token, &n, @intCast(t));
+        const built_in = n;
         const seen = try a.alloc(bool, vocab);
         defer a.free(seen);
         @memset(seen, false);
@@ -110,9 +112,10 @@ pub const Order = struct {
                 put(place, token, &n, t);
             }
         }
-        if (n < most) return error.BadDraftVocab;
+        if (n - built_in < most) return error.BadDraftVocab;
         for (0..vocab) |t| put(place, token, &n, @intCast(t));
-        var h = std.hash.Wyhash.init(most);
+        var h = std.hash.Wyhash.init(arms.n);
+        for (arms.sizes[0..arms.n]) |s| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, s)));
         for (token) |t| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, t)));
         return .{ .place = place, .token = token, .hash = h.final() | 1 }; // (0 is off)
     }
@@ -486,7 +489,7 @@ pub const Short = struct {
 const testing = std.testing;
 
 /// An order of `vocab` tokens as its file: every third id first, from the top.
-fn testOrder(gpa: std.mem.Allocator, vocab: usize, most: u32) !Order {
+fn testOrder(gpa: std.mem.Allocator, vocab: usize, sizes: []const u8) !Order {
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(gpa);
     try text.appendSlice(gpa, "# a synthetic order\n");
@@ -495,13 +498,13 @@ fn testOrder(gpa: std.mem.Allocator, vocab: usize, most: u32) !Order {
         var b: [16]u8 = undefined;
         try text.appendSlice(gpa, try std.fmt.bufPrint(&b, "{d}\n", .{t - 1}));
     }
-    return Order.parse(gpa, vocab, text.items, most);
+    return Order.parse(gpa, vocab, text.items, (try Arms.parse(sizes)).?);
 }
 
 /// The model's vocabulary, with lists of `sizes` and `room` further tokens a rank.
 fn testLists(sizes: []const u8, room: usize) !Lists {
     const arms = (try Arms.parse(sizes)).?;
-    return Lists.init(testing.allocator, try testOrder(testing.allocator, 129280, arms.most()), arms, room);
+    return Lists.init(testing.allocator, try testOrder(testing.allocator, 129280, sizes), arms, room);
 }
 
 test "TF_DS_DRAFT_VOCAB: a size or a list of them, taken in turn; without one above 0 it is off" {
@@ -519,7 +522,7 @@ test "TF_DS_DRAFT_VOCAB: a size or a list of them, taken in turn; without one ab
 
 test "an order: the tokenizer's added tokens in every list, the file's next, every token once, the ranks' shares equal" {
     const gpa = testing.allocator;
-    var o = try testOrder(gpa, 129280, 24576);
+    var o = try testOrder(gpa, 129280, "24576");
     defer o.deinit(gpa);
     // begin and end of text, the turns, thinking and tool-call marks
     for ([_]u32{ 0, 1, 2, 128000, 128806, 128814, 128821, 128822, 128825, 129279 }) |t| try testing.expect(o.place[t] < least_size);
@@ -527,13 +530,44 @@ test "an order: the tokenizer's added tokens in every list, the file's next, eve
     // the file's order past them: its first id that is not an added token
     try testing.expectEqual(@as(u32, 127998), o.token[3 + 1280]);
     try testing.expectEqual(@as(u32, 127995), o.token[3 + 1281]);
-    // another order, or another longest list, is another hash
-    var p = try testOrder(gpa, 129280, 8192);
-    defer p.deinit(gpa);
-    try testing.expect(o.hash != p.hash and o.hash != 0 and p.hash != 0);
-    try testing.expectEqualSlices(u32, o.token, p.token);
+    // another setting is another hash, also with the same longest list; the same one is the same
+    for ([_][]const u8{ "8192", "4096,24576", "0,24576", "24576,0", "24576,24576" }) |sizes| {
+        var p = try testOrder(gpa, 129280, sizes);
+        defer p.deinit(gpa);
+        try testing.expect(o.hash != p.hash and o.hash != 0 and p.hash != 0);
+        try testing.expectEqualSlices(u32, o.token, p.token);
+        var q = try testOrder(gpa, 129280, sizes);
+        defer q.deinit(gpa);
+        try testing.expectEqual(p.hash, q.hash);
+    }
     // refused: a token twice, past the vocabulary, no number, too few
-    for ([_][]const u8{ "5\n6\n5\n", "129280\n", "five\n", "7 8 9 # 10\n" }) |bad| try testing.expectError(error.BadDraftVocab, Order.parse(gpa, 129280, bad, least_size));
+    for ([_][]const u8{ "5\n6\n5\n", "129280\n", "five\n", "7 8 9 # 10\n" }) |bad| try testing.expectError(error.BadDraftVocab, Order.parse(gpa, 129280, bad, (try Arms.parse("4096")).?));
+}
+
+test "an order's file names as many tokens as the longest list takes, the added tokens not counted" {
+    const gpa = testing.allocator;
+    const arms = (try Arms.parse("0,4096")).?;
+    for ([_]struct { u32, u32, bool }{
+        .{ 3, 3 + 4096, true }, // ids from, to
+        .{ 3, 3 + 4095, false },
+        .{ 0, 4096, false }, // three of them are in every list anyway
+        .{ 0, 3 + 4096, true },
+    }) |c| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(gpa);
+        for (c[0]..c[1]) |t| {
+            var b: [16]u8 = undefined;
+            try text.appendSlice(gpa, try std.fmt.bufPrint(&b, "{d}\n", .{t}));
+        }
+        if (Order.parse(gpa, 129280, text.items, arms)) |order| {
+            var o = order;
+            defer o.deinit(gpa);
+            try testing.expect(c[2]);
+        } else |err| {
+            try testing.expectEqual(error.BadDraftVocab, err);
+            try testing.expect(!c[2]);
+        }
+    }
 }
 
 test "a pass's list: the base and its chats' confirmed tokens, no rejected drafts, no pictures; the same on both ranks" {

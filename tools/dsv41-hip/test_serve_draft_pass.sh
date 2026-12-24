@@ -97,6 +97,13 @@ for r in 0 1; do
 done
 for v in 1 4032 24577 65600 0024576 24576, yes 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,24576; do check "DRAFT_VOCAB=$v refused" 1 ".*DRAFT_VOCAB must be 0 or a token count.* not $v" 'ENV .*' 0 "$list" DRAFT_VOCAB=$v; done
 check "DRAFT_VOCAB without its file refused" 1 '.*DRAFT_VOCAB=24576 needs DRAFT_VOCAB_FILE.*' 'ENV .*' 0 DRAFT_VOCAB=24576
+for v in order.txt ./order.txt '~/order.txt'; do
+  check "DRAFT_VOCAB_FILE=$v refused: not absolute" 1 '.*DRAFT_VOCAB_FILE must be an absolute path, not .*order.txt' 'ENV .*' 0 DRAFT_VOCAB=24576 "DRAFT_VOCAB_FILE='$v'"
+done
+unset="DRAFT_VOCAB_FILE='\$NO_SUCH_VARIABLE/order.txt'"
+for v in 0 0,0; do check "DRAFT_VOCAB=$v leaves its file's path alone" 0 'ENV TF_DS_AUX=hip' '.*(NO_SUCH_VARIABLE|DRAFT_VOCAB).*' 0 "$unset" DRAFT_VOCAB=$v; done
+check "DRAFT_VOCAB with a path of an unset variable refused" 1 '.*NO_SUCH_VARIABLE: unbound variable' 'ENV .*' 0 "$unset" DRAFT_VOCAB=24576
+check "DRAFT_VOCAB with COLL_BULK=rdma_dmabuf refused" 1 '.*DRAFT_VOCAB=24576 does not run with COLL_BULK=rdma_dmabuf.*' 'ENV .*' 0 "$list" DRAFT_VOCAB=24576 COLL_BULK=rdma_dmabuf
 check "DRAFT_VOCAB with a missing file refused" 1 '.*rank 1: missing DRAFT_VOCAB_FILE .*/none' 'ENV .*' 1 DRAFT_VOCAB=24576 "DRAFT_VOCAB_FILE=$tmp/none"
 check "DRAFT_VOCAB with DRAFT_HEAD_ROWS=check refused" 1 '.*DRAFT_VOCAB=24576 leaves DRAFT_HEAD_ROWS=check.*' 'ENV .*' 0 "$list" DRAFT_VOCAB=24576 DRAFT_HEAD_ROWS=check
 

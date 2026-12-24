@@ -2253,14 +2253,19 @@ pub const Model = struct {
             std.log.err("dsv41: TF_DS_DRAFT_VOCAB does not run beside TF_DS_DRAFT_HEAD_ROWS=check, which compares the full head's rows", .{});
             return error.BadSetting;
         }
+        if (std.c.getenv("TF_COLL_BULK")) |v| if (std.mem.eql(u8, std.mem.span(v), "rdma_dmabuf")) {
+            // the copy is made at load through gathers into a passing buffer, which that transport has not registered
+            std.log.err("dsv41: TF_DS_DRAFT_VOCAB does not run with TF_COLL_BULK=rdma_dmabuf", .{});
+            return error.BadSetting;
+        };
         const path = if (std.c.getenv("TF_DS_DRAFT_VOCAB_FILE")) |v| std.mem.span(v) else "";
         const text = std.Io.Dir.cwd().readFileAlloc(m.io, path, m.gpa, .limited(1 << 24)) catch |err| {
             std.log.err("dsv41: TF_DS_DRAFT_VOCAB: cannot read the order TF_DS_DRAFT_VOCAB_FILE={s} ({s})", .{ path, @errorName(err) });
             return error.BadSetting;
         };
         defer m.gpa.free(text);
-        var order = short_vocab.Order.parse(m.gpa, c.vocab, text, arms.most()) catch |err| {
-            std.log.err("dsv41: TF_DS_DRAFT_VOCAB: {s} is no order of token ids below {d}, each once and {d} at least ({s})", .{ path, c.vocab, arms.most(), @errorName(err) });
+        var order = short_vocab.Order.parse(m.gpa, c.vocab, text, arms) catch |err| {
+            std.log.err("dsv41: TF_DS_DRAFT_VOCAB: {s} is no order of token ids below {d}, each once and {d} at least beside ids 0 to 2 and those from 128000 ({s})", .{ path, c.vocab, arms.most(), @errorName(err) });
             return err;
         };
         errdefer order.deinit(m.gpa);
