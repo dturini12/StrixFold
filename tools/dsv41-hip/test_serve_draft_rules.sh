@@ -64,11 +64,11 @@ key=COPY_MATCH
 check "$key is 8 by default and exports nothing" 0 'ENV TF_DS_AUX=hip' "ENV TF_LANES_$key.*" 0
 check "a conf written before $key: nothing" 0 'ENV TF_DS_AUX=hip' "ENV TF_LANES_$key.*" 0 "unset $key"
 check "$key=8 exports nothing" 0 'ENV TF_DS_AUX=hip' "ENV TF_LANES_$key.*" 0 "$key=8"
-for v in 4 16 64 off; do
+for v in 4 16 64 off 8,16,off; do
   check "$key=$v reaches rank 0" 0 "ENV TF_LANES_$key=$v" '' 0 "$key=$v"
   check "$key=$v leaves rank 1 alone" 0 'ENV TF_DS_AUX=hip' "ENV TF_LANES_$key.*" 1 "$key=$v"
 done
-for v in 0 3 65 08 on; do check "$key=$v refused" 1 ".*$key must be .*, not $v" 'ENV .*' 0 "$key=$v"; done
+for v in 0 3 65 08 on 8, ,8 8,3 8,,16 8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8; do check "$key=$v refused" 1 ".*$key must be .*, not $v" 'ENV .*' 0 "$key=$v"; done
 
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

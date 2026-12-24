@@ -68,6 +68,8 @@ pub const Config = struct {
     lane_costs: Table, // window ms by rows to 64 (lanes/plan_lanes.zig)
     mtp_step_ms: f64,
     enter_match: i64 = 8, // matching tokens a copy needs (rejects coincidental indentation)
+    copy_arms: [16]i64 = @splat(0), // COPY_MATCH as a list (a speed test): request n takes entry n mod copy_n
+    copy_n: usize = 0, // its length; 0: every request enter_match
     copy_rate: f64 = 0.94, // a copied token's chance of landing in allocation
     k: Constants = .{},
 
@@ -140,6 +142,29 @@ pub const Config = struct {
         return can or !(keep or blend);
     }
 
+    /// COPY_MATCH: one value for every request, or a comma list of 2 to 16 that the requests take in turn.
+    pub fn setCopyMatch(c: *Config, v: []const u8) error{BadSetting}!void {
+        if (std.mem.indexOfScalar(u8, v, ',') == null) {
+            c.enter_match = try copyMatchSetting(v);
+            c.copy_n = 0;
+            return;
+        }
+        var arms: [16]i64 = @splat(0);
+        var n: usize = 0;
+        var it = std.mem.splitScalar(u8, v, ',');
+        while (it.next()) |one| : (n += 1) {
+            if (n == arms.len) return error.BadSetting;
+            arms[n] = try copyMatchSetting(one);
+        }
+        c.copy_arms = arms;
+        c.copy_n = n;
+    }
+
+    /// The matching tokens request `n` (from 0) needs for a copy.
+    pub fn copyMatchOf(c: *const Config, n: u64) i64 {
+        return if (c.copy_n == 0) c.enter_match else c.copy_arms[@intCast(n % c.copy_n)];
+    }
+
     pub fn deinit(c: *Config, gpa: Allocator) void {
         gpa.free(c.depth_prior);
         c.family_costs.deinit(gpa);
@@ -184,6 +209,21 @@ test "COPY_MATCH: 4 to 64 or off, anything else refused; off is past every match
     try std.testing.expectEqual(copy_off, try copyMatchSetting("off"));
     for ([_][]const u8{ "", "0", "3", "65", "-8", "+8", "1_6", "8 ", "on", "99999999999999999999" }) |v| try std.testing.expectError(error.BadSetting, copyMatchSetting(v));
     try std.testing.expect(copy_off > (@import("proposer.zig").Params{}).max_extension);
+}
+
+test "COPY_MATCH as a list: the requests take its values in turn; a bad entry, 17 of them or an empty one refused" {
+    const gpa = std.testing.allocator;
+    var c = try Config.init(gpa, .{ .exact_width = 6 }, 6, 5);
+    defer c.deinit(gpa);
+    try std.testing.expectEqual(@as(i64, 8), c.copyMatchOf(5));
+    try c.setCopyMatch("8,16,off");
+    for ([_]i64{ 8, 16, copy_off, 8, 16 }, 0..) |want, n| try std.testing.expectEqual(want, c.copyMatchOf(n));
+    for ([_][]const u8{ ",", "8,", ",8", "8,3", "8, 16", "8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8" }) |v| {
+        try std.testing.expectError(error.BadSetting, c.setCopyMatch(v));
+        try std.testing.expectEqual(@as(usize, 3), c.copy_n); // a refused value changes nothing
+    }
+    try c.setCopyMatch("12");
+    for (0..3) |n| try std.testing.expectEqual(@as(i64, 12), c.copyMatchOf(n));
 }
 
 test "KEEP_DRAFTS and RATE_BLEND: 0 and 1 only, unset off, and off where shared rounds do not draft by chances" {

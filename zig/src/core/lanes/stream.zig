@@ -162,6 +162,7 @@ pub const Spec = struct {
     sampling: ?Sampling = null,
     drafts: bool = true,
     proposer: ?Proposer = null,
+    enter_match: ?i64 = null, // the matching tokens its copies need (null: the round loop's Config.enter_match)
     stop_check: ?StopCheck = null,
     cancel_check: ?CancelCheck = null,
     think_budget: u32 = 0,
@@ -185,6 +186,7 @@ pub const Stream = struct {
     sampling: ?Sampling,
     drafts: bool,
     proposer: ?Proposer,
+    enter_match: ?i64 = null,
     stop_check: ?StopCheck,
     cancel_check: ?CancelCheck,
     think_budget: u32,
@@ -246,6 +248,7 @@ pub const Stream = struct {
             .sampling = spec.sampling,
             .drafts = spec.drafts,
             .proposer = if (spec.drafts) spec.proposer else null,
+            .enter_match = spec.enter_match,
             .stop_check = spec.stop_check,
             .cancel_check = spec.cancel_check,
             .think_budget = spec.think_budget,
