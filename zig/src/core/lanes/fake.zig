@@ -54,9 +54,9 @@ pub const Fake = struct {
     // with error.KeptStateLost (a cut-in whose state went at its placement; a family refuses it before any frame)
     slice_chunks: usize = 0, // prefill_slice reads this many chunks a call short of a whole pass (0: all)
     uneven_chances: bool = false, // the head gives its drafts' chances, uneven by position (false: it has none)
-    head_list: ?*const fn (token: u32) bool = null, // the head drafts these tokens only (null: any)
     capture_rounds: bool = false, // every round captures a graph
     fail_round: std.atomic.Value(bool) = .init(false), // set (any thread): the next round fails with error.RoundFailed
+    head_list: ?*const fn (token: u32) bool = null, // the head drafts these tokens only (null: any)
 
     pub fn deinit(x: *Fake) void {
         var it = x.lanes.valueIterator();
@@ -262,10 +262,11 @@ pub const Fake = struct {
                 const at = r.position + j;
                 var t = x.targetNext(guess.items, r.stream.sampling, at);
                 if ((at *% 2654435761 + j) % 5 == 0) t = (t + 1) % vocab; // a wrong guess now and then
-                if (x.head_list) |has| while (!has(t)) {
-                    t = (t + 1) % vocab;
-                };
                 try l.held.append(x.gpa, t);
+                if (x.head_list) |has| {
+                    while (!has(t)) t = (t + 1) % vocab;
+                    l.held.items[l.held.items.len - 1] = t;
+                }
                 try guess.append(x.gpa, t);
             }
         }
