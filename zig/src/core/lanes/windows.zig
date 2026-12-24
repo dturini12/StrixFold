@@ -130,13 +130,13 @@ fn headTrunk(e: *Engine, s: *Stream, p: Plan, levels: usize) !?fill.Trunk {
     return .{ .tokens = chain, .others = others };
 }
 
-/// Copied spans backed by `enter_match` matching tokens (Python `_copy_proposal`); the proposer owns them.
+/// Copied spans backed by `enter_match` matching tokens (the stream's, else the loop's; Python `_copy_proposal`); the proposer owns them.
 pub fn copyProposal(e: *Engine, s: *Stream) ![]const u32 {
     const p = s.proposer orelse return &.{};
     if (e.cfg.max_copy == 0 or s.force.items.len > 0) return &.{};
     const width: u32 = if (e.alone) (s.copy_width orelse e.cfg.first_copy) else e.cfg.first_copy;
     const copied = p.propose(s.context.items, @min(@as(i64, width), s.draftRoom() - 1)) catch return &.{};
-    if (copied.len < 2 or p.lastMatch() < e.cfg.enter_match) return &.{};
+    if (copied.len < 2 or p.lastMatch() < (s.enter_match orelse e.cfg.enter_match)) return &.{};
     return copied;
 }
 

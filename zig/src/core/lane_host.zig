@@ -380,6 +380,7 @@ pub const LaneHost = struct {
         h.gpa.free(job.marks);
         job.freeKey();
         const s = &job.stream;
+        if (job.started) h.noteCopies(job);
         const stats: Stats = if (job.started) .{ .rounds = s.rounds, .drafted = s.drafted, .accepted = s.accepted, .min_rows = s.min_rows, .loop_period = s.loop_period, .prefill_seconds = if (job.prefilled) |done| @as(f64, @floatFromInt(@as(i64, @intCast(@max(0, done - job.began))))) / 1e9 else null, .prefill_began_ns = if (job.prefilled != null) job.began else null, .telemetry_json = s.telemetry_buf[0..s.telemetry_len] } else .{};
         emit(job, .{ .finished = .{ .reason = reason, .stats = stats, .message = message } });
         if (job.started) {
@@ -387,6 +388,24 @@ pub const LaneHost = struct {
             job.proposer.deinit();
         }
         h.gpa.destroy(job);
+    }
+
+    /// With COPY_MATCH set, the reply's telemetry also says the matching tokens its copies needed (0: off), its number
+    /// since the start, the tokens of its verified copies and how many of them it kept.
+    fn noteCopies(h: *LaneHost, job: *Job) void {
+        const cfg = h.core.cfg;
+        if (cfg.copy_n == 0 and cfg.enter_match == 8) return;
+        const s = &job.stream;
+        const n = cfg.copyMatchOf(job.arrival - 1);
+        var text: [160]u8 = undefined;
+        const own = std.fmt.bufPrint(&text, "\"copy_match\": {d}, \"copy_slot\": {d}, \"copy_drafted\": {d}, \"copy_kept\": {d}}}", .{ if (n == lanes.config.copy_off) 0 else n, job.arrival - 1, job.proposer.judged_tokens, job.proposer.accepted_tokens }) catch return;
+        // the backend's object, its last brace replaced; one of its own where the backend wrote none
+        const lead: []const u8 = if (s.telemetry_len > 2) ", " else "{";
+        const at = if (s.telemetry_len > 2) s.telemetry_len - 1 else 0;
+        if (at + lead.len + own.len > s.telemetry_buf.len) return;
+        @memcpy(s.telemetry_buf[at..][0..lead.len], lead);
+        @memcpy(s.telemetry_buf[at + lead.len ..][0..own.len], own);
+        s.telemetry_len = at + lead.len + own.len;
     }
 
     fn noteDecoded(h: *LaneHost, n: usize) void {
@@ -564,6 +583,7 @@ pub const LaneHost = struct {
             .sampling = r.sampling,
             .drafts = r.drafts,
             .proposer = job.proposer.proposer(),
+            .enter_match = h.core.cfg.copyMatchOf(job.arrival - 1),
             .stop_check = if (r.stop) |s| .{ .ptr = s.ctx, .check = s.check } else null,
             .cancel_check = .{ .ptr = job, .check = cancelled },
             .think_budget = r.think_budget,
@@ -1004,3 +1024,4 @@ test { _ = @import("lane_host_cut_test.zig"); }
 test { _ = @import("lane_host_rounds_test.zig"); }
 test { _ = @import("lane_host_gate_test.zig"); }
 test { _ = @import("lane_host_failed_test.zig"); }
+test { _ = @import("lane_host_copy_test.zig"); }
