@@ -15,6 +15,7 @@ const prompt_tiles = @import("prompt_tiles.zig");
 const prompt2d = @import("prompt2d.zig");
 const round = @import("round.zig");
 const draft = @import("draft.zig");
+const short_vocab = @import("short_vocab.zig");
 const engram = @import("engram.zig");
 const engram_io = @import("engram_io.zig");
 const engram_cache = @import("engram_cache.zig");
@@ -270,6 +271,7 @@ pub const Model = struct {
     prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK_ROWS: 2048 (default) or 4096
     head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: greedy decode rounds' head exchange (HIP TP2; round.HeadMode)
     draft_head: draft.HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS: the drafter's head on the rows its steps read
+    draft_vocab: u64 = 0, // TF_DS_DRAFT_VOCAB: the order's hash (0: off)
     draft_margin: bool = false, // TF_DS_DRAFT_MARGIN as this rank runs it (draft.marginMode; the handshake compares it)
     dense_kernel: exl3_linear.Kernels.Form = .off, // TF_DS_DENSE_KERNEL: the dense kernels' form (HIP; rank-local, the same bits)
     dense_fuse: index_rows.Mode = .off, // TF_DS_DENSE_FUSE: wo_a and wo_b of a decode window in one launch (HIP; rank-local, the same bits)
@@ -296,6 +298,7 @@ pub const Model = struct {
     pgraphs: ?draft.PassGraphs = null, // the drafter pass as CUDA graphs (with graphs)
     dpool: ?draft.Pool = null,
     dr: ?draft.Drafter = null,
+    short: ?short_vocab.Short = null, // TF_DS_DRAFT_VOCAB: the drafter's list of tokens
     tables: ?engram_io.Tables = null,
     epool: ?*engram_io.Pool = null,
     ecache: ?*engram_cache.RowCache = null, // TF_DS_ENGRAM_ROW_CACHE_MIB: the prompt chunks' Engram rows kept dense
@@ -428,6 +431,7 @@ pub const Model = struct {
         m.clk_rounds = 0;
         m.dpool = null;
         m.dr = null;
+        m.short = null;
         m.tables = null;
         m.epool = null;
         m.aio = null;
@@ -530,6 +534,10 @@ pub const Model = struct {
         m.draft_head = try draft.HeadRows.parse(if (std.c.getenv("TF_DS_DRAFT_HEAD_ROWS")) |v| std.mem.span(v) else null);
         const draft_conf = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_DRAFT_CONF")) |v| std.mem.span(v) else null);
         const draft_clock = try draft.switchSetting(if (std.c.getenv("TF_DS_DRAFT_CLOCK")) |v| std.mem.span(v) else null);
+        const draft_arms = short_vocab.Arms.parse(if (std.c.getenv("TF_DS_DRAFT_VOCAB")) |v| std.mem.span(v) else null) catch |err| {
+            std.log.err("dsv41: TF_DS_DRAFT_VOCAB takes 0 or a multiple of 64 from {d} to {d}, or a comma list of up to 16 of these", .{ short_vocab.least_size, short_vocab.most_size });
+            return err;
+        };
         const draft_prefetch = try draft.PrefetchMode.parse(if (std.c.getenv("TF_DS_DRAFT_PREFETCH")) |v| std.mem.span(v) else null);
         m.image_rows = o.image_rows;
         m.snap_reuse = o.reply_states;
@@ -596,6 +604,11 @@ pub const Model = struct {
         tri_hc.fold_mix = false;
         tri_hc.fold_mix = try tri_hc.foldSetting(if (std.c.getenv(tri_hc.fold_env)) |v| std.mem.span(v) else null, gpu.backend == .hip and o.world == 2, gpu.backend == .hip and m.kit.find("coll.collect_hc_mix_part", &.{}) != null);
         if (tri_hc.fold_mix) std.log.info("dsv41: " ++ tri_hc.fold_env ++ "=1: a gather's collect and the mixes behind it in one launch", .{});
+
+        // TF_DS_DRAFT_VOCAB's order, whose hash the handshake compares
+        var draft_lists: ?short_vocab.Lists = if (draft_arms) |arms| try m.draftLists(o, arms) else null;
+        errdefer if (draft_lists) |*l| l.deinit();
+        m.draft_vocab = if (draft_lists) |*l| l.order.hash else 0;
 
         // the ranks' links (rank 0 listens: rank 1 retries its connect while rank 0 loads), then the collectives: a
         // transport handed in (HIP: w-link's host-staged TCP, after the peers' handshake on coll.Identity), else NCCL
@@ -810,6 +823,16 @@ pub const Model = struct {
                 return err;
             };
             if (draft_clock) try m.dr.?.useClock(&m.eng, &m.arena);
+            if (draft_lists) |l| {
+                const t_list = std.Io.Timestamp.now(io, .awake);
+                const at = m.arena.used;
+                m.short = try short_vocab.Short.init(&m.eng, &m.arena, short_vocab.Kernels.of(&m.aux).?, l, draft_arms.?, o.rank);
+                try m.short.?.fill(&m.eng, &m.ch);
+                const stray = try m.short.?.check(&m.eng, &m.ch);
+                m.dr.?.short = &m.short.?;
+                logPhase(io, t_list, "the drafter's list: an int8 copy of the head", m.arena.used - at);
+                std.log.info("dsv41: TF_DS_DRAFT_VOCAB: the drafter scores up to {d} tokens a rank (the chats' own {d} at most); the copy's logits stray {d:.4}", .{ m.short.?.cap, l.room, stray });
+            }
             if (o.graphs) {
                 m.pgraphs = draft.PassGraphs.init(gpa);
                 m.dr.?.graphs = &m.pgraphs.?;
@@ -944,6 +967,7 @@ pub const Model = struct {
         m.rd.dropSide(&m.eng);
         m.rd.dropPrefetch();
         m.rd.dropAttnSide();
+        if (m.short) |*s| s.deinit();
         if (m.eprefetch) |r| r.deinit();
         if (m.aio) |x| x.deinit();
         if (m.paio) |x| x.deinit();
@@ -987,7 +1011,7 @@ pub const Model = struct {
     /// This rank's side of the peers' handshake (coll.Identity): the kit, the modalities, and the settings that decide
     /// which collectives it issues and their sizes, as text in `buf`.
     fn identity(m: *const Model, o: Options, buf: []u8) !coll.Identity {
-        var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @intFromEnum(o.modalities), .plan = "", .draft_margin = m.draft_margin, .fold_mix = tri_hc.fold_mix };
+        var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @intFromEnum(o.modalities), .plan = "", .draft_margin = m.draft_margin, .fold_mix = tri_hc.fold_mix, .draft_vocab = m.draft_vocab };
         if (gpu.backend == .hip) {
             id.kit_abi = gpu.kit.abi_version;
             id.kit_sha256 = m.kit.manifest_sha256;
@@ -2221,13 +2245,42 @@ pub const Model = struct {
         return if (m.dr) |*dr| dr.races(&m.eng) else false;
     }
 
+    /// TF_DS_DRAFT_VOCAB's lists: the order from TF_DS_DRAFT_VOCAB_FILE. What cannot run it is refused, not left out: the
+    /// peer would score another list.
+    fn draftLists(m: *Model, o: Options, arms: short_vocab.Arms) !short_vocab.Lists {
+        const c = &m.cfg;
+        const able = gpu.backend == .hip and o.world == 2 and o.drafts and c.hidden == tri_aux.short_d and c.markov_rank == tri_aux.short_rank;
+        if (!able or short_vocab.Kernels.of(&try hip_load.aux(m.kit, m.aux_which)) == null) {
+            std.log.err("dsv41: TF_DS_DRAFT_VOCAB needs a TP2 HIP build with the drafter and a kit with aux.short_head5", .{});
+            return error.BadSetting;
+        }
+        if (m.draft_head == .check) {
+            std.log.err("dsv41: TF_DS_DRAFT_VOCAB does not run beside TF_DS_DRAFT_HEAD_ROWS=check, which compares the full head's rows", .{});
+            return error.BadSetting;
+        }
+        const path = if (std.c.getenv("TF_DS_DRAFT_VOCAB_FILE")) |v| std.mem.span(v) else "";
+        const text = std.Io.Dir.cwd().readFileAlloc(m.io, path, m.gpa, .limited(1 << 24)) catch |err| {
+            std.log.err("dsv41: TF_DS_DRAFT_VOCAB: cannot read the order TF_DS_DRAFT_VOCAB_FILE={s} ({s})", .{ path, @errorName(err) });
+            return error.BadSetting;
+        };
+        defer m.gpa.free(text);
+        var order = short_vocab.Order.parse(m.gpa, c.vocab, text, arms.most()) catch |err| {
+            std.log.err("dsv41: TF_DS_DRAFT_VOCAB: {s} is no order of token ids below {d}, each once and {d} at least ({s})", .{ path, c.vocab, arms.most(), @errorName(err) });
+            return err;
+        };
+        errdefer order.deinit(m.gpa);
+        return short_vocab.Lists.init(m.gpa, order, arms, tri_aux.short_room);
+    }
+
     /// The drafter's batched pass for N streams: each one's pending token at position q0 in its slot (its rings hold
-    /// its positions below q0), `steps` drafts each on the host; `keys` (draftRaces()) draw each stream's drafts.
-    pub fn pass(m: *Model, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, keys: ?[]const draft.SampleKey) !void {
+    /// its positions below q0), `steps` drafts each on the host; `keys` (draftRaces()) draw each stream's drafts;
+    /// `on_list`: over the list the pass's Lists made (rank 0's choose, rank 1's follow), not the vocabulary.
+    pub fn pass(m: *Model, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, keys: ?[]const draft.SampleKey, on_list: bool) !void {
         if (m.dr == null) return error.NoDrafter;
         const dr = &m.dr.?;
         const pool = &m.dpool.?;
         for (q0, slots) |q, s| pool.absorbed[@intCast(s)] = @intCast(q);
+        dr.on_list = on_list;
         try dr.pass(&m.eng, &m.ch, pool, tokens, q0, slots, steps, keys, null);
         try m.coll.check(); // (the pass read its drafts back: the stream is synchronized)
     }

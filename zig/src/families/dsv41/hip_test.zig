@@ -62,6 +62,7 @@ test {
     _ = @import("weights.zig");
     _ = @import("edit.zig");
     _ = @import("draft.zig");
+    _ = @import("short_vocab.zig");
     _ = @import("round.zig");
     _ = @import("prompt.zig");
     _ = @import("prompt_tiles.zig");

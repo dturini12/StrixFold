@@ -448,6 +448,8 @@ pub const Identity = struct {
     draft_margin: bool = false,
     /// TF_COLL_FOLD_HCPRE2 (tri_hc.fold_mix). Not in `plan` either: the bytes are the same.
     fold_mix: bool = false,
+    /// the hash of the drafter's list of tokens (short_vocab.Order), 0 without one. Outside `plan` for the same reason.
+    draft_vocab: u64 = 0,
 };
 
 /// Opens a rank's collectives over its links (handshake first): the transport a HIP build plugs in. Errors here are

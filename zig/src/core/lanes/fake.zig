@@ -60,6 +60,7 @@ pub const Fake = struct {
     chance_ctx: ?*anyopaque = null,
     capture_rounds: bool = false, // every round captures a graph
     fail_round: std.atomic.Value(bool) = .init(false), // set (any thread): the next round fails with error.RoundFailed
+    head_list: ?*const fn (token: u32) bool = null, // the head drafts these tokens only (null: any)
 
     pub fn deinit(x: *Fake) void {
         var it = x.lanes.valueIterator();
@@ -270,6 +271,10 @@ pub const Fake = struct {
                 const wrong = if (x.wrong_every > 0) at % x.wrong_every == 0 else (at *% 2654435761 + j) % 5 == 0;
                 if (wrong) t = (t + 1) % vocab; // a wrong guess now and then
                 try l.held.append(x.gpa, t);
+                if (x.head_list) |has| {
+                    while (!has(t)) t = (t + 1) % vocab;
+                    l.held.items[l.held.items.len - 1] = t;
+                }
                 try guess.append(x.gpa, t);
             }
         }

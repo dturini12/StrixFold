@@ -691,6 +691,203 @@ fn headSample(r: *Receipt, e: *const Env) !void {
     r.note("{d} rows ({d} checked, {d} NaN-flag fallbacks; wants 9/28/64, {d}-column halves; random, ties inside and across the boundary, equal at the cut, -0/+0, NaN inside/outside the first want, rank 1 all NaN, all equal): merged candidates equal topCandidates and chooseCandidates draws as sampleRow", .{ cases, rows_checked, flagged_rows, @as(usize, half) });
 }
 
+// ---- the drafter's head and Markov step on a list of tokens
+
+/// aux_short.hip against the host: the copy and the input rows byte for byte, the logits within fp32's sums, the race's
+/// picks outside the draw's error.
+fn shortVocab(r: *Receipt, e: *const Env) !void {
+    const tri_markov = dsv41.tri_markov;
+    const tri_aux = dsv41.tri_aux;
+    const ax = try hip_load.aux(e.kit, tri_aux.Which.triton);
+    const k = dsv41.short_vocab.Kernels.of(&ax) orelse return r.expect(false, "the kit has no aux.short_* kernels", .{});
+    const t: dsv41.tri.Tri = .{ .stream = e.s };
+    const d = tri_aux.short_d;
+    const group = tri_aux.short_group;
+    const groups = d / group;
+    const row_bytes = tri_aux.short_row;
+    const half = 1024; // a rank's vocabulary
+    const rows = 15; // a launch of 10 rows and one of 5
+    const ts = 6;
+    const base = 512;
+    const extra = 45; // the list ends inside a tile and a workgroup
+    const cap = 1024;
+    const n_part = cap / tri_aux.short_block;
+    const gpa = e.gpa;
+    // this rank's rows are every other token of the whole vocabulary, from the last
+    var ids: [half]i32 = undefined;
+    for (&ids, 0..) |*v, i| v.* = @intCast(2 * half - 1 - 2 * i);
+    const unif = struct {
+        fn unif(i: usize) f32 {
+            return @as(f32, @floatFromInt(@as(i64, @intCast(mix(i) % 2_000_001)) - 1_000_000)) / 1_000_000.0;
+        }
+    }.unif;
+    const w = try gpa.alloc(f32, d * 2 * half); // [d, 2 half]: the head's columns
+    defer gpa.free(w);
+    for (w, 0..) |*v, i| v.* = 0.02 * unif(i);
+    for (0..group) |c| w[(3 * group + c) * 2 * half + @as(usize, @intCast(ids[7]))] = 0; // a group of zeros
+    const x = try gpa.alloc(u16, rows * d);
+    defer gpa.free(x);
+    for (x, 0..) |*v, i| v.* = @truncate(@as(u32, @bitCast(2 * unif(i + 1 << 24))) >> 16);
+    @memset(x[4 * d + 5 * group ..][0..group], 0);
+    var dids = try upload(e, ids[0..]);
+    defer dids.free();
+    var dw = try gpu.DeviceBuffer.alloc(e.d, half * row_bytes);
+    defer dw.free();
+    const g = try gpa.alloc(f32, group * 2 * half);
+    defer gpa.free(g);
+    for (0..groups) |gr| {
+        // [4 pieces, 2 ranks, 16 rows, half]
+        for (0..group) |c| for (0..2) |rk| {
+            const to = (c / 16 * 32 + rk * 16 + c % 16) * half;
+            @memcpy(g[to..][0..half], w[(gr * group + c) * 2 * half + rk * half ..][0..half]);
+        };
+        var dg = try upload(e, g);
+        defer dg.free();
+        try dsv41.short_vocab.copyRows(t, k.copy, .{ .g = dg.ptr, .ids = dids.ptr, .w = dw.ptr, .group = @intCast(gr), .rows = half, .half = half });
+        try e.s.synchronize();
+    }
+    const copy = try gpa.alloc(u8, half * row_bytes);
+    defer gpa.free(copy);
+    try download(e, dw, 0, copy);
+    const scale = struct {
+        fn of(c: []const u8, row: usize, gr: usize) f32 {
+            return @as(f16, @bitCast(std.mem.readInt(u16, c[row * row_bytes + d + 2 * gr ..][0..2], .little)));
+        }
+    }.of;
+    const near = struct { // rounded to nearest, ties to even, as the kernels'
+        fn near(v: f32) i8 {
+            const f = @floor(v);
+            const up = v - f > 0.5 or (v - f == 0.5 and @mod(f, 2) != 0);
+            return @intFromFloat(std.math.clamp(if (up) f + 1 else f, -127, 127));
+        }
+    }.near;
+    for (0..half) |i| for (0..groups) |gr| {
+        var top: f32 = 0;
+        for (0..group) |c| top = @max(top, @abs(w[(gr * group + c) * 2 * half + @as(usize, @intCast(ids[i]))]));
+        const s: f32 = @as(f16, @floatCast(top / 127.0));
+        const inv: f32 = if (s > 0) 1.0 / s else 0;
+        var same = scale(copy, i, gr) == s;
+        for (0..group) |c| same = same and @as(i8, @bitCast(copy[i * row_bytes + gr * group + c])) == near(w[(gr * group + c) * 2 * half + @as(usize, @intCast(ids[i]))] * inv);
+        try r.expect(same, "copy: row {d} group {d} is not the host's", .{ i, gr });
+    };
+    var dx = try upload(e, x);
+    defer dx.free();
+    var dq = try gpu.DeviceBuffer.alloc(e.d, rows * d);
+    defer dq.free();
+    var dqs = try gpu.DeviceBuffer.alloc(e.d, rows * groups * 4);
+    defer dqs.free();
+    const list = try gpa.create(tri_aux.ShortList);
+    defer gpa.destroy(list);
+    list.* = .{ .base = base, .extra = extra };
+    for (list.rows[0..extra], 0..) |*v, i| v.* = @intCast(half - 1 - 3 * i);
+    var dlist = try upload(e, @as([]const tri_aux.ShortList, list[0..1]));
+    defer dlist.free();
+    const lg = try gpa.alloc(f32, rows * cap);
+    defer gpa.free(lg);
+    @memset(lg, -7.5);
+    var dlg = try upload(e, lg);
+    defer dlg.free();
+    try t.runHipBlock("aux.short_x", k.x, .{ rows, 1, 1 }, tri_aux.short_x_block, tri_aux.ShortXArgs{ .x = dx.ptr, .q = dq.ptr, .qs = dqs.ptr, .n_rows = rows });
+    const heads: tri_aux.ShortHeadArgs = .{ .list = dlist.ptr, .w = dw.ptr, .x = dq.ptr, .xs = dqs.ptr, .out = dlg.ptr, .o_row = cap };
+    try t.runHipBlock("aux.short_head10", k.head10, .{ cap / tri_aux.short_head_tokens, 1, 1 }, tri_aux.short_block, heads);
+    var five = heads;
+    five.x += 10 * d;
+    five.xs += 10 * groups * 4;
+    five.out += 10 * cap * 4;
+    try t.runHipBlock("aux.short_head5", k.head5, .{ cap / tri_aux.short_head_tokens, 1, 1 }, tri_aux.short_block, five);
+    const q = try gpa.alloc(i8, rows * d);
+    defer gpa.free(q);
+    const qs = try gpa.alloc(f32, rows * groups);
+    defer gpa.free(qs);
+    try download(e, dq, 0, q);
+    try download(e, dqs, 0, qs);
+    try download(e, dlg, 0, lg);
+    for (0..rows) |i| for (0..groups) |gr| {
+        var top: f32 = 0;
+        for (x[i * d + gr * group ..][0..group]) |v| top = @max(top, @abs(@as(f32, @bitCast(@as(u32, v) << 16))));
+        const s = top / 127.0;
+        const inv: f32 = if (s > 0) 1.0 / s else 0;
+        var same = qs[i * groups + gr] == s;
+        for (0..group) |c| same = same and q[i * d + gr * group + c] == near(@as(f32, @bitCast(@as(u32, x[i * d + gr * group + c]) << 16)) * inv);
+        try r.expect(same, "input rows: row {d} group {d} is not the host's", .{ i, gr });
+    };
+    const n = base + extra;
+    for (0..rows) |i| for (0..cap) |at| {
+        const got = lg[i * cap + at];
+        if (at >= n) {
+            // (a workgroup past the list leaves its entries; the list's last one stops at its end)
+            try r.expect(got == -7.5, "logits: row {d} entry {d} past the list written: {d}", .{ i, at, got });
+            continue;
+        }
+        const row: usize = if (at < base) at else @intCast(list.rows[at - base]);
+        var want: f64 = 0;
+        var size: f64 = 0;
+        for (0..groups) |gr| {
+            var dot: i32 = 0;
+            for (0..group) |c| dot += @as(i32, @as(i8, @bitCast(copy[row * row_bytes + gr * group + c]))) * q[i * d + gr * group + c];
+            const part = @as(f64, @floatFromInt(dot)) * scale(copy, row, gr) * qs[i * groups + gr];
+            want += part;
+            size += @abs(part);
+        }
+        try r.expect(@abs(got - want) <= 1e-5 * size + 1e-9, "logits: row {d} entry {d}: {d}, host {d}", .{ i, at, got, want });
+    };
+    // the race: three streams' steps, greedy, sampled and sampled at another temperature
+    const mh = try gpa.alloc(f16, 2 * half * tri_aux.short_rank);
+    defer gpa.free(mh);
+    for (mh, 0..) |*v, i| v.* = @floatCast(0.1 * unif(i + 1 << 25));
+    const me = try gpa.alloc(u16, 2 * half * tri_aux.short_rank);
+    defer gpa.free(me);
+    for (me, 0..) |*v, i| v.* = @truncate(@as(u32, @bitCast(unif(i + 1 << 26))) >> 16);
+    const streams = rows / 5;
+    const keys = [streams]tri_aux.MarkovKey{ .{}, .{ .seed = 0x1122334455667788, .position = 4097, .inv_t = 1.0 }, .{ .seed = 7, .position = 1_048_000, .inv_t = 1.0 / 0.7 } };
+    var tok: [streams * ts]i64 = undefined;
+    for (&tok, 0..) |*v, i| v.* = @intCast(mix(i + 3) % (2 * half));
+    var dmh = try upload(e, mh);
+    defer dmh.free();
+    var dme = try upload(e, me);
+    defer dme.free();
+    var dtok = try upload(e, tok[0..]);
+    defer dtok.free();
+    var dkeys = try upload(e, keys[0..]);
+    defer dkeys.free();
+    var dtiles = try gpu.DeviceBuffer.alloc(e.d, 3 * streams * n_part * 4);
+    defer dtiles.free();
+    var dsend = try gpu.DeviceBuffer.alloc(e.d, streams * 4 * 4);
+    defer dsend.free();
+    const tiles = streams * n_part * 4;
+    for (0..5) |i| {
+        try t.runHipBlock("aux.short_race_part", k.part, .{ n_part, streams, 1 }, tri_aux.short_block, tri_aux.ShortRaceArgs{
+            .lg = dlg.ptr + 4 * i * cap, .tok = dtok.ptr + 8 * i, .keys = dkeys.ptr, .head = dmh.ptr, .emb = dme.ptr, .list = dlist.ptr, .ids = dids.ptr,
+            .pv = dtiles.ptr, .pi = dtiles.ptr + tiles, .pr = dtiles.ptr + 2 * tiles, .l_row = 5 * cap, .t_stride = ts, .n_rows = streams, .n_part = n_part, .step = @intCast(i),
+        });
+        var a = std.mem.zeroes(tri_aux.MarkovRaceTop2Args);
+        a.p.a.send = dsend.ptr;
+        a.p.a.n_rows = streams;
+        a.p.pv = dtiles.ptr;
+        a.p.pi = dtiles.ptr + tiles;
+        a.p.n_part = n_part;
+        a.pr = dtiles.ptr + 2 * tiles;
+        try t.runHipBlock("aux.markov_race_finish_top2", k.finish, .{ streams, 1, 1 }, tri_aux.markov_race_finish_block, a);
+        var got: [streams * 4]f32 = undefined;
+        try download(e, dsend, 0, got[0..]);
+        for (keys, 0..) |key, s| {
+            var best: tri_markov.Top2 = .{};
+            const prev: usize = @intCast(tok[s * ts + i]);
+            for (0..n) |at| {
+                const row: usize = if (at < base) at else @intCast(list.rows[at - base]);
+                const id: u32 = @intCast(ids[row]);
+                var bias: f32 = 0;
+                for (0..tri_aux.short_rank) |c| bias = @mulAdd(f32, mh[id * tri_aux.short_rank + c], @as(f32, @bitCast(@as(u32, me[prev * tri_aux.short_rank + c]) << 16)), bias);
+                const score = lg[(s * 5 + i) * cap + at] + bias;
+                best.join(.{ .v = if (key.inv_t > 0) score * key.inv_t + tri_markov.raceGumbel(sampling.keyBits(key.seed, key.position + i, id)) else score, .i = id });
+            }
+            const err: f32 = if (key.inv_t > 0) 1e-4 * @max(1.0, @abs(best.v)) else 0;
+            try r.expect(@abs(got[s * 4] - best.v) <= err and @abs(got[s * 4 + 2] - best.r) <= err, "race: stream {d} step {d}: best {d}, runner-up {d}; host {d}, {d}", .{ s, i, got[s * 4], got[s * 4 + 2], best.v, best.r });
+            try r.expect(got[s * 4 + 1] == @as(f32, @floatFromInt(best.i)) or best.v - best.r <= err, "race: stream {d} step {d}: token {d}, host {d}", .{ s, i, got[s * 4 + 1], best.i });
+        }
+    }
+}
+
 // ---- the drafter's sampled Markov step
 
 /// aux.markov_race against tri_markov.raceRow: greedy rows exactly, sampled rows outside the fp32 draw's error.
@@ -2761,6 +2958,7 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("head_argmax", headArgmax, &env);
     try r.run("head_sample", headSample, &env);
     try r.run("markov_race", markovRace, &env);
+    try r.run("short_vocab", shortVocab, &env);
     try r.run("draft_conf", draftConf, &env);
     try r.run("index_tiles", indexTiles, &env);
     try r.run("key_split", keySplit, &env);

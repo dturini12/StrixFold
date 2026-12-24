@@ -555,6 +555,42 @@ test "COPY_MATCH changes no reply: a longer match opens copies later, off never,
     }
 }
 
+/// A drafter that scores a list of tokens alone: one in three of the fake's.
+fn listed(token: u32) bool {
+    return token % 3 == 0;
+}
+
+test "a head that drafts from a list of tokens changes no reply, alone and shared, greedy and sampled" {
+    for ([_]?Sampling{ null, .{ .seed = 3, .temperature = 0.8, .top_k = 0, .top_p = 0.95 } }) |sampling| {
+        for ([_][]const []const u32{ &.{&p1}, &.{ &p1, &p3 }, &.{ &p1, &p2, &p3, &p1 } }) |prompts| {
+            var replies: [2][4][]u32 = undefined;
+            var kept: [2]u64 = .{ 0, 0 };
+            for ([_]?*const fn (u32) bool{ null, listed }, &replies, &kept) |list, *out, *k| {
+                var cfg = try servedModel();
+                defer cfg.deinit(gpa);
+                var target: fake.Fake = .{ .gpa = gpa, .head_list = list };
+                defer target.deinit();
+                var clock: fake.FixedClock = .{};
+                var engine = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+                defer engine.deinit();
+                var streams: [4]sm.Stream = undefined;
+                const ids = [_][]const u8{ "a", "b", "c", "d" };
+                for (prompts, 0..) |p, i| streams[i] = try sm.Stream.init(gpa, .{ .id = ids[i], .prompt = p, .max_new = @intCast(90 + 17 * i), .sampling = sampling });
+                defer for (streams[0..prompts.len]) |*s| s.deinit(gpa);
+                for (streams[0..prompts.len]) |*s| try engine.addStream(s);
+                while (engine.activeCount() > 0) try engine.step();
+                for (streams[0..prompts.len], 0..) |*s, i| {
+                    out[i] = try gpa.dupe(u32, s.emitted());
+                    k.* += s.accepted;
+                }
+            }
+            defer for (replies) |r| for (r[0..prompts.len]) |x| gpa.free(x);
+            for (replies[0][0..prompts.len], replies[1][0..prompts.len]) |full, short| try std.testing.expectEqualSlices(u32, full, short);
+            try std.testing.expect(kept[1] > 0 and kept[1] < kept[0]); // drafts landed, fewer of them
+        }
+    }
+}
+
 test "KEEP_DRAFTS and RATE_BLEND change no reply: mixed requests through joins and unequal endings, greedy and sampled" {
     const sampling = Sampling{ .seed = 5, .temperature = 0.7, .top_k = 0, .top_p = 0.95 };
     const cases = [_]Case{

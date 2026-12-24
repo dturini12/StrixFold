@@ -556,6 +556,57 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_draft_conf_args, steps) == 52, "steps");
 TF_DS_ASSERT(offsetof(tf_ds_aux_draft_conf_args, block) == 56, "block");
 TF_DS_ASSERT(offsetof(tf_ds_aux_draft_conf_args, vocab) == 60, "vocab");
 
+// The drafter's head and Markov step on a list of tokens (aux_short.hip, TF_DS_DRAFT_VOCAB; short_vocab.zig). The int8
+// copy of the head: rows of TF_DS_SHORT_ROW bytes, int8 [D] then an fp16 scale a TF_DS_SHORT_GROUP of them.
+#define TF_DS_SHORT_D 5120
+#define TF_DS_SHORT_GROUP 64
+#define TF_DS_SHORT_RANK 256
+#define TF_DS_SHORT_ROW 5280
+#define TF_DS_SHORT_ROOM 4096
+// a pass's list on this rank: the copy's rows 0 .. base - 1, then rows[0 .. extra - 1]
+typedef struct {
+    int32_t base, extra, pad0, pad1;
+    int32_t rows[TF_DS_SHORT_ROOM];
+} tf_ds_short_list;
+TF_DS_ASSERT(sizeof(tf_ds_short_list) == 16400, "tf_ds_short_list size");
+TF_DS_ASSERT(offsetof(tf_ds_short_list, rows) == 16, "rows");
+
+// aux.short_copy: tri_aux.ShortCopyArgs; grid (ceil(rows / 256), 1, 1), block 256
+typedef struct {
+    uint64_t g, ids, w;
+    int32_t group, rows, half, pad0;
+} tf_ds_aux_short_copy_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_short_copy_args) == 40, "tf_ds_aux_short_copy_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_short_copy_args, w) == 16 && offsetof(tf_ds_aux_short_copy_args, group) == 24, "sc0");
+TF_DS_ASSERT(offsetof(tf_ds_aux_short_copy_args, rows) == 28 && offsetof(tf_ds_aux_short_copy_args, half) == 32, "sc1");
+
+// aux.short_x: tri_aux.ShortXArgs; grid (n_rows, 1, 1), block 96
+typedef struct {
+    uint64_t x, q, qs;
+    int32_t n_rows, pad0;
+} tf_ds_aux_short_x_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_short_x_args) == 32, "tf_ds_aux_short_x_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_short_x_args, qs) == 16 && offsetof(tf_ds_aux_short_x_args, n_rows) == 24, "sx0");
+
+// aux.short_head5 and _head10: tri_aux.ShortHeadArgs; grid (ceil(the longest list / 32), 1, 1), block 256
+typedef struct {
+    uint64_t list, w, x, xs, out;
+    int64_t o_row;
+} tf_ds_aux_short_head_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_short_head_args) == 48, "tf_ds_aux_short_head_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_short_head_args, xs) == 24 && offsetof(tf_ds_aux_short_head_args, o_row) == 40, "sh0");
+
+// aux.short_race_part: tri_aux.ShortRaceArgs; grid (n_part, n_rows, 1), block 256
+typedef struct {
+    uint64_t lg, tok, keys, head, emb, list, ids, pv, pi, pr;
+    int64_t l_row, t_stride;
+    int32_t n_rows, n_part, step, pad0;
+} tf_ds_aux_short_race_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_short_race_args) == 112, "tf_ds_aux_short_race_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_short_race_args, head) == 24 && offsetof(tf_ds_aux_short_race_args, ids) == 48, "sr0");
+TF_DS_ASSERT(offsetof(tf_ds_aux_short_race_args, l_row) == 80 && offsetof(tf_ds_aux_short_race_args, n_rows) == 96, "sr1");
+TF_DS_ASSERT(offsetof(tf_ds_aux_short_race_args, step) == 104, "sr2");
+
 /* exl3.rot_in_batch and exl3.gemm_batch (exl3.hip, exl3_prefill.zig): up to 4 prompt-chunk dense linears per launch. */
 #define TF_DS_EXL3_PBATCH_MAX 4
 

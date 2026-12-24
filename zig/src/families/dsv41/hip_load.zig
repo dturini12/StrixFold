@@ -64,6 +64,10 @@ pub const params = struct {
     pub const AuxMarkovRaceTop2 = extern struct { a: tri_aux.MarkovRaceTop2Args };
     pub const AuxMarkovMargin = extern struct { a: tri_aux.MarkovMarginArgs };
     pub const AuxDraftConf = extern struct { a: tri_aux.DraftConfArgs };
+    pub const AuxShortCopy = extern struct { a: tri_aux.ShortCopyArgs };
+    pub const AuxShortX = extern struct { a: tri_aux.ShortXArgs };
+    pub const AuxShortHead = extern struct { a: tri_aux.ShortHeadArgs };
+    pub const AuxShortRace = extern struct { a: tri_aux.ShortRaceArgs };
     pub const AuxRouteParts = tri_aux.RoutePartsArgs;
 
     // EXL3: exl3_prefill.zig
@@ -245,6 +249,11 @@ pub fn aux(kit: *const gpu.Kit, which: tri_aux.Which) !tri_aux.Aux {
         .markov_race_finish_top2 = try optional(kit, "aux.markov_race_finish_top2", p.AuxMarkovRaceTop2),
         .markov_margin = try optional(kit, "aux.markov_margin", p.AuxMarkovMargin),
         .draft_conf = try optional(kit, "aux.draft_conf", p.AuxDraftConf),
+        .short_copy = try optional(kit, "aux.short_copy", p.AuxShortCopy),
+        .short_x = try optional(kit, "aux.short_x", p.AuxShortX),
+        .short_head5 = try optional(kit, "aux.short_head5", p.AuxShortHead),
+        .short_head10 = try optional(kit, "aux.short_head10", p.AuxShortHead),
+        .short_race_part = try optional(kit, "aux.short_race_part", p.AuxShortRace),
     };
 }
 
@@ -678,7 +687,7 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(x.hcMean4(s, 16, 32, 5120, 4, 5120), .{.{ x.k_hc_mean4, p.HcMean4 }});
 
     // w-tri's kernels for Triton launches, through the Triton wrappers that hand them over (prompt-chunk shapes)
-    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .index_dec = fake(&n), .hc_mix = fake(&n), .hc_finish = fake(&n), .hc_partial = fake(&n), .topk_i64_tiles = fake(&n), .topk_keys_tiles = fake(&n), .topk_merge = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .rope = fake(&n), .route_parts = fake(&n), .markov_race = fake(&n), .markov_race_part = fake(&n), .markov_race_finish = fake(&n), .markov_race_top2 = fake(&n), .markov_race_part_top2 = fake(&n), .markov_race_finish_top2 = fake(&n), .markov_margin = fake(&n), .draft_conf = fake(&n) };
+    const ax: tri_aux.Aux = .{ .attn = fake(&n), .index = fake(&n), .index_dec = fake(&n), .hc_mix = fake(&n), .hc_finish = fake(&n), .hc_partial = fake(&n), .topk_i64_tiles = fake(&n), .topk_keys_tiles = fake(&n), .topk_merge = fake(&n), .gate = fake(&n), .gate32 = fake(&n), .rope = fake(&n), .route_parts = fake(&n), .markov_race = fake(&n), .markov_race_part = fake(&n), .markov_race_finish = fake(&n), .markov_race_top2 = fake(&n), .markov_race_part_top2 = fake(&n), .markov_race_finish_top2 = fake(&n), .markov_margin = fake(&n), .draft_conf = fake(&n), .short_copy = fake(&n), .short_x = fake(&n), .short_head5 = fake(&n), .short_head10 = fake(&n), .short_race_part = fake(&n) };
     const t: @import("tri.zig").Tri = .{ .stream = s, .aux = &ax };
     const attn = @import("tri_attn.zig");
     try expectPacked(attn.sparseAttn(t, .{ .q = 16, .out = 32, .rows = 2048, .h = 32, .hd = 512, .sink = 48, .wsrc = 64, .wsrc_rows = 2048, .wlo = 80, .ring = false, .comp = .{ .fp4 = .{ .codes = 96, .scales = 112 } }, .idx = 128, .n_idx = 512, .pos = 144, .scale = 0.044194173, .window = 128 }), .{.{ ax.attn.?, p.AuxAttn }});
@@ -704,6 +713,14 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(mk.racePartsTop2(t, top, .{ .a = .{ .lg = 16, .tok = 32, .slot = 48, .cache = 64, .stage = 80, .keys = 96, .send = 112, .l_row = 5 * 64640, .t_stride = 6, .c_row = 64640, .s_row = 64640, .n_rows = 4, .n_cols = 64640, .id0 = 64640, .step = 2 }, .pv = 128, .pi = 144, .n_part = 64 }), .{ .{ ax.markov_race_part_top2.?, p.AuxMarkovRaceTop2 }, .{ ax.markov_race_finish_top2.?, p.AuxMarkovRaceTop2 } });
     try expectPacked(mk.raceMargin(t, top, 16, 2, 4, 5, 3), .{.{ ax.markov_margin.?, p.AuxMarkovMargin }});
     try expectPacked(@import("draft.zig").confRows(t, ax.draft_conf.?, .{ .xc = 16, .emb = 32, .tok = 48, .w = 64, .out = 80, .invalid = 96, .n_rows = 33, .steps = 3, .block = 5, .vocab = 129280 }), .{.{ ax.draft_conf.?, p.AuxDraftConf }});
+    const sv = @import("short_vocab.zig");
+    try expectPacked(sv.copyRows(t, ax.short_copy.?, .{ .g = 16, .ids = 32, .w = 48, .group = 3, .rows = 64640, .half = 64640 }), .{.{ ax.short_copy.?, p.AuxShortCopy }});
+    var short: sv.Short = undefined;
+    short.k = sv.Kernels.of(&ax).?;
+    inline for (.{ "copy", "ids", "list", "q", "qs", "lg", "pv", "pi", "pr" }) |f| @field(short, f) = 0x1000;
+    short.cap = 16384;
+    short.n_part = 64;
+    try expectPacked(short.head(t, 16, 12), .{ .{ ax.short_x.?, p.AuxShortX }, .{ ax.short_head10.?, p.AuxShortHead }, .{ ax.short_head5.?, p.AuxShortHead } });
 
     // dense.hip, on a dense pack's shapes (wo_b's rank slice [5120, 4096]; the shared expert's 1152)
     const dk: dense_mod.Kernels = .{ .gemv = fake(&n), .swiglu = fake(&n), .edit = fake(&n) };

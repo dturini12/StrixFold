@@ -1,6 +1,6 @@
 #!/bin/bash
-# test_serve_draft_pass.sh: serve_lib.sh's drafter pass keys (DRAFT_HEAD_ROWS, DRAFT_CONF, DRAFT_PREFETCH, DRAFT_CLOCK, DRAFT_MARGIN: TF_DS_<key>
-# to both ranks when on, nothing when off). Host only: serve.conf with its paths pointed at a scratch deploy (DEPLOY.json and sparse RoPE
+# test_serve_draft_pass.sh: serve_lib.sh's drafter pass keys (DRAFT_HEAD_ROWS, DRAFT_CONF, DRAFT_PREFETCH, DRAFT_CLOCK, DRAFT_MARGIN,
+# DRAFT_VOCAB: TF_DS_<key> to both ranks when on, nothing when off). Host only: serve.conf with its paths pointed at a scratch deploy (DEPLOY.json and sparse RoPE
 # tables), resolved by serve_load + serve_env in a subshell per case.
 # Run: tools/dsv41-hip/test_serve_draft_pass.sh (exit 0 when every case passes).
 set -u
@@ -84,6 +84,21 @@ check "DRAFT_HEAD_ROWS=check reaches rank 1" 0 'ENV TF_DS_DRAFT_HEAD_ROWS=check'
 check "DRAFT_HEAD_ROWS=check refused past 8 streams" 1 '.*DRAFT_HEAD_ROWS=check takes at most 8 STREAMS, not 9' 'ENV .*' 0 DRAFT_HEAD_ROWS=check STREAMS=9
 onoff DRAFT_CONF
 for r in 0 1; do check "DRAFT_CONF=check reaches rank $r" 0 'ENV TF_DS_DRAFT_CONF=check' '' "$r" DRAFT_CONF=check; done
+
+list="DRAFT_VOCAB_FILE='\$HOME/order.txt'"
+export HOME=$tmp # (the file's path is expanded on each box)
+seq 0 4999 >"$tmp/order.txt"
+for r in 0 1; do
+  check "DRAFT_VOCAB off by default (rank $r)" 0 'ENV TF_DS_AUX=hip' 'ENV TF_DS_DRAFT_VOCAB.*' "$r"
+  check "a conf written before DRAFT_VOCAB: off (rank $r)" 0 'ENV TF_DS_AUX=hip' 'ENV TF_DS_DRAFT_VOCAB.*' "$r" "unset DRAFT_VOCAB DRAFT_VOCAB_FILE"
+  for v in 0 0,0; do check "DRAFT_VOCAB=$v exports nothing (rank $r)" 0 'ENV TF_DS_AUX=hip' 'ENV TF_DS_DRAFT_VOCAB.*' "$r" "$list" DRAFT_VOCAB=$v; done
+  for v in 24576 4096 65536 0,24576 24576,0,8192; do check "DRAFT_VOCAB=$v reaches rank $r" 0 "ENV TF_DS_DRAFT_VOCAB=$v" '' "$r" "$list" DRAFT_VOCAB=$v; done
+  check "DRAFT_VOCAB_FILE reaches rank $r" 0 "ENV TF_DS_DRAFT_VOCAB_FILE=$tmp/order.txt" '' "$r" "$list" DRAFT_VOCAB=24576
+done
+for v in 1 4032 24577 65600 0024576 24576, yes 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,24576; do check "DRAFT_VOCAB=$v refused" 1 ".*DRAFT_VOCAB must be 0 or a token count.* not $v" 'ENV .*' 0 "$list" DRAFT_VOCAB=$v; done
+check "DRAFT_VOCAB without its file refused" 1 '.*DRAFT_VOCAB=24576 needs DRAFT_VOCAB_FILE.*' 'ENV .*' 0 DRAFT_VOCAB=24576
+check "DRAFT_VOCAB with a missing file refused" 1 '.*rank 1: missing DRAFT_VOCAB_FILE .*/none' 'ENV .*' 1 DRAFT_VOCAB=24576 "DRAFT_VOCAB_FILE=$tmp/none"
+check "DRAFT_VOCAB with DRAFT_HEAD_ROWS=check refused" 1 '.*DRAFT_VOCAB=24576 leaves DRAFT_HEAD_ROWS=check.*' 'ENV .*' 0 "$list" DRAFT_VOCAB=24576 DRAFT_HEAD_ROWS=check
 
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]
