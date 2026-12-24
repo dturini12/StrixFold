@@ -243,7 +243,7 @@ test "rows of 0, 1, 63, 64 and 65 visible keys on both ranks: rank 1 sees none b
     };
     const k = 512;
     const nb = 2048;
-    const w = width(nb);
+    const w = comptime width(nb);
     const vis = [_]i64{ 0, 1, 63, 64, 65 };
     // streams of their own, then rows of one stream, whose deepest sets the cut
     for ([_][5]i64{ .{ 0, 4096, 8192, 12288, 16384 }, @splat(4096) }, 0..) |base, shared| {
