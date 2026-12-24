@@ -65,6 +65,8 @@ pub const params = struct {
     pub const CollectAdd2Bf16 = extern struct { s: u64, rx: u64, own: u64, out: u64, count: u64, slot_bytes: u64, nslot: u32, rank: u32, deadline: u64 };
     pub const CollectHcPost = extern struct { s: u64, rx: u64, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, rows: u32, d: u32, slot_bytes: u64, nslot: u32, rank: u32, deadline: u64 };
     pub const CollectHcMixPart = extern struct { s: u64, rx: u64, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, fn_w: u64, part: u64, rows: u32, d: u32, slot_bytes: u64, nslot: u32, rank: u32, deadline: u64 };
+    /// (rows is the grid: a block a row; launched by the GPU test alone so far)
+    pub const CollectHcRow = extern struct { s: u64, rx: u64, own: u64, h_in: u64, h_out: u64, post: u64, comb: u64, pre_in: u64, nw: u64, out: u64, slot_bytes: u64, deadline: u64, nslot: u32, rank: u32, eps: f32 };
     pub const CollectHeadRows = extern struct { s: u64, rx: u64, own: u64, out: u64, row_bytes: u64, slot_bytes: u64, rows: u32, nslot: u32, deadline: u64, rank: u32 };
 };
 

@@ -394,6 +394,125 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_coll_collect_hc_mix_part
     tf_ds_coll_release(s, q, nslot);
 }
 
+// Triton's float -> bf16 (round to nearest even; every NaN is 0x7fff) and its bare square root, as aux_hc.hip has them
+__device__ __forceinline__ uint32_t tf_ds_coll_triton_bf16(float f) {
+    if (f != f) return 0x7fffu;
+    const uint32_t u = __float_as_uint(f);
+    return (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+}
+
+__device__ __forceinline__ float tf_ds_coll_hw_sqrt(float x) {
+    float r;
+    asm("v_sqrt_f32_e32 %0, %1" : "=v"(r) : "v"(x));
+    return r;
+}
+
+template <int M>
+__device__ __forceinline__ float tf_ds_coll_dpp_xor16(float v) {
+    return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x160 | M, 0xF, 0xF, true));
+}
+
+/* Fused collect + the post + _hc_finish_s's role 1 (D=5120, WORLD=2): the next sublayer's input row `out` straight from
+ * the peer's block. It needs the coefficients of the mix BEFORE (post, comb, pre_in); this site's own (_hc_mix_part of
+ * h_out, _hc_sinkhorn) are first read at the next gather, and the caller launches them behind that one's stage. Every
+ * input but the peer's block is loaded before the wait. A row a block; the sums in aux.hc_finish_d5120's order. */
+extern "C" __global__ void __launch_bounds__(256) tf_ds_coll_collect_hc_row(tf_ds_coll_shared* s, const uint8_t* rx,
+        const float* own, const uint16_t* h_in, uint16_t* h_out, const float* post, const float* comb,
+        const float* pre_in, const uint16_t* nw, uint16_t* out, uint64_t slot_bytes, uint64_t deadline_ticks,
+        uint32_t nslot, uint32_t rank, float eps) {
+    constexpr uint32_t D = 5120u;
+    constexpr uint32_t WIDE = 20480u;
+    const uint64_t r = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+
+    uint2 hv[5][4], nv[5];
+    float4 ov[5];
+#pragma unroll
+    for (uint32_t c = 0; c < 5u; ++c) {
+        const uint32_t d0 = c * 1024u + tid * 4u;
+#pragma unroll
+        for (uint32_t j = 0; j < 4u; ++j) hv[c][j] = *reinterpret_cast<const uint2*>(h_in + r * WIDE + j * D + d0);
+        nv[c] = *reinterpret_cast<const uint2*>(nw + d0);
+        ov[c] = *reinterpret_cast<const float4*>(own + r * D + d0);
+    }
+    float cb[4][4], ps[4], pi[4];
+#pragma unroll
+    for (uint32_t j = 0; j < 4u; ++j) {
+        ps[j] = post[r * 4u + j];
+        pi[j] = pre_in[r * 4u + j];
+#pragma unroll
+        for (uint32_t st = 0; st < 4u; ++st) cb[j][st] = comb[r * 16u + j * 4u + st];
+    }
+
+    uint64_t q = 0;
+    if (!tf_ds_coll_wait_done(s, nslot, deadline_ticks, q)) return;
+    const float* peer = reinterpret_cast<const float*>(rx + (q % nslot) * slot_bytes) + r * D;
+
+    float4 pv[5];
+#pragma unroll
+    for (uint32_t c = 0; c < 5u; ++c) pv[c] = *reinterpret_cast<const float4*>(peer + c * 1024u + tid * 4u);
+
+    __shared__ float sh_sum[8];
+    uint32_t cc[5][2];
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (uint32_t c = 0; c < 5u; ++c) {
+        const float4 a = rank == 0 ? ov[c] : pv[c], b = rank == 0 ? pv[c] : ov[c];
+        const float yb[4] = {
+            __bfloat162float(__float2bfloat16(a.x + b.x)),
+            __bfloat162float(__float2bfloat16(a.y + b.y)),
+            __bfloat162float(__float2bfloat16(a.z + b.z)),
+            __bfloat162float(__float2bfloat16(a.w + b.w)),
+        };
+        float xv[4][4], xf[4][4];
+#pragma unroll
+        for (uint32_t j = 0; j < 4u; ++j) {
+            xv[j][0] = __uint_as_float(hv[c][j].x << 16);
+            xv[j][1] = __uint_as_float(hv[c][j].x & 0xFFFF0000u);
+            xv[j][2] = __uint_as_float(hv[c][j].y << 16);
+            xv[j][3] = __uint_as_float(hv[c][j].y & 0xFFFF0000u);
+        }
+#pragma unroll
+        for (uint32_t st = 0; st < 4u; ++st) {
+            uint32_t ob[4];
+#pragma unroll
+            for (uint32_t e = 0; e < 4u; ++e) {
+                const float v = fmaf(ps[st], yb[e], fmaf(cb[3][st], xv[3][e], fmaf(cb[2][st], xv[2][e], fmaf(cb[0][st], xv[0][e], cb[1][st] * xv[1][e]))));
+                ob[e] = __bfloat16_as_ushort(__float2bfloat16(v));
+                xf[st][e] = __uint_as_float(ob[e] << 16);
+            }
+            *reinterpret_cast<uint2*>(h_out + r * WIDE + st * D + c * 1024u + tid * 4u) = make_uint2(ob[0] | (ob[1] << 16), ob[2] | (ob[3] << 16));
+        }
+        uint32_t cv[4];
+#pragma unroll
+        for (uint32_t e = 0; e < 4u; ++e) {
+            cv[e] = tf_ds_coll_triton_bf16(fmaf(pi[3], xf[3][e], fmaf(pi[2], xf[2][e], fmaf(pi[0], xf[0][e], pi[1] * xf[1][e]))));
+            const float f = __uint_as_float(cv[e] << 16);
+            acc[e] = fmaf(f, f, acc[e]);
+        }
+        cc[c][0] = cv[0] | (cv[1] << 16);
+        cc[c][1] = cv[2] | (cv[3] << 16);
+    }
+    const float wsum = tf_ds_coll_warp_sum_lane31((acc[0] + acc[1]) + (acc[2] + acc[3]));
+    if ((tid & 31u) == 31u) sh_sum[wave] = wsum;
+    __syncthreads();
+    float bsum = sh_sum[tid & 7u];
+    bsum = bsum + tf_ds_coll_dpp_xor16<4>(bsum);
+    bsum = bsum + tf_ds_coll_dpp_xor16<2>(bsum);
+    bsum = bsum + tf_ds_coll_dpp_xor16<1>(bsum);
+    const float rinv = 1.0f / tf_ds_coll_hw_sqrt(bsum / (float)D + eps);
+#pragma unroll
+    for (uint32_t c = 0; c < 5u; ++c) {
+        const uint32_t o0 = tf_ds_coll_triton_bf16(__uint_as_float(nv[c].x << 16) * (__uint_as_float(cc[c][0] << 16) * rinv));
+        const uint32_t o1 = tf_ds_coll_triton_bf16(__uint_as_float(nv[c].x & 0xFFFF0000u) * (__uint_as_float(cc[c][0] & 0xFFFF0000u) * rinv));
+        const uint32_t o2 = tf_ds_coll_triton_bf16(__uint_as_float(nv[c].y << 16) * (__uint_as_float(cc[c][1] << 16) * rinv));
+        const uint32_t o3 = tf_ds_coll_triton_bf16(__uint_as_float(nv[c].y & 0xFFFF0000u) * (__uint_as_float(cc[c][1] & 0xFFFF0000u) * rinv));
+        *reinterpret_cast<uint2*>(out + r * D + c * 1024u + tid * 4u) = make_uint2(o0 | (o1 << 16), o2 | (o3 << 16));
+    }
+    tf_ds_coll_release(s, q, nslot);
+}
+
 /* Fused collect + 2x copyRows transpose for R > 1 head logits (COLL_FOLD): writes rank 0's and rank 1's rows
  * directly into row-interleaved [rows, 2, row_bytes] `out` in one pass, skipping rd.hg[peer] and both copyRows. */
 extern "C" __global__ void __launch_bounds__(256) tf_ds_coll_collect_head_rows(tf_ds_coll_shared* s,

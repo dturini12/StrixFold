@@ -216,6 +216,15 @@ pub fn hcPre2PostDone(t: Tri, src: u64, fn_w: u64, scale: u64, base: u64, pre_in
     return src;
 }
 
+/// A decode site's coefficients alone (pre_out, post, comb) from its stored streams: hcPre2PostDone's side work on this
+/// stream. The site's input row does not read them (coll.collect_hc_row); the next gather's post is the first that does.
+pub fn hcCoef(t: Tri, src: u64, fn_w: u64, scale: u64, base: u64, eps: f32, hc_eps: f32, iters: usize, pre_out: u64, post: u64, comb: u64, part: u64, rows: usize, d: usize) !void {
+    var st = t;
+    st.pdl = false;
+    try mixPart(st, src, null, post, comb, fn_w, part, rows, d);
+    try sinkhorn(st, part, base, scale, pre_out, post, comb, eps, hc_eps, iters, rows, d);
+}
+
 /// hc_mix_pf: a prompt chunk's mixes' partial dots of h, or of the post written to h_out if `posted`; returns the src.
 pub fn hcMixPf(t: Tri, h: u64, fn_w: u64, part: u64, posted: ?Posted, post: u64, comb: u64, rows: usize, d: usize) !u64 {
     if (t.aux) |x| if (x.hc_mix) |f| if (d == tri_aux.hc_d and hc_blocks == tri_aux.hc_nb and (if (posted) |ps| ps.world <= 2 else true)) {
