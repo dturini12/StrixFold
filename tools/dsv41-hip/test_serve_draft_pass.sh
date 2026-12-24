@@ -69,7 +69,14 @@ for on in 0 1; do
   check "a conf that turns DRAFT_MARGIN on at rank $on alone: rank $on" 0 'ENV TF_DS_DRAFT_MARGIN=1' '' "$on" "$split"
   check "a conf that turns DRAFT_MARGIN on at rank $on alone: rank $((1 - on))" 0 'ENV TF_DS_AUX=hip' 'ENV TF_DS_DRAFT_MARGIN=.*' "$((1 - on))" "$split"
 done
-onoff DRAFT_PREFETCH L2_PREFETCH=1
+for r in 0 1; do
+  check "DRAFT_PREFETCH off by default (rank $r)" 0 'ENV TF_DS_AUX=hip' 'ENV TF_DS_DRAFT_PREFETCH=.*' "$r" L2_PREFETCH=1
+  check "a conf written before DRAFT_PREFETCH: off (rank $r)" 0 'ENV TF_DS_AUX=hip' 'ENV TF_DS_DRAFT_PREFETCH=.*' "$r" L2_PREFETCH=1 "unset DRAFT_PREFETCH"
+  check "DRAFT_PREFETCH=0 exports nothing (rank $r)" 0 'ENV TF_DS_AUX=hip' 'ENV TF_DS_DRAFT_PREFETCH=.*' "$r" L2_PREFETCH=1 DRAFT_PREFETCH=0
+  for v in 1 2; do check "DRAFT_PREFETCH=$v reaches rank $r" 0 "ENV TF_DS_DRAFT_PREFETCH=$v" '' "$r" L2_PREFETCH=1 DRAFT_PREFETCH=$v; done
+done
+for v in 3 yes; do check "DRAFT_PREFETCH=$v refused" 1 ".*DRAFT_PREFETCH must be 0, 1 or 2, not $v" 'ENV .*' 0 L2_PREFETCH=1 DRAFT_PREFETCH=$v; done
+check "DRAFT_PREFETCH=2 without L2_PREFETCH refused" 1 ".*DRAFT_PREFETCH=2 needs L2_PREFETCH=1.*" 'ENV .*' 0 DRAFT_PREFETCH=2 L2_PREFETCH=0
 check "DRAFT_PREFETCH=1 without L2_PREFETCH refused" 1 ".*DRAFT_PREFETCH=1 needs L2_PREFETCH=1.*" 'ENV .*' 0 DRAFT_PREFETCH=1 L2_PREFETCH=0
 onoff DRAFT_HEAD_ROWS
 check "DRAFT_HEAD_ROWS=check reaches rank 0" 0 'ENV TF_DS_DRAFT_HEAD_ROWS=check' '' 0 DRAFT_HEAD_ROWS=check

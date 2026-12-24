@@ -155,7 +155,23 @@ pub fn confRows(t: tri.Tri, f: gpu.Function, a: tri_aux.DraftConfArgs) !void {
     return t.runHipBlock("aux.draft_conf", f, .{ tri.cdiv(n, tri_aux.draft_conf_block), 1, 1 }, tri_aux.draft_conf_block, a);
 }
 
-/// TF_DS_DRAFT_CLOCK, TF_DS_DRAFT_PREFETCH, TF_DS_DRAFT_MARGIN: unset or "0" off, "1" on, anything else refused.
+/// TF_DS_DRAFT_PREFETCH: unset or "0" off; "1" the next weights under each stage's two gathers; "2" also a stage's wo_a and
+/// wo_b behind wq_b, as the rounds do.
+pub const PrefetchMode = enum {
+    off,
+    gathers,
+    all,
+
+    pub fn parse(value: ?[]const u8) error{BadSetting}!PrefetchMode {
+        const v = value orelse return .off;
+        if (std.mem.eql(u8, v, "0")) return .off;
+        if (std.mem.eql(u8, v, "1")) return .gathers;
+        if (std.mem.eql(u8, v, "2")) return .all;
+        return error.BadSetting;
+    }
+};
+
+/// TF_DS_DRAFT_CLOCK, TF_DS_DRAFT_MARGIN: unset or "0" off, "1" on, anything else refused.
 pub fn switchSetting(v: ?[]const u8) error{BadSetting}!bool {
     return tri_markov.racePartsSetting(v);
 }
@@ -350,6 +366,7 @@ pub const Drafter = struct {
     apos: u64,
     arows: u64,
     pf: ?*round.Round = null, // TF_DS_DRAFT_PREFETCH: the rounds' prefetch stream, forked under the stages' gathers
+    pf_wo: bool = false, // =2: and behind wq_b, the stage's wo_a and wo_b
     head_mode: HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS
     head_checked: u64 = 0, // check: the trimmed passes compared so far
     margin: ?tri_markov.RaceMargin = null, // TF_DS_DRAFT_MARGIN: every pass races, and keeps each draft's margin
@@ -609,11 +626,13 @@ pub const Drafter = struct {
         std.log.info("dsv41: TF_DS_DRAFT_MARGIN=1: draft depths from the confidences and the drafts' race margins", .{});
     }
 
-    /// TF_DS_DRAFT_PREFETCH=1, before any pass is captured: needs the rounds' prefetch (`rd`'s stream, TF_DS_L2_PREFETCH).
-    pub fn usePrefetch(dr: *Drafter, e: *const Engine, rd: *round.Round) !void {
+    /// TF_DS_DRAFT_PREFETCH=1 or 2, before any pass is captured: needs the rounds' prefetch (`rd`'s stream, TF_DS_L2_PREFETCH).
+    pub fn usePrefetch(dr: *Drafter, e: *const Engine, rd: *round.Round, mode: PrefetchMode) !void {
+        if (mode == .off) return;
         if (rd.pf == null or two2d(e) != null) return error.BadSetting; // (Model.open names it)
         dr.pf = rd;
-        std.log.info("dsv41: TF_DS_DRAFT_PREFETCH=1: the drafter's stages prefetch the next weights under their gathers", .{});
+        dr.pf_wo = mode == .all;
+        std.log.info("dsv41: TF_DS_DRAFT_PREFETCH={s}: the drafter's stages prefetch the next weights under their gathers{s}", if (dr.pf_wo) .{ "2", ", their output linears behind wq_b" } else .{ "1", "" });
     }
 
     /// The prefetch under stage j's attention gather: what its MoE half reads first (the rounds' set after wo_b).
@@ -633,6 +652,17 @@ pub const Drafter = struct {
         if (j + 1 == dr.ds.blocks.len) return rd.prefetch(e, &.{round.linearBytes(e.w.head)}, round.prefetch_budget, true);
         const nx = dr.ds.blocks[j + 1];
         try rd.prefetch(e, &.{ .{ nx.hc_attn[0], round.hcFnBytes(e.c) }, round.linearBytes(nx.wq_a), round.linearBytes(nx.wkv), round.linearBytes(nx.wq_b) }, round.prefetch_budget, true);
+    }
+
+    /// The prefetch behind stage j's wq_b: its wo_a and wo_b (the rounds' first launch of a layer).
+    fn warmOut(dr: *Drafter, e: *const Engine, j: usize) !void {
+        const rd = dr.pf orelse return;
+        if (!dr.pf_wo) return;
+        const lay = dr.ds.blocks[j];
+        var r: [5][2]u64 = @splat(.{ 0, 0 });
+        for (lay.wo_a[0..lay.groups], 0..) |wo, i| r[i] = round.linearBytes(wo);
+        r[4] = round.linearBytes(lay.wo_b);
+        try rd.prefetch(e, &r, round.prefetch_budget, false);
     }
 
     /// A stage's gather, its waiting prefetch forked between the gather's stage and collect.
@@ -986,6 +1016,7 @@ pub const Drafter = struct {
         try tri_norm.rmsnormRot(t, dr.qa, lay.wq_a.n, lay.q_norm, c.eps, &rot, dr.qr, lay.wq_a.n, R, lay.wq_a.n);
         var qc = [_]exl3_linear.Call{.{ .layer = lay.wq_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = dr.xhq, .y = dr.q, .ldy = @intCast(lay.wq_b.n), .y_dtype = .bf16, .counters = 0, .rope = .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd) } }};
         try prompt.groupedRotated(e, ch, R, &qc);
+        try dr.warmOut(e, j);
         // the block rows' keys: normed and roped, stored nowhere (ring row -1)
         const plane_rows = pool.slots * pool.ring;
         try tri_norm.kvNormRope(t, dr.ykv, lay.kv_norm, rope.cos, rope.sin, pos, pool.rings[j], plane_rows, dr.row(5), c.eps, true, rd, dr.kvb, R, hd);
@@ -1156,9 +1187,11 @@ test "TF_DS_DRAFT_PREFETCH: each stage's gather forks the next weights between i
             push('W');
             return 0;
         }
+        var last: @import("ops.zig").Prefetch = undefined;
         var plain: usize = 0; // launches whose argument bytes hold Prefetch.mode 0
         fn launch(_: gpu.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: gpu.abi.Stream, args: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
-            plain += @intFromBool(@as(*const @import("ops.zig").Prefetch, @ptrCast(@alignCast(args.?[0].?))).mode == 0);
+            last = @as(*const @import("ops.zig").Prefetch, @ptrCast(@alignCast(args.?[0].?))).*;
+            plain += @intFromBool(last.mode == 0);
             push('L');
             return 0;
         }
@@ -1209,6 +1242,9 @@ test "TF_DS_DRAFT_PREFETCH: each stage's gather forks the next weights between i
         b.wq_a = lin(at + 0x200_0000, 5120, 1280);
         b.wkv = lin(at + 0x300_0000, 5120, 512);
         b.wq_b = lin(at + 0x400_0000, 1280, 16384);
+        b.groups = 4;
+        for (b.wo_a[0..4], 0..) |*wo, g| wo.* = lin(at + 0x900_0000 + 0x10_0000 * @as(u64, g), 4096, 1024);
+        b.wo_b = lin(at + 0xa00_0000, 4096, 5120);
         b.gate_w = at + 0x500_0000;
         b.experts.count = 257;
         b.experts.shared_gate = .{ at + 0x600_0000, 1 << 20 };
@@ -1231,21 +1267,26 @@ test "TF_DS_DRAFT_PREFETCH: each stage's gather forks the next weights between i
     dr.ds.blocks = &blocks;
     dr.gate_f = @splat(0xf000_0000);
     dr.pf = null;
+    dr.pf_wo = false;
 
     // off: nothing waits, the plain gathers
     try dr.warmMoe(&e, 0, 5);
+    try dr.warmOut(&e, 0);
     try dr.gather(&e, 0x5000, 0x6000, 96, .at(.draft_attn, 0));
     try dr.warmNext(&e, 0);
     try dr.gather(&e, 0x5000, 0x6000, 96, .at(.draft_moe, 0));
     try F.expect("GG");
     // on without the rounds' prefetch: refused
-    try std.testing.expectError(error.BadSetting, dr.usePrefetch(&e, &rd));
+    try std.testing.expectError(error.BadSetting, dr.usePrefetch(&e, &rd, .gathers));
+    try dr.usePrefetch(&e, &rd, .off);
     try std.testing.expect(dr.pf == null);
 
     rd.pf = .{ .d = d, .handle = @ptrFromInt(0x20) };
     rd.pf_fork = .{ .d = d, .handle = @ptrFromInt(0x30) };
     rd.pf_join = .{ .d = d, .handle = @ptrFromInt(0x40) };
-    try dr.usePrefetch(&e, &rd);
+    try dr.usePrefetch(&e, &rd, .gathers);
+    try dr.warmOut(&e, 0); // 1: nothing behind wq_b
+    try F.expect("");
     // the MoE half's weights under the attention gather: the gate as the kernel of that row count reads it
     for ([_]usize{ 16, 20 }) |R| {
         try dr.warmMoe(&e, 1, R);
@@ -1280,6 +1321,30 @@ test "TF_DS_DRAFT_PREFETCH: each stage's gather forks the next weights between i
     try rd.joinPrefetch(&e);
     try F.expect("W");
     try std.testing.expect(!rd.pf_out and rd.pf_pending == null);
+    // 2: wo_a and wo_b at once behind wq_b, at most the rounds' budget, no gather waited for; the gathers as under 1
+    try dr.usePrefetch(&e, &rd, .all);
+    try dr.warmOut(&e, 0);
+    try F.expect("RWLR");
+    try std.testing.expectEqual(blocks[0].wo_a[0].words, F.last.ptr[0]);
+    try std.testing.expectEqual(blocks[0].wo_b.words, F.last.ptr[4]);
+    try std.testing.expectEqual(@as(c_int, 5), F.last.n);
+    sum = 0;
+    for (F.last.bytes[0..5]) |b| sum += b;
+    try std.testing.expect(sum <= round.prefetch_budget);
+    try std.testing.expect(rd.pf_out and rd.pf_pending == null);
+    try dr.warmMoe(&e, 0, 5);
+    try dr.gather(&e, 0x5000, 0x6000, 96, .at(.draft_attn, 0));
+    try F.expect("BRWLRE");
+    try rd.joinPrefetch(&e);
+    try F.expect("W");
+}
+
+test "TF_DS_DRAFT_PREFETCH: 0, 1, 2, unset off, anything else refused" {
+    try std.testing.expectEqual(PrefetchMode.off, try PrefetchMode.parse(null));
+    try std.testing.expectEqual(PrefetchMode.off, try PrefetchMode.parse("0"));
+    try std.testing.expectEqual(PrefetchMode.gathers, try PrefetchMode.parse("1"));
+    try std.testing.expectEqual(PrefetchMode.all, try PrefetchMode.parse("2"));
+    for ([_][]const u8{ "", "3", "on", "2 " }) |v| try std.testing.expectError(error.BadSetting, PrefetchMode.parse(v));
 }
 
 test "TF_DS_DRAFT_HEAD_ROWS: the setting, a stream's head rows, and the check's row comparison" {
