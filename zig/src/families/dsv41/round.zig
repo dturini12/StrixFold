@@ -2004,7 +2004,9 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
             push('W', h(st), h(ev));
             return 0;
         }
-        fn launch(f: gpu.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, st: gpu.abi.Stream, _: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
+        var mode: c_int = -1; // the last launch's Prefetch.mode, from its argument bytes
+        fn launch(f: gpu.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, st: gpu.abi.Stream, args: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
+            mode = @as(*const ops_mod.Prefetch, @ptrCast(@alignCast(args.?[0].?))).mode;
             push('L', h(st), h(f));
             return 0;
         }
@@ -2065,12 +2067,15 @@ test "a gather site's prefetch forks between its gather's begin and end; a faile
     // its gather: begin, the fork (main -> prefetch stream), the launch, the join recorded, end; then the join
     try rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_attn, 7));
     try std.testing.expect(rd.pf_pending == null and rd.pf_out);
+    try std.testing.expectEqual(@as(c_int, 0), F.mode); // plain loads
+    F.mode = -1;
     try rd.joinPrefetch(&e);
     try F.expect(&.{ .{ .k = 'B', .a = 7, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'L', .a = 0x20, .b = 0x90 }, .{ .k = 'R', .a = 0x40, .b = 0x20 }, .{ .k = 'E' }, .{ .k = 'W', .a = 0x10, .b = 0x40 } });
     try std.testing.expect(!rd.pf_out);
     // no prefetch waiting: the plain gather; the wq_b site (not a gather site) forks at once
     try rd.gatherPf(&e, 0x5000, 0x6000, 96, .at(.round_moe, 7));
     try rd.prefetch(&e, &ranges, 16 << 20, false);
+    try std.testing.expectEqual(@as(c_int, 0), F.mode);
     try F.expect(&.{ .{ .k = 'G', .a = 7, .b = 384 }, .{ .k = 'R', .a = 0x30, .b = 0x10 }, .{ .k = 'W', .a = 0x20, .b = 0x30 }, .{ .k = 'L', .a = 0x20, .b = 0x90 }, .{ .k = 'R', .a = 0x40, .b = 0x20 } });
     try rd.joinPrefetch(&e);
     F.n = 0;
