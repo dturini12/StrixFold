@@ -478,6 +478,10 @@ pub const Model = struct {
             std.log.err("dsv41: TF_DS_EXPERTS_SPLIT_ROWS needs a TP2 HIP build", .{});
             return error.BadSetting;
         }
+        if (m.experts_split.idle(if (std.c.getenv("TF_DS_EXPERTS_FUSED")) |v| std.mem.span(v) else null)) {
+            std.log.err("dsv41: TF_DS_EXPERTS_FUSED=0 splits the experts at every row count: TF_DS_EXPERTS_SPLIT_ROWS must be 0", .{});
+            return error.BadSetting;
+        }
         m.dense_kernel = exl3_linear.Kernels.Form.parse(if (std.c.getenv("TF_DS_DENSE_KERNEL")) |v| std.mem.span(v) else null) catch |e| {
             std.log.err("dsv41: TF_DS_DENSE_KERNEL must be 0, r or rp", .{});
             return e;

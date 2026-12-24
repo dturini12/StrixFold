@@ -156,6 +156,7 @@ serve_load() {
   EXPERTS_SPLIT_ROWS=${EXPERTS_SPLIT_ROWS:-0}
   [[ $EXPERTS_SPLIT_ROWS =~ ^(0|([0-9]|[1-5][0-9]|6[0-3]),([0-9]|[1-5][0-9]|6[0-3]))$ ]] ||
     die "EXPERTS_SPLIT_ROWS must be 0 or L,D, each a whole number of rows from 0 to 63, not $EXPERTS_SPLIT_ROWS"
+  if [ "$EXPERTS_SPLIT_ROWS" = 0,0 ]; then EXPERTS_SPLIT_ROWS=0; fi # off, as the engine reads it
   [ "$EXPERTS_SPLIT_ROWS" = 0 ] || [ "$EXPERTS_FUSED" != 0 ] || die "EXPERTS_FUSED=0 splits the experts at every row count: EXPERTS_SPLIT_ROWS must be 0"
   LOAD_RING=${LOAD_RING:-}
   case "$LOAD_RING" in ""|0|1) ;; *) die "LOAD_RING must be empty, 0 or 1, not $LOAD_RING";; esac
