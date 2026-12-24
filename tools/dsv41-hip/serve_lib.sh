@@ -127,6 +127,8 @@ serve_load() {
   DRAFT_HEAD_ROWS=${DRAFT_HEAD_ROWS:-0}
   case "$DRAFT_HEAD_ROWS" in 0|1|check) ;; *) die "DRAFT_HEAD_ROWS must be 0, 1, or check, not $DRAFT_HEAD_ROWS";; esac
   [ "$DRAFT_HEAD_ROWS" != check ] || [ "$STREAMS" -le 8 ] || die "DRAFT_HEAD_ROWS=check takes at most 8 STREAMS, not $STREAMS"
+  DRAFT_CONF=${DRAFT_CONF:-0}
+  case "$DRAFT_CONF" in 0|1|check) ;; *) die "DRAFT_CONF must be 0, 1, or check, not $DRAFT_CONF";; esac
   ROUND_INDEX_ROWS=${ROUND_INDEX_ROWS:-}
   case "$ROUND_INDEX_ROWS" in ""|0|1|check) ;; *) die "ROUND_INDEX_ROWS must be empty, 0, 1, or check, not $ROUND_INDEX_ROWS";; esac
   INDEX_DEC=${INDEX_DEC:-0} INDEX_DEC_ROWS=${INDEX_DEC_ROWS:-4}
@@ -360,6 +362,8 @@ serve_env() {
   # the drafter's head on the rows its steps read, both ranks (the same bits and gathers: 1 is not in the handshake's
   # plan; check is, its gathers run twice)
   if [ "$DRAFT_HEAD_ROWS" != 0 ]; then SERVE_ENV+=(TF_DS_DRAFT_HEAD_ROWS="$DRAFT_HEAD_ROWS"); fi
+  # the drafter's confidences from aux.draft_conf, each rank its own (hipBLAS's bits: not in the handshake); nothing when off
+  if [ "$DRAFT_CONF" != 0 ]; then SERVE_ENV+=(TF_DS_DRAFT_CONF="$DRAFT_CONF"); fi
   # the drafts' race margins in the draft depths, both ranks (rank 1's bests carry its runner-ups: the handshake
   # compares the mode, outside the plan, so the disk namespace stays); nothing at all when off
   if [ "$DRAFT_MARGIN" = 1 ]; then SERVE_ENV+=(TF_DS_DRAFT_MARGIN=1); fi
