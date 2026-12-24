@@ -536,6 +536,8 @@ pub const DecodeScratch = struct {
     members: u64, // int32 [maxu * ceil(rows / 128) * 128], -1
     /// grouped_cp_fused's counters, int32 [4] zeros ([0] tasks taken, [1] blocks done); 0: no fused launch.
     fused_ctl: u64 = 0,
+    /// TF_DS_EXPERTS_SPLIT_ROWS: from this many rows a call takes the three launches (SplitRows.takes); 0: never.
+    split_rows: usize = 0,
 
     /// Bytes of each buffer, in the field order above (xg .. members); maxu = min(rows * slots, E).
     pub fn sizes(rows: usize, slots: usize, d: usize, i: usize, e: usize) ![13]usize {
@@ -565,16 +567,50 @@ pub const FusedDecodeLaunch = struct {
 
 pub const fused_max_wgs: usize = 120;
 
+/// TF_DS_EXPERTS_SPLIT_ROWS="L,D": the least rows of a decode round's 3-bit layers (L) and of the drafter's stages (D) that
+/// take gate / up and down as two launches, not one persistent launch; 0: never. The programs, their arithmetic and the
+/// scratch's state between calls are the same (exl3.hip grouped_cp_task): only the time differs.
+pub const SplitRows = struct {
+    layers: usize = 0,
+    drafter: usize = 0,
+
+    /// Unset, empty or "0": off. Else two whole numbers from 0 to exact_rows - 1.
+    pub fn parse(v: ?[]const u8) error{BadSetting}!SplitRows {
+        const s = v orelse return .{};
+        if (s.len == 0 or std.mem.eql(u8, s, "0")) return .{};
+        const at = std.mem.indexOfScalar(u8, s, ',') orelse return error.BadSetting;
+        return .{ .layers = try number(s[0..at]), .drafter = try number(s[at + 1 ..]) };
+    }
+
+    fn number(s: []const u8) error{BadSetting}!usize {
+        if (s.len == 0 or s.len > 2) return error.BadSetting;
+        for (s) |c| if (c < '0' or c > '9') return error.BadSetting;
+        const n = std.fmt.parseInt(usize, s, 10) catch return error.BadSetting;
+        return if (n < exact_rows) n else error.BadSetting;
+    }
+
+    pub fn on(x: SplitRows) bool {
+        return x.layers != 0 or x.drafter != 0;
+    }
+
+    /// Whether a call of r rows splits, from `least` on: never a table that holds an expert under 3 bits (K2 6). At 2 bits
+    /// the two launches gained nothing at any row count (measured 2026-12-23).
+    pub fn takes(least: usize, ex: weights.Experts, r: usize) bool {
+        return least != 0 and r >= least and ex.k2_gu[0] >= 6 and ex.k2_d[0] >= 6;
+    }
+};
+
 /// routed(x, pick, wts, ex, s, None, R, limit, ACT_F32, before_down=None, shared_slot=slots - 1) on a decode window
 /// (R < 64), the served Model.moe's one call a layer: out fp32 [R, D] = each row's slots' expert outputs weighted by
 /// wts, summed in slot order. x bf16 [R, D] (row stride x_stride elements), pick int32 and wts fp32 [R, slots]
 /// contiguous, every pick an expert id (the shared expert, the last, in every row's last slot); out need not be
 /// initialized. shared_slot changes nothing here (only a prompt chunk's SHARED_DENSE path reads it), and without
 /// before_down nothing waits before down. On HIP kits with grouped_cp_fused and sc.fused_ctl != 0, two launches
-/// (decode_prep + persistent grouped_cp_fused); otherwise three launches (decode_prep, gate/up, down).
+/// (decode_prep + persistent grouped_cp_fused); otherwise, and from sc.split_rows rows on (SplitRows), three launches
+/// (decode_prep, gate/up, down).
 pub fn decode(k: *const Kernels, s: gpu.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
     const r_fused = range(@min(ex.k2_gu[0], ex.k2_d[0]), @max(ex.k2_gu[1], ex.k2_d[1]));
-    if (sc.fused_ctl != 0) if (k.cp_fused[r_fused]) |kf| {
+    if (sc.fused_ctl != 0 and !SplitRows.takes(sc.split_rows, ex, r)) if (k.cp_fused[r_fused]) |kf| {
         var pair = try decodeFusedLaunches(ex, sc, x, x_stride, pick, wts, out, r, limit);
         try gpu.launch.launch(k.decode_prep, pair.prep.cfg, s, &pair.prep.args);
         try gpu.launch.launch(kf, pair.fused.cfg, s, &pair.fused.args);
@@ -705,6 +741,22 @@ pub fn decodeLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: 
         .{ .kernel = .gate_up, .range = range(ex.k2_gu[0], ex.k2_gu[1]), .cfg = .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(i / 128), .z = @intCast(2 * cgu[2] * mt) }, .block = .{ .x = 4 * 32 }, .pdl = gpu.features.pdl }, .args = gu },
         .{ .kernel = .down, .range = range(ex.k2_d[0], ex.k2_d[1]), .cfg = .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(mt) }, .block = .{ .x = 4 * 32 }, .pdl = gpu.features.pdl }, .args = dn },
     };
+}
+
+test "TF_DS_EXPERTS_SPLIT_ROWS: the setting, and which calls split" {
+    for ([_]?[]const u8{ null, "", "0", "0,0", "00,0" }) |s| try std.testing.expect(!(try SplitRows.parse(s)).on());
+    try std.testing.expectEqual(SplitRows{ .layers = 12, .drafter = 8 }, try SplitRows.parse("12,8"));
+    try std.testing.expectEqual(SplitRows{ .drafter = 63 }, try SplitRows.parse("0,63"));
+    try std.testing.expectEqual(SplitRows{ .layers = 1 }, try SplitRows.parse("1,0"));
+    for ([_][]const u8{ "12", "1", ",", "12,", ",8", "12,8,4", "64,0", "0,64", "-1,0", "+1,0", "a,b", "12, 8", "012,0", "1_2,0" }) |s| try std.testing.expectError(error.BadSetting, SplitRows.parse(s));
+    var ex: weights.Experts = undefined;
+    const Bits = struct { gu: [2]u32, d: [2]u32, splits: bool };
+    // 3-bit experts with the shared one's 4 and 5; the drafter's; 2 and 2.5 bits, alone or beside others
+    for ([_]Bits{ .{ .gu = .{ 6, 8 }, .d = .{ 6, 10 }, .splits = true }, .{ .gu = .{ 8, 12 }, .d = .{ 8, 12 }, .splits = true }, .{ .gu = .{ 4, 8 }, .d = .{ 4, 10 }, .splits = false }, .{ .gu = .{ 5, 8 }, .d = .{ 5, 10 }, .splits = false }, .{ .gu = .{ 6, 8 }, .d = .{ 4, 10 }, .splits = false } }) |b| {
+        ex.k2_gu = b.gu;
+        ex.k2_d = b.d;
+        for ([_]usize{ 0, 1, 8, 12, 63 }) |least| for (1..exact_rows) |r| try std.testing.expectEqual(b.splits and least != 0 and r >= least, SplitRows.takes(least, ex, r));
+    }
 }
 
 test "template arguments of the served experts kernels" {
