@@ -8,19 +8,21 @@ const tri_index = @import("tri_index.zig");
 /// The indexer's key tile. A cut inside a tile would give rank 0 dead keys whose columns are visible in
 /// the whole row, and rank 1 keys at other positions of a tile, whose score's rounding order may differ.
 pub const tile = tri_index.tile;
-/// The rows and the least keys a row (a layer's part of the context bucket) that split by keys; else the row split. At 2
-/// rows the row split is as fast. Under 131,072 keys a part is at most 512 tiles, whose selection takes other kernels
+/// The rows and the keys a row (a layer's part of the context bucket) that split by keys; else the row split. At 2 rows
+/// the row split is as fast. Under 131,072 keys a part is at most 512 tiles, whose selection takes other kernels
 /// than the full row's. A row that is no power of two (a context cap's bucket: 524,263 keys) keeps the row split too:
 /// Triton's scoring variant for a count off a multiple of 16 rounds another product first (fixtures/index_fma_sides.json:
-/// 0x00, not 0x55), so a part of whole tiles would not give its bits.
+/// 0x00, not 0x55), so a part of whole tiles would not give its bits. Over 262,144 keys (the last bucket of
+/// a context cap of 1,048,576) the row split again: no test covers that width.
 pub const min_rows = 3;
 pub const max_rows = 16; // aux.topk_merge's and aux.index_dec's most
 pub const min_keys = 128 << 10;
+pub const max_keys = 256 << 10;
 
 /// Whether rounds of `rows` rows split index layers of `nb` keys a row by keys: the same answer on both ranks, from the
 /// rows and the bucket (round.Graphs.Key's fields).
 pub fn takes(rows: usize, nb: usize) bool {
-    return rows >= min_rows and rows <= max_rows and nb >= min_keys and std.math.isPowerOfTwo(nb);
+    return rows >= min_rows and rows <= max_rows and nb >= min_keys and nb <= max_keys and std.math.isPowerOfTwo(nb);
 }
 
 /// The visible keys of a row whose stream's deepest row in the round sees `deepest` that rank 0 scores: half, on a tile
@@ -59,8 +61,8 @@ pub fn parts(rank: usize, base: []const i64, vis: []const i64, base_out: []i64, 
 
 test "which rounds split by keys" {
     for (0..49) |rows| for ([_]usize{ 512, 65536, 131071, 131072, 150000, 262144, 524263, 524288 }) |nb| {
-        // (524,263: a context cap of 1,048,527 at ratio 2)
-        const on = rows >= 3 and rows <= 16 and (nb == 131072 or nb == 262144 or nb == 524288);
+        // (524,263 and 524,288: context caps of 1,048,527 and 1,048,576 at ratio 2)
+        const on = rows >= 3 and rows <= 16 and (nb == 131072 or nb == 262144);
         if (on) try std.testing.expect(width(nb) == nb / 2);
         try std.testing.expectEqual(on, takes(rows, nb));
     };

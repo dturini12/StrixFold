@@ -513,6 +513,10 @@ pub const Model = struct {
             std.log.err("dsv41: TF_DS_INDEX_TILE_SELECT needs a HIP build", .{});
             return error.BadSetting;
         }
+        if (m.split_keys != .off and (m.index_dec == .check or m.tile_select == .check)) {
+            std.log.err("dsv41: TF_DS_INDEX_SPLIT_KEYS does not run beside TF_DS_INDEX_DEC=check or TF_DS_INDEX_TILE_SELECT=check, which compare a rank's own rows: check those with the split by keys off", .{});
+            return error.BadSetting;
+        }
         m.round_engram = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_ROUND_ENGRAM_ROWS")) |v| std.mem.span(v) else null);
         if (m.round_engram != .off and (gpu.backend != .hip or o.world != 2 or m.split_min == 0 or !m.split_zip or !m.engram_rows)) {
             std.log.err("dsv41: TF_DS_ROUND_ENGRAM_ROWS needs a TP2 HIP build with the prompt pass's rows exchange (TF_DS_PREFILL_SPLIT > 0, TF_DS_PREFILL_SPLIT_ZIP and TF_DS_ENGRAM_ROWS not 0), whose peer projections it uses", .{});
