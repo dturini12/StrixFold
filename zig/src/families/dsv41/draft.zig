@@ -662,7 +662,12 @@ pub const Drafter = struct {
         var r: [5][2]u64 = @splat(.{ 0, 0 });
         for (lay.wo_a[0..lay.groups], 0..) |wo, i| r[i] = round.linearBytes(wo);
         r[4] = round.linearBytes(lay.wo_b);
-        try rd.prefetch(e, &r, round.prefetch_budget, false);
+        // (the peer may be on its way to this stage's gather: a failed fork ends the pair, as under a gather)
+        rd.prefetch(e, &r, round.prefetch_budget, false) catch |err| {
+            std.log.warn("draft: the prefetch fork behind stage {d}'s wq_b failed ({s}); collectives aborted", .{ j, @errorName(err) });
+            e.comm.abort(.device_fault);
+            return error.CollectiveFailed;
+        };
     }
 
     /// A stage's gather, its waiting prefetch forked between the gather's stage and collect.
@@ -1188,6 +1193,7 @@ test "TF_DS_DRAFT_PREFETCH: each stage's gather forks the next weights between i
             return 0;
         }
         var last: @import("ops.zig").Prefetch = undefined;
+        var fail = false;
         var plain: usize = 0; // launches whose argument bytes hold Prefetch.mode 0
         fn launch(_: gpu.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: gpu.abi.Stream, args: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
             last = @as(*const @import("ops.zig").Prefetch, @ptrCast(@alignCast(args.?[0].?))).*;
@@ -1204,9 +1210,13 @@ test "TF_DS_DRAFT_PREFETCH: each stage's gather forks the next weights between i
         fn end(_: *anyopaque, _: gpu.Stream) coll.Error!void {
             push('E');
         }
-        fn abort(_: *anyopaque, _: coll.Reason) void {}
+        fn abort(_: *anyopaque, _: coll.Reason) void {
+            push('A');
+        }
         fn close(_: *anyopaque) void {}
-        fn before(_: gpu.Function, _: gpu.Config, _: *const gpu.Args) gpu.Error!void {}
+        fn before(_: gpu.Function, _: gpu.Config, _: *const gpu.Args) gpu.Error!void {
+            if (fail) return error.OutOfDeviceMemory;
+        }
         fn expect(want: []const u8) !void {
             defer n = 0;
             try std.testing.expectEqualStrings(want, log[0..n]);
@@ -1337,6 +1347,11 @@ test "TF_DS_DRAFT_PREFETCH: each stage's gather forks the next weights between i
     try F.expect("BRWLRE");
     try rd.joinPrefetch(&e);
     try F.expect("W");
+    // a fork that fails behind wq_b ends the pair: the peer may already wait in the stage's gather
+    F.fail = true;
+    defer F.fail = false;
+    try std.testing.expectError(error.CollectiveFailed, dr.warmOut(&e, 0));
+    try F.expect("RWA");
 }
 
 test "TF_DS_DRAFT_PREFETCH: 0, 1, 2, unset off, anything else refused" {
