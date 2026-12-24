@@ -244,6 +244,8 @@ fn setKeyGlue(hg: []i64, R: usize, rank: usize) void {
     index_keys.parts(rank, row(hg, @backingInt(Glue.cbase2), R), row(hg, @backingInt(Glue.vis2), R), row(hg, at, R), row(hg, at + 1, R), row(hg, at + 2, R));
 }
 
+const ref_glue_bytes = 2 * max_rows * 8;
+
 /// Whether a round of `rows` rows splits its index layers before the candidate source by keys (TF_DS_INDEX_SPLIT_KEYS):
 /// one answer for both ranks, from Graphs.Key's fields. The other index layers keep the row split, which it needs.
 fn keysOn(e: *const Engine, own: ?index_rows.Plan, rows: usize, bucket: usize) bool {
@@ -485,7 +487,7 @@ pub const Round = struct {
         if (e.round_index == .check or e.split_keys == .check or e.index_dec == .check or e.tile_select == .check) {
             var n: usize = 0;
             for (w.layers) |lay| n += @intFromBool(lay.idx_wq_b != null);
-            if (e.round_index == .check or e.split_keys == .check) rd.cidx_ref = try a.take(n * 2 * R * c.index_topk * 8);
+            if (e.round_index == .check or e.split_keys == .check) rd.cidx_ref = try a.take(n * 2 * R * c.index_topk * 8 + ref_glue_bytes);
             if (e.tile_select == .check) rd.tile_ref = try a.take(n * 4 * R * c.index_topk * 8);
             if (e.index_dec == .check) rd.dec_ref = try a.take(n * 2 * R * c.index_topk * 8 + 2 * R * decPool(c));
         }
@@ -800,6 +802,11 @@ pub const Round = struct {
         var n: usize = 0;
         for (e.w.layers[0..li]) |lay| n += @intFromBool(lay.idx_wq_b != null);
         return rd.cidx_ref + (2 * n + which) * e.round_rows * e.c.index_topk * 8;
+    }
+
+    /// rowsRef's glue, after the ids: row 0 its first pool rows, 1 its visible keys.
+    fn refGlue(rd: *const Round, e: *const Engine, which: usize) u64 {
+        return rd.cidxRef(e, e.w.layers.len, 0) + which * max_rows * 8;
     }
 
     /// Engram layer li's block `which` of ekv_ref (0: the projections' gather's sum, 1: the rows exchange's).
@@ -1123,7 +1130,7 @@ fn indexIds(e: *const Engine, rd: *Round, cs: *const Caches, li: usize, src: usi
         // under TF_DS_INDEX_DEC=check the reference is Triton's: its rows are more than the rank's own, which that check covers
         var ax: tri_aux.Aux = undefined;
         const ref = if (e.index_dec == .check) tritonIndex(e, &ax) else e.*;
-        _ = try indexSelect(&ref, rd, cs, li, src, nb, rd.g(vis), rd.g(cbase), 0, R, rd.cidxRef(e, li, 0));
+        if (by_keys) try rowsRef(e, rd, cs, li, src, nb) else _ = try indexSelect(&ref, rd, cs, li, src, nb, rd.g(vis), rd.g(cbase), 0, R, rd.cidxRef(e, li, 0));
     }
     const row = @min(e.c.index_topk, nb) * 8;
     const mine = rd.cidx + own.first * row;
@@ -1131,6 +1138,23 @@ fn indexIds(e: *const Engine, rd: *Round, cs: *const Caches, li: usize, src: usi
     if (!by_keys) try e.comm.allGather(.at(.round_index, li), mine, rd.cidx, own.wire_rows * kk, .i64, e.s);
     if (check) try e.ops.copyRows(e.s, rd.cidx, row, rd.cidxRef(e, li, 1), row, row, R);
     return kk;
+}
+
+/// The reference of a layer split by keys: what the row split gives. Both ranks' rows here, each part in a call of its own
+/// row count, which picks its kernels (aux.index_dec or Triton) as that rank's call would.
+fn rowsRef(e: *const Engine, rd: *Round, cs: *const Caches, li: usize, src: usize, nb: usize) !void {
+    const row = e.c.index_topk * 8;
+    for (0..2) |rank| {
+        const p = try index_rows.Plan.init(rd.r, evenRows(e.round_rows), rank);
+        const n = p.end - p.first;
+        var at = [2]u64{ rd.g(.cbase2), rd.g(.vis2) };
+        // rank 1's from an aligned copy, as its own_glue
+        if (p.first > 0) for (&at, 0..) |*x, i| {
+            try e.ops.copyRows(e.s, x.* + p.first * 8, n * 8, rd.refGlue(e, i), n * 8, n * 8, 1);
+            x.* = rd.refGlue(e, i);
+        };
+        _ = try indexSelect(e, rd, cs, li, src, nb, at[1], at[0], p.first, n, rd.cidxRef(e, li, 0) + p.first * row);
+    }
 }
 
 /// indexIds of a layer split by keys: this rank's part of every row scored (as many keys a row whatever the rows' depths:
@@ -1268,7 +1292,7 @@ fn indexSelect(e: *const Engine, rd: *Round, cs: *const Caches, li: usize, src: 
 }
 
 /// TF_DS_ROUND_INDEX_ROWS=check (every index layer) or TF_DS_INDEX_SPLIT_KEYS=check (the layers split by keys), after a
-/// synchronized round: the split's ids against this rank's own selection of every row.
+/// synchronized round: the split's ids against this rank's own selection of every row (split by keys: rowsRef's).
 pub fn checkIndexRows(e: *const Engine, rd: *const Round) !void {
     if (rd.own == null) return;
     const kk = e.c.index_topk;
@@ -1285,12 +1309,12 @@ pub fn checkIndexRows(e: *const Engine, rd: *const Round) !void {
         try gpu.copyD2H(e.d, std.mem.sliceAsBytes(want), rd.cidxRef(e, li, 0));
         try gpu.copyD2H(e.d, std.mem.sliceAsBytes(got), rd.cidxRef(e, li, 1));
         const i = std.mem.indexOfDiff(i64, want, got) orelse continue;
-        std.log.err("dsv41: {s}=check: rank {d} layer {d} row {d} of {d} slot {d}: the split gives {d}, the full selection {d}", .{ if (by_keys) "TF_DS_INDEX_SPLIT_KEYS" else "TF_DS_ROUND_INDEX_ROWS", e.comm.rank, li, i / kk, rd.r, i % kk, got[i], want[i] });
+        std.log.err("dsv41: {s}=check: rank {d} layer {d} row {d} of {d} slot {d}: the split gives {d}, the reference {d}", .{ if (by_keys) "TF_DS_INDEX_SPLIT_KEYS" else "TF_DS_ROUND_INDEX_ROWS", e.comm.rank, li, i / kk, rd.r, i % kk, got[i], want[i] });
         e.comm.abort(.device_fault);
         return error.IndexRowsMismatch;
     }
     if (!keys_checked and layers > 0) {
-        std.log.info("dsv41: TF_DS_INDEX_SPLIT_KEYS: rank {d}: {d} layers of a {d}-row round equal the full selection", .{ e.comm.rank, layers, rd.r });
+        std.log.info("dsv41: TF_DS_INDEX_SPLIT_KEYS: rank {d}: {d} layers of a {d}-row round equal the row split's", .{ e.comm.rank, layers, rd.r });
         keys_checked = true;
     }
 }
@@ -1310,7 +1334,7 @@ pub fn checkIndexDec(e: *const Engine, rd: *const Round) !void {
     for (e.w.layers, 0..) |lay, li| {
         if (lay.idx_wq_b == null) continue;
         const nb = rd.bucket / lay.ratio;
-        if (splitsKeys(e, rd, li) or !decLayer(e, li, rows, nb)) continue; // (split by keys: checkIndexRows' to compare)
+        if (!decLayer(e, li, rows, nb)) continue;
         if (!try sameRows(e, a, li, "TF_DS_INDEX_DEC=check", "id", rd.decRef(e, li, 0), rd.decRef(e, li, 1), rows, e.c.index_topk * 8, 8)) return error.IndexDecMismatch;
         if (li != e.c.candidate_source) continue;
         const ids = nb > e.c.candidate_blocks * e.c.candidate_block;
@@ -1326,7 +1350,7 @@ pub fn checkTileSelect(e: *const Engine, rd: *const Round) !void {
     var layers: usize = 0;
     for (e.w.layers, 0..) |lay, li| {
         // (the layers after the candidate source score its pool: no tiles)
-        if (lay.idx_wq_b == null or li > e.c.candidate_source or splitsKeys(e, rd, li) or !tri_index.tileTakes(rd.bucket / lay.ratio, e.c.index_topk)) continue;
+        if (lay.idx_wq_b == null or li > e.c.candidate_source or !tri_index.tileTakes(rd.bucket / lay.ratio, e.c.index_topk)) continue;
         layers += 1;
         for ([_][]const u8{ "tile", "id" }, 0..) |what, j| {
             if (!try sameRows(e, std.heap.page_allocator, li, "TF_DS_INDEX_TILE_SELECT=check", what, rd.tileRef(e, li, 0, j), rd.tileRef(e, li, 1, j), rows, e.c.index_topk * 8, 8)) return error.TileSelectMismatch;
@@ -2616,7 +2640,7 @@ test "TF_DS_INDEX_SPLIT_KEYS: a layer scores half as wide for every row, gathers
     var w: weights.Weights = undefined;
     w.layers = &layers;
     var o: ops_mod.Ops = undefined;
-    inline for (.{ "block_max", "topk_indices", "pool_pick", "topk_i64", "copy16" }) |name| @field(o, name) = .{ .d = d, .handle = @ptrFromInt(0x100) };
+    inline for (.{ "block_max", "topk_indices", "pool_pick", "topk_i64", "copy16", "strided" }) |name| @field(o, name) = .{ .d = d, .handle = @ptrFromInt(0x100) };
     var cs: Caches = undefined;
     cs.idx_codes = @splat(0x7000_0000);
     cs.idx_scales = @splat(0x7000_0000);
@@ -2651,15 +2675,15 @@ test "TF_DS_INDEX_SPLIT_KEYS: a layer scores half as wide for every row, gathers
         rd.own = try indexSplit(&e, rows, bucket);
         for (0..layers.len) |li| {
             const nb = bucket / layers[li].ratio;
-            // off, 1, check, then 1 with INDEX_DEC=1 and with INDEX_DEC=check
+            // off, 1, check, then 1 and check with INDEX_DEC=1
             var logs: [5]tri.Log = undefined;
             var gathers: [5]F.Gather = undefined;
-            for (&logs, &gathers, [_]index_rows.Mode{ .off, .split, .check, .split, .split }, 0..) |*l, *g, mode, i| {
+            for (&logs, &gathers, [_]index_rows.Mode{ .off, .split, .check, .split, .check }, 0..) |*l, *g, mode, i| {
                 l.* = .{ .gpa = gpa, .hash_hook = F.variant };
                 F.log = l;
                 F.n = 0;
                 e.t = .{ .log = l, .aux = if (i < 3) &aux else &dec_aux };
-                e.index_dec = ([_]index_rows.Mode{ .off, .off, .off, .split, .check })[i];
+                e.index_dec = if (i < 3) .off else .split;
                 e.split_keys = mode;
                 rd.by_keys = keysOn(&e, rd.own, rows, bucket);
                 try std.testing.expectEqual(mode != .off and by, rd.by_keys);
@@ -2683,8 +2707,52 @@ test "TF_DS_INDEX_SPLIT_KEYS: a layer scores half as wide for every row, gathers
             const n = index_keys.width(nb);
             for ([_]usize{ 1, 2, 3, 4 }) |i| {
                 const all = logs[i].items.items;
-                // check: the full selection's launches (three) come first
-                try std.testing.expectEqual(@as(usize, if (i == 2) 7 else 4), all.len);
+                // check: the row split's launches come first, both ranks' (three each)
+                const check = i % 2 == 0;
+                try std.testing.expectEqual(@as(usize, if (check) 10 else 4), all.len);
+                if (check) for (0..2) |of| {
+                    // the kernels and rows that rank launches with the switch off
+                    var l: tri.Log = .{ .gpa = gpa, .hash_hook = F.variant };
+                    defer l.deinit();
+                    var its = cm;
+                    its.rank = @intCast(of);
+                    var off = e;
+                    off.comm = &its;
+                    off.t = .{ .log = &l, .aux = if (i < 3) &aux else &dec_aux };
+                    off.index_dec = if (i < 3) .off else .split;
+                    off.split_keys = .off;
+                    F.log = &l;
+                    F.n = 0;
+                    const own = rd.own;
+                    defer rd.own = own;
+                    rd.own = try indexSplit(&off, rows, bucket);
+                    rd.by_keys = false;
+                    defer rd.by_keys = true;
+                    _ = try indexIds(&off, &rd, &cs, li, li, nb);
+                    const n_of = rd.own.?.end - rd.own.?.first;
+                    const by_dec = i > 2 and n_of >= 3;
+                    const at = [2]u64{ if (of == 0) rd.g(.cbase2) else rd.refGlue(&e, 0), if (of == 0) rd.g(.vis2) else rd.refGlue(&e, 1) };
+                    try std.testing.expect(at[0] % 16 == 0 and at[1] % 16 == 0);
+                    try std.testing.expectEqualStrings(if (by_dec) "aux.index_dec" else "_index_score", l.items.items[0].name);
+                    try std.testing.expectEqual(@as(usize, 3), l.items.items.len);
+                    for (l.items.items, all[3 * of ..][0..3]) |x, y| {
+                        try std.testing.expectEqualStrings(x.name, y.name);
+                        try std.testing.expectEqualDeep(x.consts, y.consts);
+                        try std.testing.expectEqual(x.grid, y.grid);
+                    }
+                    if (by_dec) {
+                        var x = l.hipArgs(tri_aux.DecIndexArgs, 0);
+                        x.base = at[0];
+                        x.vis = at[1];
+                        x.cand = at[1]; // (this and cblk: unread without a pool, set to vis)
+                        x.cblk = at[1];
+                        try std.testing.expectEqual(x, logs[i].hipArgs(tri_aux.DecIndexArgs, 3 * of));
+                    } else {
+                        const y = all[3 * of];
+                        try std.testing.expect(F.ptrOf(y, "KB") == at[0] and F.ptrOf(y, "VIS") == at[1]);
+                        try std.testing.expectEqual(F.ptrOf(l.items.items[0], "Q"), F.ptrOf(y, "Q"));
+                    }
+                };
                 const got = all[all.len - 4 ..];
                 try std.testing.expectEqualStrings(if (i > 2) "aux.index_dec" else "_index_score", got[0].name);
                 try std.testing.expectEqualStrings("aux.topk_keys_tiles", got[2].name);
