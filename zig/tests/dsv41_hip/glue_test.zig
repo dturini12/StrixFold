@@ -7,6 +7,7 @@
 //! - the row movers byte for byte, including every byte they must leave alone and the gather's invalid flag;
 //! - argmax_rows against sampling.argmax, the host rule it implements (ties, NaN, ±inf, ±0, row lengths);
 //! - the profile clock: count, cap, reset, order, and its nanoseconds bracketed by the host's clock;
+//! - the decode index's tile selection by the top-k (TF_DS_INDEX_TILE_SELECT) against _topk_sel's and the host's;
 //! - hipBLAS's fp32 GEMMs in the family's four call shapes against an FP64 reference: every element within
 //!   γ_k·Σ|x·w| (u = 2^-24), and a second run bit-identical.
 //! With --cross LABEL=DIR (repeatable): another implementation's code objects (CUDA kernel names), each glue operation
@@ -1143,6 +1144,176 @@ fn draftConf(r: *Receipt, e: *const Env) !void {
     }
 }
 
+// ---- the decode index's tile selection (TF_DS_INDEX_TILE_SELECT)
+
+const pad_key = std.math.minInt(i64);
+
+/// _index_score's key of `score` at column c.
+fn indexKey(score: f32, c: usize) i64 {
+    const bits: i32 = if (score == 0) 0 else @bitCast(score);
+    const ordered: i64 = if (bits < 0) bits ^ 0x7fffffff else bits;
+    return ordered << 32 | @as(i64, 0xffffffff - @as(i64, @intCast(c)));
+}
+
+/// Row `kind`'s visible keys of n: whole and partial tiles, a tile more or fewer than the 512 picked, almost none, none.
+fn tileVis(kind: usize, n: usize) usize {
+    return switch (kind) {
+        0, 5, 6, 7, 8 => n,
+        1 => n - 37,
+        2 => 512 * 64 + 5,
+        3 => 511 * 64 + 1,
+        4 => 100 * 64,
+        9 => 1,
+        10 => 0,
+        11 => 3000,
+        12 => n / 2 + 1,
+        13 => 511 * 64,
+        14 => n - 64,
+        else => n / 2 + 33,
+    };
+}
+
+/// Row `kind`'s score at column c: every key tied, eight values, 600 tiles sharing the best, sorted either way, else random.
+fn tileScore(kind: usize, n: usize, c: usize) f32 {
+    const h = mix(kind * 0x10001 + c * 16);
+    return switch (kind) {
+        5, 15 => 1.5,
+        6, 4 => @floatFromInt(h % 8),
+        7 => if (c % 64 == 9 and c / 64 % (n / 64 / 600) == 0) 9.0 else @as(f32, @floatFromInt(h % 4096)) / 1024.0,
+        8 => @as(f32, @floatFromInt(c)) / 65536.0,
+        14 => -@as(f32, @floatFromInt(c)) / 65536.0,
+        else => @as(f32, @floatFromInt(h % 2_000_003)) / 250_000.0 - 1.0,
+    };
+}
+
+fn indexTiles(r: *Receipt, e: *const Env) !void {
+    const tri_index = dsv41.tri_index;
+    const tri_aux = dsv41.tri_aux;
+    const k = 512;
+    const kinds = 16;
+    const Top = struct {
+        fn run(ctx: ?*anyopaque, _: dsv41.tri.Tri, keys: u64, ks: usize, rows: usize, n: usize, kk: usize, top: u64) anyerror!void {
+            const x: *const Env = @ptrCast(@alignCast(ctx.?));
+            try x.o.topkI64(x.s, keys, ks, rows, n, kk, top);
+        }
+    };
+    var set = try gpu.aot.Set.fromKit(e.gpa, e.kit);
+    defer set.deinit();
+    const fused = try hip_load.aux(e.kit, .{});
+    try r.expect(fused.topk_i64_tiles != null, "the kit has no aux.topk_i64_tiles", .{});
+    var plain = fused;
+    plain.topk_i64_tiles = null; // _gather_tiles, then the top-k of its 32,768 keys
+    var small: [5]gpu.DeviceBuffer = undefined; // tpos, ktop, ids, vis, every
+    for (&small) |*b| b.* = try gpu.DeviceBuffer.alloc(e.d, kinds * k * 8);
+    defer for (&small) |*b| b.free();
+    var cand = try gpu.DeviceBuffer.alloc(e.d, kinds * k * 64 * 8);
+    defer cand.free();
+    const every: [kinds]i64 = @splat(tri_index.every_vis);
+    try small[4].upload(0, std.mem.sliceAsBytes(&every));
+    var cases: usize = 0;
+    var saved: f64 = 0;
+    // 2,048 and 4,096 tiles change; 8,192 take the top-k either way (the timing's control)
+    for ([_]usize{ 2048, 4096, 8192 }) |nt| {
+        const n = nt * 64;
+        const keys = try e.gpa.alloc(i64, kinds * n);
+        defer e.gpa.free(keys);
+        const tmax = try e.gpa.alloc(i64, kinds * nt);
+        defer e.gpa.free(tmax);
+        const want = try e.gpa.alloc([2][k]i64, kinds); // the host's tiles and ids
+        defer e.gpa.free(want);
+        var vis: [kinds]i64 = undefined;
+        const sorted = try e.gpa.alloc(i64, nt);
+        defer e.gpa.free(sorted);
+        const picked = try e.gpa.alloc(i64, k * 64);
+        defer e.gpa.free(picked);
+        for (0..kinds) |q| {
+            const v = tileVis(q, n);
+            vis[q] = @intCast(v);
+            const row = keys[q * n ..][0..n];
+            for (0..nt) |b| {
+                var m: i64 = pad_key;
+                for (b * 64..b * 64 + 64) |c| {
+                    // a dead tile's keys are not written (DEAD_PAD): large stale ones here
+                    row[c] = if (b * 64 >= v) std.math.maxInt(i64) - @as(i64, @intCast(c)) else indexKey(if (c < v) tileScore(q, n, c) else -std.math.inf(f32), c);
+                    if (b * 64 < v) m = @max(m, row[c]);
+                }
+                tmax[q * nt + b] = m;
+            }
+            @memcpy(sorted, tmax[q * nt ..][0..nt]);
+            std.mem.sort(i64, sorted, {}, std.sort.desc(i64));
+            for (&want[q][0], sorted[0..k]) |*w, key| w.* = 0xffffffff - (key & 0xffffffff);
+            std.mem.sort(i64, &want[q][0], {}, std.sort.asc(i64));
+            for (want[q][0], 0..) |pos, j| for (0..64) |c| {
+                const at = @as(usize, @intCast(pos)) / 64 * 64 + c;
+                picked[j * 64 + c] = if (at < n) row[at] else pad_key;
+            };
+            std.mem.sort(i64, picked, {}, std.sort.desc(i64));
+            for (&want[q][1], picked[0..k]) |*w, key| w.* = 0xffffffff - (key & 0xffffffff);
+            std.mem.sort(i64, &want[q][1], {}, std.sort.asc(i64));
+            for (&want[q][1]) |*w| if (w.* >= vis[q]) {
+                w.* = -1;
+            };
+        }
+        var dk = try upload(e, keys);
+        defer dk.free();
+        var dt = try upload(e, tmax);
+        defer dt.free();
+        for ([_]*const tri_aux.Aux{ &fused, &plain }) |ax| for (1..kinds + 1) |rows| for ([_]usize{ 0, kinds - rows }) |first| {
+            // every count of a rank's rows, from the first kind on and up to the last
+            try small[3].upload(0, std.mem.sliceAsBytes(vis[first..][0..rows]));
+            for ([_]bool{ false, true }) |tiles| {
+                for (small[0..3]) |b| try b.fill8(0x55, null);
+                const t: dsv41.tri.Tri = .{ .set = &set, .stream = e.s, .aux = ax };
+                const top: tri_index.TopK = .{ .top = small[1].ptr, .ctx = @ptrCast(@constCast(e)), .run = Top.run, .tiles = tiles };
+                try tri_index.topkSelectPruned(t, dk.ptr + first * n * 8, n, dt.ptr + first * nt * 8, k, small[3].ptr, small[2].ptr, .{ .tpos = small[0].ptr, .cand = cand.ptr, .every = small[4].ptr }, top, rows, n);
+                for ([_]usize{ 0, 2 }, 0..) |b, what| {
+                    var got: [kinds][k]i64 = undefined;
+                    try download(e, small[b], 0, got[0..rows]);
+                    for (got[0..rows], 0..) |*g, q| if (std.mem.indexOfDiff(i64, &want[first + q][what], g)) |j| {
+                        try r.expect(false, "{d} tiles, {d} rows, kind {d}, {s}, consumer {s}: {s} {d} is {d}, host {d}", .{ nt, rows, first + q, if (tiles) "top-k" else "_topk_sel", if (ax == &fused) "aux" else "Triton", if (what == 0) "tile" else "id", j, g[j], want[first + q][what][j] });
+                    };
+                }
+                cases += rows;
+            }
+        };
+        // a decode round's own form: the selection captured 32 times, replayed; both forms in ABBA order, medians of 6
+        for ([_]usize{ 1, 3, 6, 8 }) |rows| {
+            try small[3].upload(0, std.mem.sliceAsBytes(vis[0..rows]));
+            var ex: [2]gpu.graph.Exec = undefined;
+            for (&ex, [_]bool{ false, true }) |*x, tiles| {
+                const t: dsv41.tri.Tri = .{ .set = &set, .stream = e.s, .aux = &fused };
+                const top: tri_index.TopK = .{ .top = small[1].ptr, .ctx = @ptrCast(@constCast(e)), .run = Top.run, .tiles = tiles };
+                try gpu.graph.beginCapture(e.s, .thread_local);
+                for (0..32) |_| try tri_index.topkSelectPruned(t, dk.ptr, n, dt.ptr, k, small[3].ptr, small[2].ptr, .{ .tpos = small[0].ptr, .cand = cand.ptr, .every = small[4].ptr }, top, rows, n);
+                var g = try gpu.graph.endCapture(e.s);
+                defer g.deinit();
+                x.* = try g.instantiate();
+            }
+            defer for (&ex) |*x| x.deinit();
+            var us: [2][6]f64 = undefined;
+            for (0..7) |pass| for (0..2) |j| {
+                const i = if (pass % 2 == 0) j else 1 - j;
+                try e.s.synchronize();
+                const t0 = nowNs();
+                for (0..2) |_| try ex[i].launchOn(e.s);
+                try e.s.synchronize();
+                if (pass > 0) us[i][pass - 1] = @as(f64, @floatFromInt(nowNs() - t0)) / 64.0 / 1000.0; // (the first warms up)
+            };
+            var med: [2]f64 = undefined;
+            for (&us, &med) |*u, *m| {
+                std.mem.sort(f64, u, {}, std.sort.asc(f64));
+                m.* = (u[2] + u[3]) / 2;
+            }
+            // (a line of its own: the detail buffer is short)
+            std.debug.print("index_tiles time: tiles {d} rows {d} _topk_sel_us {d:.1} topk_us {d:.1} saved_us {d:.1}\n", .{ nt, rows, med[0], med[1], med[0] - med[1] });
+            if (nt == 4096 and rows == 3) saved = med[0] - med[1]; // (a rank's rows of a five- or six-row round)
+        }
+    }
+    r.note("{d} rows of tiles and ids equal the host's from both forms (ties, padding, partial tiles, 1 to 16 rows, both consumers); {d:.1} us saved at 4,096 tiles, 3 rows", .{ cases, saved });
+    // for the window's gate, reached only with every byte right; the time decides the switch, not this check
+    std.debug.print("GATE i bytes=ok saved4096={d:.1}\n", .{saved});
+}
+
 // ---- the profile clock
 
 fn clock(r: *Receipt, e: *const Env) !void {
@@ -1601,6 +1772,7 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("head_sample", headSample, &env);
     try r.run("markov_race", markovRace, &env);
     try r.run("draft_conf", draftConf, &env);
+    try r.run("index_tiles", indexTiles, &env);
     try r.run("clock", clock, &env);
     try r.run("hipblas_fp64", hipblas, &env);
     try r.run("exl3_bindings", exl3Bindings, &env);

@@ -783,6 +783,17 @@ test "every launcher packs exactly the parameter list its kernel is bound with" 
     try expectPacked(exl3_experts.decode(&xk, s, ex, dsc_fused, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 4, 10.0), .{
         .{ xk.decode_prep, p.DecodePrep }, .{ xk.cp_fused[rg].?, p.GroupedCpFused },
     });
+    // TF_DS_EXPERTS_SPLIT_ROWS: the same call from its least rows on is the three launches again, one row fewer the pair
+    var ex3 = ex;
+    ex3.k2_gu = .{ 6, 8 };
+    ex3.k2_d = .{ 6, 10 };
+    dsc_fused.split_rows = 4;
+    try expectPacked(exl3_experts.decode(&xk, s, ex3, dsc_fused, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 4, 10.0), .{
+        .{ xk.decode_prep, p.DecodePrep }, .{ xk.cp[rg][0].?, p.GroupedCp }, .{ xk.cp[rg][1].?, p.GroupedCp }, // (range 1 too)
+    });
+    try expectPacked(exl3_experts.decode(&xk, s, ex3, dsc_fused, 0x1000, 5120, 0x2000, 0x3000, 0x4000, 3, 10.0), .{
+        .{ xk.decode_prep, p.DecodePrep }, .{ xk.cp_fused[rg].?, p.GroupedCpFused },
+    });
 }
 
 test "coverage names each missing specialization the weights reach, once" {

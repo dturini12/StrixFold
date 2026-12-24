@@ -437,6 +437,7 @@ pub const Drafter = struct {
         dr.gm = try a.take(e.world * R * d * 4);
         // Model._moe_scratch(("moe", top-k + 1, the stages' experts, decode)): one decode scratch of their own
         dr.xsd = try prompt.decodeScratch(e, a, b0.experts, dr.slots_moe);
+        dr.xsd.split_rows = e.experts_split.drafter;
         {
             const ex = b0.experts;
             const sz = exl3_experts.Scratch.sizes(R, dr.slots_moe, ex.dims, ex.width, ex.count);
@@ -1155,7 +1156,9 @@ test "TF_DS_DRAFT_PREFETCH: each stage's gather forks the next weights between i
             push('W');
             return 0;
         }
-        fn launch(_: gpu.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: gpu.abi.Stream, _: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
+        var plain: usize = 0; // launches whose argument bytes hold Prefetch.mode 0
+        fn launch(_: gpu.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: gpu.abi.Stream, args: gpu.abi.Params, _: gpu.abi.Params) callconv(.c) gpu.abi.Result {
+            plain += @intFromBool(@as(*const @import("ops.zig").Prefetch, @ptrCast(@alignCast(args.?[0].?))).mode == 0);
             push('L');
             return 0;
         }
@@ -1273,6 +1276,7 @@ test "TF_DS_DRAFT_PREFETCH: each stage's gather forks the next weights between i
     // (the last stage's folded gather begins and ends apart)
     _ = try rd.gatherBeginPf(&e, 0x5000, 0x6000, 96, .at(.draft_moe, 1));
     try F.expect("BRWLR");
+    try std.testing.expectEqual(@as(usize, 4), F.plain); // every fork above
     try rd.joinPrefetch(&e);
     try F.expect("W");
     try std.testing.expect(!rd.pf_out and rd.pf_pending == null);
