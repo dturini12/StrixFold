@@ -119,7 +119,8 @@ serve_load() {
   # the switch acts only on drafted TP2 shared rounds that can hold that many streams; elsewhere it is off
   if [ "$DRAFTS" != 1 ] || [ "$WORLD" != 2 ] || [ "$DRAFT_BYPASS_AT" -gt "$STREAMS" ]; then DRAFT_BYPASS_AT=0; fi
   for v in REPLAY_FLOOR HC_SIDE HC_INLINE ENGRAM_AIO SEED_RANDOM L2_PREFETCH LOOP_GUARD SCHEMA_PROMPT LOG_TIME HIPBLASLT ATTN_SIDE REPLY_STATES FILL_ROUNDS_AUTO MARKOV_RACE_PARTS KEEP_DRAFTS RATE_BLEND DRAFT_CLOCK DRAFT_PREFETCH DRAFT_MARGIN DONE_TIMES; do case ${!v} in 0|1) ;; *) die "$v must be 0 or 1, not ${!v}";; esac; done
-  [[ $COPY_MATCH =~ ^([4-9]|[1-5][0-9]|6[0-4]|off)$ ]] || die "COPY_MATCH must be a whole number of tokens from 4 to 64, or off, not $COPY_MATCH"
+  local one='([4-9]|[1-5][0-9]|6[0-4]|off)'
+  [[ $COPY_MATCH =~ ^$one(,$one){0,15}$ ]] || die "COPY_MATCH must be a whole number of tokens from 4 to 64, or off (or a comma list of 2 to 16 of these, for a speed test), not $COPY_MATCH"
   [ "$DRAFT_PREFETCH" = 0 ] || [ "$L2_PREFETCH" = 1 ] || die "DRAFT_PREFETCH=1 needs L2_PREFETCH=1: it forks onto the rounds' prefetch stream"
   # the inline mixes leave no side work for HC_SIDE's stream (the engine refuses the pair too: Round.useSide)
   [ "$HC_INLINE" = 0 ] || [ "$HC_SIDE" = 0 ] || die "HC_INLINE=1 leaves the mixes no side work: HC_SIDE must be 0"

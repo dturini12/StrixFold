@@ -198,9 +198,10 @@ const Host = struct {
         if (!h.cfg.setDraftRules(keep, blend)) std.log.warn("lanes: TF_LANES_KEEP_DRAFTS and TF_LANES_RATE_BLEND need shared rounds with batched drafts and their chances: off", .{});
         if (h.cfg.keep_drafts) std.log.info("lanes: TF_LANES_KEEP_DRAFTS=1: a shared round's streams keep every draft their batch computes", .{});
         if (h.cfg.rate_blend) std.log.info("lanes: TF_LANES_RATE_BLEND=1: draft rows priced half by the long-run tokens a ms{s}", .{if (h.cfg.frozen_timing) ", which frozen timing never learns (no effect)" else if (h.cfg.draft_bypass_at != 0) ", which the draft bypass keeps from learning (no effect)" else ""});
-        // TF_LANES_COPY_MATCH=N|off: the matching tokens a copy window needs (8), never what a round commits
+        // TF_LANES_COPY_MATCH=N|off: the matching tokens a copy window needs (8), never what a round commits; a comma
+        // list: each request the next value, for a speed test inside one start (the reply's telemetry names it)
         if (getenv("TF_LANES_COPY_MATCH")) |v| {
-            h.cfg.enter_match = try lanes.config.copyMatchSetting(v);
+            try h.cfg.setCopyMatch(v);
             std.log.info("lanes: TF_LANES_COPY_MATCH={s}: the matching tokens a copy window needs", .{v});
         }
         h.clock = .{ .io = io };
