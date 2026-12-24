@@ -2524,7 +2524,7 @@ test "TF_DS_INDEX_SPLIT_KEYS: one answer for both ranks from the rows and bucket
         e.round_index = rows_mode;
         e.split_keys = mode;
         for ([_]usize{ 1024, 65536, 131072, 262144, 300000, 524288, 1048527, 1048576 }) |bucket| {
-            const on = rows_mode != .off and mode != .off and rows >= 3 and rows <= 16 and bucket >= 262144 and std.math.isPowerOfTwo(bucket);
+            const on = rows_mode != .off and mode != .off and rows >= 3 and rows <= 16 and (bucket == 262144 or bucket == 524288);
             for (0..2) |rank| {
                 cm.rank = @intCast(rank);
                 try std.testing.expectEqual(on, keysOn(&e, try indexSplit(&e, rows, bucket), rows, bucket));
@@ -2632,9 +2632,9 @@ test "TF_DS_INDEX_SPLIT_KEYS: a layer scores half as wide for every row, gathers
         next += 1 << 30;
     }
     rd.pbufs = .{ .tpos = next, .cand = next + (1 << 30), .every = next + (2 << 30) };
-    // (1,048,527 is production's context cap: no power of two, by rows)
+    // (the last two are context caps: past 262,144 keys a row, by rows)
     for ([_]usize{ 262144, 524288, 1048527, 1048576 }) |bucket| for (2..default_rows + 1) |rows| for (0..2) |rank| {
-        const by = rows >= 3 and bucket != 1048527;
+        const by = rows >= 3 and bucket <= 524288;
         const cm: coll.Coll = .{ .ptr = &fk, .vtable = &vt, .rank = @intCast(rank), .world = 2, .capturable = true };
         var e: Engine = undefined;
         e.s = .{ .d = d, .handle = null };
