@@ -489,6 +489,7 @@ pub const Model = struct {
         const race_parts = try tri_markov.racePartsSetting(if (std.c.getenv("TF_DS_MARKOV_RACE_PARTS")) |v| std.mem.span(v) else null);
         m.draft_margin = try draft.switchSetting(if (std.c.getenv("TF_DS_DRAFT_MARGIN")) |v| std.mem.span(v) else null);
         m.draft_head = try draft.HeadRows.parse(if (std.c.getenv("TF_DS_DRAFT_HEAD_ROWS")) |v| std.mem.span(v) else null);
+        const draft_conf = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_DRAFT_CONF")) |v| std.mem.span(v) else null);
         const draft_clock = try draft.switchSetting(if (std.c.getenv("TF_DS_DRAFT_CLOCK")) |v| std.mem.span(v) else null);
         const draft_prefetch = try draft.switchSetting(if (std.c.getenv("TF_DS_DRAFT_PREFETCH")) |v| std.mem.span(v) else null);
         m.image_rows = o.image_rows;
@@ -747,6 +748,7 @@ pub const Model = struct {
             if (race_parts) m.dr.?.useRaceParts(&m.eng);
             if (m.draft_margin) try m.dr.?.useMargin(&m.eng, &m.arena);
             try m.dr.?.useHeadRows(m.draft_head, m.streams);
+            if (draft_conf != .off) try m.dr.?.useConfKernel(&m.eng, &m.arena, draft_conf);
             if (draft_prefetch) m.dr.?.usePrefetch(&m.eng, &m.rd) catch |err| {
                 std.log.err("dsv41: TF_DS_DRAFT_PREFETCH=1 needs TF_DS_L2_PREFETCH=1 (rank 1: --prefetch 1) on TP2", .{});
                 return err;

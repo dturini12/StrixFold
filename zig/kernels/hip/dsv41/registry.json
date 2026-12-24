@@ -289,6 +289,14 @@
    ]
   },
   {
+   "source": "aux_conf.hip",
+   "owner": "the drafter's confidence product",
+   "kit": "dsv41",
+   "kernels": [
+    {"id": "aux.draft_conf", "symbol": "tf_ds_aux_draft_conf", "block": [32, 1, 1], "numerics": "sgemm_chain_fp32"}
+   ]
+  },
+  {
    "source": "dense.hip",
    "owner": "p-par",
    "kit": "dsv41",

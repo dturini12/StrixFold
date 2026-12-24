@@ -28,6 +28,7 @@ const exl3_experts = @import("exl3_experts.zig");
 const markov_tokens = @import("markov_tokens.zig");
 const draft2d = @import("draft2d.zig");
 const round = @import("round.zig");
+const index_rows = @import("prefill_index_rows.zig");
 pub const scheduler_costs = @import("scheduler_costs.zig");
 
 const Engine = prompt.Engine;
@@ -146,6 +147,12 @@ fn headRowDiff(whole: []const u8, trimmed: []const u8, bytes: usize, N: usize, n
         if (!std.mem.eql(u8, w, t)) return .{ i, j };
     };
     return null;
+}
+
+/// aux.draft_conf over its rows, a lane each.
+pub fn confRows(t: tri.Tri, f: gpu.Function, a: tri_aux.DraftConfArgs) !void {
+    const n: usize = @intCast(a.n_rows);
+    return t.runHipBlock("aux.draft_conf", f, .{ tri.cdiv(n, tri_aux.draft_conf_block), 1, 1 }, tri_aux.draft_conf_block, a);
 }
 
 /// TF_DS_DRAFT_CLOCK, TF_DS_DRAFT_PREFETCH, TF_DS_DRAFT_MARGIN: unset or "0" off, "1" on, anything else refused.
@@ -330,6 +337,9 @@ pub const Drafter = struct {
     conf_in: u64, // fp32 [max_rows, D + rank]
     confw: u64, // fp32 [D + rank]: the head's weight widened (conf.float())
     conf: u64, // fp32 [max_rows]
+    conf_kernel: ?gpu.Function = null, // TF_DS_DRAFT_CONF: aux.draft_conf in place of hipBLAS and the copies before it
+    conf_lib: ?u64 = null, // its check: hipBLAS's confidences, fp32 [max_rows] laid out as conf
+    conf_checked: u64 = 0, // check: the passes compared so far
     // absorbs: the taps rows (one item's or the items' cat), main_proj's rows, main_x, each stage's wkv rows, the
     // keys' normed rows (kv_norm_rope's out, not read), positions and ring rows
     at: u64,
@@ -382,6 +392,9 @@ pub const Drafter = struct {
         dr.pf = null;
         dr.head_mode = .off;
         dr.head_checked = 0;
+        dr.conf_kernel = null;
+        dr.conf_lib = null;
+        dr.conf_checked = 0;
         dr.head_rows = 0;
         dr.rows = try a.take(6 * R * 8);
         dr.bidx = try a.take(R * pick_pad * 8);
@@ -638,6 +651,23 @@ pub const Drafter = struct {
         if (mode != .off) std.log.info("dsv41: TF_DS_DRAFT_HEAD_ROWS={s}: the drafter's head runs on the rows its Markov steps read", .{if (mode == .check) "check" else "1"});
     }
 
+    /// TF_DS_DRAFT_CONF, before any pass is captured. Without the kernel (a CUDA build, an older kit) or at other widths
+    /// than it is built for, 1 keeps the library's product and check is refused.
+    pub fn useConfKernel(dr: *Drafter, e: *const Engine, a: *prompt.Arena, mode: index_rows.Mode) !void {
+        if (mode == .off) return;
+        const f = if (e.t.aux) |x| x.draft_conf else null;
+        if (f == null or e.c.hidden != tri_aux.conf_d or e.c.markov_rank != tri_aux.conf_rank) {
+            if (mode == .check) {
+                std.log.err("dsv41: TF_DS_DRAFT_CONF=check: no aux.draft_conf in the kit for this drafter", .{});
+                return error.BadSetting;
+            }
+            return std.log.warn("dsv41: TF_DS_DRAFT_CONF=1: no aux.draft_conf in the kit for this drafter, keeping hipBLAS", .{});
+        }
+        if (mode == .check) dr.conf_lib = try a.take(max_rows * 4);
+        dr.conf_kernel = f;
+        std.log.info("dsv41: TF_DS_DRAFT_CONF={s}: the drafter's confidences from aux.draft_conf", .{if (mode == .check) "check" else "1"});
+    }
+
     /// TF_DS_DRAFT_CLOCK=1, before any pass is captured: a kit without the clock kernel runs without the lines.
     pub fn useClock(dr: *Drafter, e: *const Engine, a: *prompt.Arena) !void {
         if (e.ops.gpu_clock == null) return std.log.warn("dsv41: TF_DS_DRAFT_CLOCK=1: the kit has no clock kernel, no drafter pass times", .{});
@@ -709,6 +739,7 @@ pub const Drafter = struct {
         dr.steps = steps;
         dr.head_rows = N * block;
         if (dr.head_mode == .check and block < n) try dr.checkHead(e, N, block, ts);
+        if (dr.conf_lib != null) try dr.checkConf(e, N * steps, dr.head_mode == .check and block < n);
         if (dr.clock) |*k| {
             var h: [Clock.words]u64 = undefined;
             try gpu.copyD2H(e.d, std.mem.sliceAsBytes(&h), k.buf);
@@ -830,8 +861,19 @@ pub const Drafter = struct {
     }
 
     /// The confidence head into conf fp32 [N * steps]: [xc (fp32), the embedding rows the steps read (fp32)] @ conf^T, a
-    /// stream's first steps rows of its `block` in xc, the tokens of `out` [N, steps + 1].
-    fn confidences(dr: *Drafter, e: *const Engine, ch: *const Chunk, xc: u64, block: usize, out: u64, conf: u64, N: usize, steps: usize) !void {
+    /// stream's first steps rows of its `block` in xc, the tokens of `out` [N, steps + 1]. (pub: the GPU test runs it.)
+    pub fn confidences(dr: *Drafter, e: *const Engine, ch: *const Chunk, xc: u64, block: usize, out: u64, conf: u64, N: usize, steps: usize) !void {
+        const f = dr.conf_kernel orelse return dr.confLibrary(e, ch, xc, block, out, conf, N, steps);
+        if (dr.conf_lib) |lib| try dr.confLibrary(e, ch, xc, block, out, lib + (conf - dr.conf), N, steps);
+        try gpu.fill8Async(e.d, e.s.handle, ch.invalid, 0, 4);
+        try confRows(e.t, f, .{
+            .xc = xc, .emb = dr.ds.markov_embed, .tok = out, .w = dr.confw, .out = conf, .invalid = ch.invalid,
+            .n_rows = @intCast(N * steps), .steps = @intCast(steps), .block = @intCast(block), .vocab = @intCast(e.c.vocab),
+        });
+    }
+
+    /// The same by hipBLAS on fp32 copies of the rows (TF_DS_DRAFT_CONF off).
+    fn confLibrary(dr: *Drafter, e: *const Engine, ch: *const Chunk, xc: u64, block: usize, out: u64, conf: u64, N: usize, steps: usize) !void {
         const c = e.c;
         const d = c.hidden;
         const ts = steps + 1;
@@ -846,6 +888,32 @@ pub const Drafter = struct {
         try e.ops.copyRows(e.s, dr.xcf, d * 4, dr.conf_in, w * 4, d * 4, N * steps);
         try e.ops.copyRows(e.s, dr.ef, rank * 4, dr.conf_in + d * 4, w * 4, rank * 4, N * steps);
         try e.blas.xv(dr.conf_in, dr.confw, conf, N * steps, w);
+    }
+
+    /// TF_DS_DRAFT_CONF=check, after a synchronized pass: the kernel's confidences are hipBLAS's bytes, `whole`: the whole
+    /// head's too. A difference, or a comparison that cannot run, ends the pair: either rank can meet it.
+    fn checkConf(dr: *Drafter, e: *const Engine, rows: usize, whole: bool) !void {
+        dr.compareConf(e, rows, whole) catch |err| {
+            std.log.err("dsv41: TF_DS_DRAFT_CONF=check: {d} rows: {s}", .{ rows, @errorName(err) });
+            e.comm.abort(.device_fault);
+            return error.CollectiveFailed;
+        };
+        dr.conf_checked += 1;
+        if (dr.conf_checked == 1 or dr.conf_checked % 256 == 0) std.log.info("dsv41: TF_DS_DRAFT_CONF=check: {d} passes equal hipBLAS's (last: {d} rows)", .{ dr.conf_checked, rows });
+    }
+
+    fn compareConf(dr: *const Drafter, e: *const Engine, rows: usize, whole: bool) !void {
+        const at = [_]u64{ dr.conf, dr.wholeConf() };
+        for (at[0..if (whole) 2 else 1]) |conf| {
+            var a: [max_rows]u32 = undefined;
+            var b: [max_rows]u32 = undefined;
+            try gpu.copyD2H(e.d, std.mem.sliceAsBytes(a[0..rows]), conf);
+            try gpu.copyD2H(e.d, std.mem.sliceAsBytes(b[0..rows]), dr.conf_lib.? + (conf - dr.conf));
+            for (a[0..rows], b[0..rows], 0..) |x, y, r| if (x != y) {
+                std.log.err("dsv41: TF_DS_DRAFT_CONF=check: row {d}: {x:0>8}, hipBLAS {x:0>8}", .{ r, x, y });
+                return error.ConfidencesDiffer;
+            };
+        }
     }
 
     /// check: where the whole head's confidences go, the later half of `conf`.

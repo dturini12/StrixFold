@@ -536,6 +536,26 @@ TF_DS_ASSERT(offsetof(tf_ds_aux_markov_margin_args, o_stride) == 16, "o_stride")
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_margin_args, n_rows) == 24, "n_rows");
 TF_DS_ASSERT(offsetof(tf_ds_aux_markov_margin_args, world) == 28, "world");
 
+// aux.draft_conf (aux_conf.hip): tri_aux.DraftConfArgs; grid (ceil(n_rows / 32), 1, 1), block 32; the kernel is built for
+// rows of D + RANK values
+#define TF_DS_AUX_DRAFT_CONF_D 5120
+#define TF_DS_AUX_DRAFT_CONF_RANK 256
+typedef struct {
+    uint64_t xc, emb, tok, w, out, invalid;
+    int32_t n_rows, steps, block, vocab;
+} tf_ds_aux_draft_conf_args;
+TF_DS_ASSERT(sizeof(tf_ds_aux_draft_conf_args) == 64, "tf_ds_aux_draft_conf_args size");
+TF_DS_ASSERT(offsetof(tf_ds_aux_draft_conf_args, xc) == 0, "xc");
+TF_DS_ASSERT(offsetof(tf_ds_aux_draft_conf_args, emb) == 8, "emb");
+TF_DS_ASSERT(offsetof(tf_ds_aux_draft_conf_args, tok) == 16, "tok");
+TF_DS_ASSERT(offsetof(tf_ds_aux_draft_conf_args, w) == 24, "w");
+TF_DS_ASSERT(offsetof(tf_ds_aux_draft_conf_args, out) == 32, "out");
+TF_DS_ASSERT(offsetof(tf_ds_aux_draft_conf_args, invalid) == 40, "invalid");
+TF_DS_ASSERT(offsetof(tf_ds_aux_draft_conf_args, n_rows) == 48, "n_rows");
+TF_DS_ASSERT(offsetof(tf_ds_aux_draft_conf_args, steps) == 52, "steps");
+TF_DS_ASSERT(offsetof(tf_ds_aux_draft_conf_args, block) == 56, "block");
+TF_DS_ASSERT(offsetof(tf_ds_aux_draft_conf_args, vocab) == 60, "vocab");
+
 /* exl3.rot_in_batch and exl3.gemm_batch (exl3.hip, exl3_prefill.zig): up to 4 prompt-chunk dense linears per launch. */
 #define TF_DS_EXL3_PBATCH_MAX 4
 
