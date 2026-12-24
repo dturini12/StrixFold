@@ -270,6 +270,7 @@ pub const Model = struct {
     head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: greedy decode rounds' head exchange (HIP TP2; round.HeadMode)
     draft_head: draft.HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS: the drafter's head on the rows its steps read
     draft_margin: bool = false, // TF_DS_DRAFT_MARGIN as this rank runs it (draft.marginMode; the handshake compares it)
+    dense_kernel: exl3_linear.Kernels.Form = .off, // TF_DS_DENSE_KERNEL: the dense kernels' form (HIP; rank-local, the same bits)
     dense_fuse: index_rows.Mode = .off, // TF_DS_DENSE_FUSE: wo_a and wo_b of a decode window in one launch (HIP; rank-local, the same bits)
     experts_split: exl3_experts.SplitRows = .{}, // TF_DS_EXPERTS_SPLIT_ROWS: expert launches by row count (HIP; rank-local, the same bits)
     round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: decode rounds' index selection split by rows (HIP TP2)
@@ -477,6 +478,14 @@ pub const Model = struct {
             std.log.err("dsv41: TF_DS_EXPERTS_SPLIT_ROWS needs a TP2 HIP build", .{});
             return error.BadSetting;
         }
+        m.dense_kernel = exl3_linear.Kernels.Form.parse(if (std.c.getenv("TF_DS_DENSE_KERNEL")) |v| std.mem.span(v) else null) catch |e| {
+            std.log.err("dsv41: TF_DS_DENSE_KERNEL must be 0, r or rp", .{});
+            return e;
+        };
+        if (m.dense_kernel != .off and gpu.backend != .hip) {
+            std.log.err("dsv41: TF_DS_DENSE_KERNEL needs a HIP build", .{});
+            return error.BadSetting;
+        }
         m.round_index = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_ROUND_INDEX_ROWS")) |v| std.mem.span(v) else null);
         if (m.round_index != .off and (gpu.backend != .hip or o.world != 2)) {
             std.log.err("dsv41: TF_DS_ROUND_INDEX_ROWS needs a TP2 HIP build", .{});
@@ -630,7 +639,11 @@ pub const Model = struct {
             m.ops = try hip_load.ops(m.kit, caps.wall_clock_hz);
             m.ex = try hip_load.exact(m.kit);
             m.pf = try hip_load.exl3Prefill(m.kit);
-            m.lg = try hip_load.exl3Linear(m.kit);
+            m.lg = hip_load.exl3Linear(m.kit, m.dense_kernel) catch |e| {
+                if (e == error.NoDenseForm) std.log.err("dsv41: TF_DS_DENSE_KERNEL={s}: the kit lacks an exl3.glinear_{s} or exl3.glinear_pair_{s}", .{ @tagName(m.dense_kernel), @tagName(m.dense_kernel), @tagName(m.dense_kernel) });
+                return e;
+            };
+            if (m.dense_kernel != .off) std.log.info("dsv41: TF_DS_DENSE_KERNEL={s}: the dense linears of K2 8, 10 and 12 on exl3.glinear_{s} and exl3.glinear_pair_{s}", .{ @tagName(m.dense_kernel), @tagName(m.dense_kernel), @tagName(m.dense_kernel) });
             m.exk = try hip_load.exl3Experts(m.kit);
             m.aux = try hip_load.aux(m.kit, m.aux_which);
             if (m.index_dec != .off) {
