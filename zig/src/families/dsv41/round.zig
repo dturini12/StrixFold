@@ -1708,7 +1708,8 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
     var pending_fold: ?PendingFold = null;
     const can_fold = probe == null and rd.timer == null and two2d(e) == null and e.ring == null and e.comm.canFold();
     const can_fold_hcpre2 = can_fold and !rd.clk_layers and tri_hc.fold_mix;
-    rd.owed = null; // (a stretch that failed may have left one)
+    rd.owed = null;
+    errdefer rd.owed = null; // a stretch that fails leaves none: the drafter's next pass gathers through this round too
     rd.late_to = if (can_fold_hcpre2 and tri_hc.lateAt(R)) end else 0;
     for (li..end) |l| {
         const lay = w.layers[l];

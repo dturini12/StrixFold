@@ -834,7 +834,8 @@ pub const Drafter = struct {
         var pending_fold: ?PendingFold = null;
         const can_fold = probe == null and e.ring == null and two2d(e) == null and e.comm.canFold();
         const can_fold_hcpre2 = can_fold and tri_hc.fold_mix;
-        dr.owed = null; // (a pass that failed may have left one)
+        dr.owed = null;
+        errdefer dr.owed = null; // a pass that fails leaves none
         dr.late = can_fold_hcpre2 and tri_hc.lateAt(R);
         for (dr.ds.blocks, 0..) |lay, j| {
             if (try Probe.reanchor(probe, j, h, pre)) {
