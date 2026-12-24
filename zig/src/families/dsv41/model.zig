@@ -592,6 +592,11 @@ pub const Model = struct {
             if (!m.draft_margin) std.log.warn("dsv41: TF_DS_DRAFT_MARGIN=1: no TP2 drafter or no aux.markov_race_top2 in the kit, draft depths from the confidences alone", .{});
         }
 
+        // TF_COLL_FOLD_HCPRE2, before the handshake compares it and before any round or pass is captured
+        tri_hc.fold_mix = false;
+        tri_hc.fold_mix = try tri_hc.foldSetting(if (std.c.getenv(tri_hc.fold_env)) |v| std.mem.span(v) else null, gpu.backend == .hip and o.world == 2, gpu.backend == .hip and m.kit.find("coll.collect_hc_mix_part", &.{}) != null);
+        if (tri_hc.fold_mix) std.log.info("dsv41: " ++ tri_hc.fold_env ++ "=1: a gather's collect and the mixes behind it in one launch", .{});
+
         // the ranks' links (rank 0 listens: rank 1 retries its connect while rank 0 loads), then the collectives: a
         // transport handed in (HIP: w-link's host-staged TCP, after the peers' handshake on coll.Identity), else NCCL
         // over the links
@@ -982,7 +987,7 @@ pub const Model = struct {
     /// This rank's side of the peers' handshake (coll.Identity): the kit, the modalities, and the settings that decide
     /// which collectives it issues and their sizes, as text in `buf`.
     fn identity(m: *const Model, o: Options, buf: []u8) !coll.Identity {
-        var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @intFromEnum(o.modalities), .plan = "", .draft_margin = m.draft_margin };
+        var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @intFromEnum(o.modalities), .plan = "", .draft_margin = m.draft_margin, .fold_mix = tri_hc.fold_mix };
         if (gpu.backend == .hip) {
             id.kit_abi = gpu.kit.abi_version;
             id.kit_sha256 = m.kit.manifest_sha256;

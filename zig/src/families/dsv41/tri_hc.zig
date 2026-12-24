@@ -66,6 +66,31 @@ pub var inline_mix = false;
 /// The engine's variable for inline_mix.
 pub const inline_env = "TF_DS_HC_INLINE";
 
+/// TF_COLL_FOLD_HCPRE2=1 (set by Model.open before the handshake, which compares it): a round's and a drafter pass's
+/// gathers in front of a mix end in coll.collect_hc_mix_part, collect and mixes in one launch; off: today's launches.
+pub var fold_mix = false;
+
+/// The engine's variable for fold_mix (inlineSetting's values).
+pub const fold_env = "TF_COLL_FOLD_HCPRE2";
+
+/// fold_mix's value on this build: refused where no gather could take it, so that "on" is never silently "off".
+pub fn foldSetting(v: ?[]const u8, tp2_hip: bool, has_kernel: bool) error{BadSetting}!bool {
+    if (!try inlineSetting(v)) return false;
+    if (!tp2_hip) {
+        std.log.warn("dsv41: " ++ fold_env ++ "=1 needs a TP2 HIP build", .{});
+        return error.BadSetting;
+    }
+    if (!inline_mix) {
+        std.log.warn("dsv41: " ++ fold_env ++ "=1 needs " ++ inline_env ++ "=1: with the mixes on the side stream there is no mix behind a gather", .{});
+        return error.BadSetting;
+    }
+    if (!has_kernel) {
+        std.log.warn("dsv41: " ++ fold_env ++ "=1: the kit has no coll.collect_hc_mix_part", .{});
+        return error.BadSetting;
+    }
+    return true;
+}
+
 /// inline_mix's value from TF_DS_HC_INLINE: unset or "0" off, "1" on, anything else refused.
 pub fn inlineSetting(v: ?[]const u8) error{BadSetting}!bool {
     const s = v orelse return false;
@@ -159,18 +184,15 @@ pub fn hcPre2(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, nor
             p("X", "*bf16", h),       p("XO", "*bf16", ps.h_out), p("G", "*fp32", ps.gathered), aot.int("RS", @intCast(rows * d)),
             p("POST", "*fp32", post), p("COMB", "*fp32", comb),
         }, &.{ ci("WIDE", 4 * d), ci("D", d), ci("KB", 4 * d / hc_blocks), ci("WORLD", ps.world), t.pdlConst() });
-        if (fuse and sink.?.cnt != 0) {
-            try fused(t, ps.h_out, fn_w, part, sink.?.cnt, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps, iters, rows, d);
-            return ps.h_out;
-        }
-        try finishSplit(t, ps.h_out, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps, iters, true, rows, d);
-        const st = try sinkTri(t, sink.?);
-        try mixPart(st, ps.h_out, null, post, comb, fn_w, part, rows, d);
-        try sinkhorn(st, part, base, scale, pre_out, post, comb, eps, hc_eps, iters, rows, d);
-        return ps.h_out;
+        return hcPre2PostDone(t, ps.h_out, fn_w, scale, base, pre_in, norm_w, eps, hc_eps, iters, out, pre_out, post, comb, part, sink.?, rows, d);
     }
     try mixPart(t, h, posted, post, comb, fn_w, part, rows, d);
     const src = if (posted) |ps| ps.h_out else h;
+    return hcPre2Finish(t, src, scale, base, pre_in, norm_w, eps, hc_eps, iters, out, pre_out, post, comb, part, sink, rows, d);
+}
+
+/// The finish half of hcPre2 after mixPart (e.g. after COLL_FOLD coll.collect_hc_mix_part wrote `src` and `part`).
+pub fn hcPre2Finish(t: Tri, src: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, sink: ?Sink, rows: usize, d: usize) !u64 {
     if (d % 1024 == 0) {
         // the split finish (switch "hc_split" on in the served build); with `sink` its Sinkhorn half on the side stream
         if (sink) |sk| try sinkhorn(try sinkTri(t, sk), part, base, scale, pre_out, post, comb, eps, hc_eps, iters, rows, d);
@@ -178,6 +200,19 @@ pub fn hcPre2(t: Tri, h: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, nor
     } else {
         try t.run("_hc_finish_u", .{ u(rows), 1, 1 }, &finishArgs(src, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps), &.{ ci("D", d), ci("NB", hc_blocks), ci("ITERS", iters), ci("BLOCK", 1024), t.pdlConst() });
     }
+    return src;
+}
+
+/// The post-done tail of hcPre2 on the hc_dots path (sink != null, hcDotsOn) after COLL_FOLD gatherEndHcPost wrote `src`.
+pub fn hcPre2PostDone(t: Tri, src: u64, fn_w: u64, scale: u64, base: u64, pre_in: u64, norm_w: u64, eps: f32, hc_eps: f32, iters: usize, out: u64, pre_out: u64, post: u64, comb: u64, part: u64, sink: Sink, rows: usize, d: usize) !u64 {
+    if (fuse and sink.cnt != 0) {
+        try fused(t, src, fn_w, part, sink.cnt, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps, iters, rows, d);
+        return src;
+    }
+    try finishSplit(t, src, part, base, scale, pre_in, norm_w, out, pre_out, post, comb, eps, hc_eps, iters, true, rows, d);
+    const st = try sinkTri(t, sink);
+    try mixPart(st, src, null, post, comb, fn_w, part, rows, d);
+    try sinkhorn(st, part, base, scale, pre_out, post, comb, eps, hc_eps, iters, rows, d);
     return src;
 }
 
@@ -434,6 +469,22 @@ test "aux.hc_mix_pf takes hc_mix_pf at every row count; Triton keeps another wid
     try std.testing.expectEqual(tri_aux.hcGrid(64), it[2].grid);
     try std.testing.expectEqualStrings("_hc_mix_pf", it[3].name);
     try std.testing.expectEqualStrings("_hc_mix_pf", it[4].name);
+}
+
+test "TF_COLL_FOLD_HCPRE2: off unless 1, and 1 refused where no gather could take it" {
+    const was = inline_mix;
+    defer inline_mix = was;
+    inline_mix = true;
+    try std.testing.expect(!try foldSetting(null, true, true));
+    try std.testing.expect(!try foldSetting("0", false, false));
+    try std.testing.expect(try foldSetting("1", true, true));
+    try std.testing.expectError(error.BadSetting, foldSetting("", true, true));
+    try std.testing.expectError(error.BadSetting, foldSetting("check", true, true));
+    try std.testing.expectError(error.BadSetting, foldSetting("1", false, true));
+    try std.testing.expectError(error.BadSetting, foldSetting("1", true, false));
+    inline_mix = false;
+    try std.testing.expect(!try foldSetting(null, true, true));
+    try std.testing.expectError(error.BadSetting, foldSetting("1", true, true));
 }
 
 test "TF_DS_HC_INLINE: values 0 and 1 only, unset off" {

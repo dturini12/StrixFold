@@ -433,10 +433,12 @@ fn controlEnds(fd: c.fd_t, rank: u32) !struct { ip: [4]u8, port: u16 } {
 
 const margin_on = "draft_margin=1"; // a rank without margins says nothing: its text is the one before the setting
 
+const fold_on = "coll_fold_hcpre2=1"; // likewise: off, the text is the one before the setting
+
 /// This rank's handshake text: the identity and the transport settings, as space-separated key=value pairs.
 fn identityText(buf: []u8, id: *const coll.Identity, s: Settings, data_links: usize) ![]u8 {
-    return std.fmt.bufPrint(buf, "world={d} kit_abi={d} kit_sha256={s} modalities={d} {s}{s} wire={d} data_port={d} links={d} stripe_mib={d} rto_min_us={d} progress_ms={d} gpu_wait_s={d} staging={s} pipe_mib={d} chunk_mib={d}", .{
-        id.world,               id.kit_abi,       &id.kit_sha256,                         id.modalities,                     id.plan,             if (id.draft_margin) " " ++ margin_on else "", wire.version, s.data_port, data_links,
+    return std.fmt.bufPrint(buf, "world={d} kit_abi={d} kit_sha256={s} modalities={d} {s}{s}{s} wire={d} data_port={d} links={d} stripe_mib={d} rto_min_us={d} progress_ms={d} gpu_wait_s={d} staging={s} pipe_mib={d} chunk_mib={d}", .{
+        id.world,               id.kit_abi,       &id.kit_sha256,                         id.modalities,                     id.plan,             if (id.draft_margin) " " ++ margin_on else "", if (id.fold_mix) " " ++ fold_on else "", wire.version, s.data_port, data_links,
         s.opt.stripe_min >> 20, s.opt.rto_min_us, s.opt.progress_ns / std.time.ns_per_ms, s.gpu_wait_ns / std.time.ns_per_s, @tagName(s.staging), s.pipe_min >> 20, s.chunk >> 20,
     });
 }
@@ -595,6 +597,19 @@ test "the handshake text names every differing setting" {
     try std.testing.expect(!compareText("a=1", "a=1 c=4"));
     try std.testing.expectEqualStrings("b=2", findKey("a=1 b=2", "b").?);
     try std.testing.expect(findKey("ab=1", "a") == null);
+}
+
+test "TF_COLL_FOLD_HCPRE2 in the handshake text: off, the text is the one before the setting; a rank that differs is refused" {
+    var id: coll.Identity = .{ .rank = 0, .world = 2, .kit_abi = 1, .kit_sha256 = @splat('0'), .modalities = 0, .plan = "p=1" };
+    const s: Settings = .{ .data_port = 29616, .stripe = null, .opt = .{} };
+    var a: [1024]u8 = undefined;
+    var b: [1024]u8 = undefined;
+    const off = try identityText(&a, &id, s, 1);
+    try std.testing.expect(std.mem.indexOf(u8, off, "modalities=0 p=1 wire=") != null);
+    id.fold_mix = true;
+    const on = try identityText(&b, &id, s, 1);
+    try std.testing.expect(std.mem.indexOf(u8, on, " p=1 coll_fold_hcpre2=1 wire=") != null);
+    try std.testing.expect(compareText(on, on) and !compareText(on, off) and !compareText(off, on));
 }
 
 test "two ranks that differ in the margin mode both refuse the handshake at once, with the same line" {
