@@ -360,8 +360,8 @@ serve_env() {
   # the drafter's head on the rows its steps read, both ranks (the same bits and gathers: 1 is not in the handshake's
   # plan; check is, its gathers run twice)
   if [ "$DRAFT_HEAD_ROWS" != 0 ]; then SERVE_ENV+=(TF_DS_DRAFT_HEAD_ROWS="$DRAFT_HEAD_ROWS"); fi
-  # the drafts' race margins in the draft depths, both ranks (rank 1's bests carry its runner-ups; the same gathers and
-  # replies: not in the handshake's plan, whose conf= compares this file); nothing at all when off
+  # the drafts' race margins in the draft depths, both ranks (rank 1's bests carry its runner-ups: the handshake
+  # compares the mode, outside the plan, so the disk namespace stays); nothing at all when off
   if [ "$DRAFT_MARGIN" = 1 ]; then SERVE_ENV+=(TF_DS_DRAFT_MARGIN=1); fi
   # the drafter pass's weight prefetch, each rank its own (it writes nothing: not in the handshake); nothing when off
   if [ "$DRAFT_PREFETCH" = 1 ]; then SERVE_ENV+=(TF_DS_DRAFT_PREFETCH=1); fi

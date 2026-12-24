@@ -269,6 +269,7 @@ pub const Model = struct {
     prefill_chunk: usize = chunk_rows, // TF_DS_PREFILL_CHUNK_ROWS: 2048 (default) or 4096
     head_argmax: HeadArgmax = .on, // TF_DS_HEAD_ARGMAX: greedy decode rounds' head exchange (HIP TP2; round.HeadMode)
     draft_head: draft.HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS: the drafter's head on the rows its steps read
+    draft_margin: bool = false, // TF_DS_DRAFT_MARGIN as this rank runs it (draft.marginMode; the handshake compares it)
     dense_fuse: index_rows.Mode = .off, // TF_DS_DENSE_FUSE: wo_a and wo_b of a decode window in one launch (HIP; rank-local, the same bits)
     round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: decode rounds' index selection split by rows (HIP TP2)
     index_dec: index_rows.Mode = .off, // TF_DS_INDEX_DEC: decode rounds' index scoring on aux.index_dec (HIP)
@@ -486,7 +487,7 @@ pub const Model = struct {
         _ = try resolveHcInline();
         m.phase_timer = o.phase_timer;
         const race_parts = try tri_markov.racePartsSetting(if (std.c.getenv("TF_DS_MARKOV_RACE_PARTS")) |v| std.mem.span(v) else null);
-        const draft_margin = try draft.switchSetting(if (std.c.getenv("TF_DS_DRAFT_MARGIN")) |v| std.mem.span(v) else null);
+        m.draft_margin = try draft.switchSetting(if (std.c.getenv("TF_DS_DRAFT_MARGIN")) |v| std.mem.span(v) else null);
         m.draft_head = try draft.HeadRows.parse(if (std.c.getenv("TF_DS_DRAFT_HEAD_ROWS")) |v| std.mem.span(v) else null);
         const draft_clock = try draft.switchSetting(if (std.c.getenv("TF_DS_DRAFT_CLOCK")) |v| std.mem.span(v) else null);
         const draft_prefetch = try draft.switchSetting(if (std.c.getenv("TF_DS_DRAFT_PREFETCH")) |v| std.mem.span(v) else null);
@@ -544,6 +545,12 @@ pub const Model = struct {
         errdefer m.w.deinit();
         logPhase(io, t_w, "weights load", m.w.bytes);
         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
+
+        // TF_DS_DRAFT_MARGIN's mode, settled before the handshake compares it
+        if (m.draft_margin) {
+            m.draft_margin = if (gpu.backend == .hip) draft.marginMode(true, o.drafts, o.world, &try hip_load.aux(m.kit, m.aux_which)) else false;
+            if (!m.draft_margin) std.log.warn("dsv41: TF_DS_DRAFT_MARGIN=1: no TP2 drafter or no aux.markov_race_top2 in the kit, draft depths from the confidences alone", .{});
+        }
 
         // the ranks' links (rank 0 listens: rank 1 retries its connect while rank 0 loads), then the collectives: a
         // transport handed in (HIP: w-link's host-staged TCP, after the peers' handshake on coll.Identity), else NCCL
@@ -738,7 +745,7 @@ pub const Model = struct {
             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
             m.dr = try draft.Drafter.init(&m.eng, &m.arena, sp);
             if (race_parts) m.dr.?.useRaceParts(&m.eng);
-            if (draft_margin) try m.dr.?.useMargin(&m.eng, &m.arena);
+            if (m.draft_margin) try m.dr.?.useMargin(&m.eng, &m.arena);
             try m.dr.?.useHeadRows(m.draft_head, m.streams);
             if (draft_prefetch) m.dr.?.usePrefetch(&m.eng, &m.rd) catch |err| {
                 std.log.err("dsv41: TF_DS_DRAFT_PREFETCH=1 needs TF_DS_L2_PREFETCH=1 (rank 1: --prefetch 1) on TP2", .{});
@@ -922,7 +929,7 @@ pub const Model = struct {
     /// This rank's side of the peers' handshake (coll.Identity): the kit, the modalities, and the settings that decide
     /// which collectives it issues and their sizes, as text in `buf`.
     fn identity(m: *const Model, o: Options, buf: []u8) !coll.Identity {
-        var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @intFromEnum(o.modalities), .plan = "" };
+        var id: coll.Identity = .{ .rank = o.rank, .world = o.world, .kit_abi = 0, .kit_sha256 = @splat('0'), .modalities = @intFromEnum(o.modalities), .plan = "", .draft_margin = m.draft_margin };
         if (gpu.backend == .hip) {
             id.kit_abi = gpu.kit.abi_version;
             id.kit_sha256 = m.kit.manifest_sha256;

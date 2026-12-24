@@ -2292,7 +2292,8 @@ const MarginChance = struct {
     };
 
     fn logit(t: *const MarginChance, conf: f32, margin: f32, step: usize, hot: bool) f64 {
-        if (!std.math.isFinite(margin) or !std.math.isFinite(conf)) return conf; // the confidence alone
+        // the confidence alone; a best below its runner-up is no margin either
+        if (!std.math.isFinite(margin) or margin < 0 or !std.math.isFinite(conf)) return conf;
         const b = &t.b;
         const c = std.math.clamp(@as(f64, conf), -12, 12);
         const m = @log(@as(f64, margin) + 0.05);
@@ -2918,7 +2919,7 @@ test "draft chances are the prefix survivals chooseK sums" {
     try std.testing.expectApproxEqAbs(0.25 / (1.0 + @exp(@as(f64, -2.0))), out[2], 1e-12);
 }
 
-test "TF_DS_DRAFT_MARGIN: a landing chance is the stated formula; no finite margin or confidence, the confidence's sigmoid" {
+test "TF_DS_DRAFT_MARGIN: a landing chance is the stated formula; no finite margin or confidence or a negative margin, the confidence's sigmoid" {
     const t: MarginChance = .{ .b = .{ 0.5, 0.75, -0.25, 0.125, 0.3, -0.05, 0.2 }, .s = .{ 0, 0.1, 0.2, 0.3, 0.4, 0.4, 0.4, 0.4 } };
     // margin 0.95: m = log 1 = 0
     try std.testing.expectApproxEqAbs(@as(f64, 0.5 + 0.75 * 2.0 + 0.2), t.logit(2.0, 0.95, 2, false), 1e-6);
@@ -2930,7 +2931,7 @@ test "TF_DS_DRAFT_MARGIN: a landing chance is the stated formula; no finite marg
     try std.testing.expect(std.math.isFinite(t.logit(0, 0, 0, true))); // a tie
     const nan = std.math.nan(f32);
     const inf = std.math.inf(f32);
-    for ([_]f32{ nan, inf, -inf }) |x| try std.testing.expectEqual(@as(f64, 1.5), t.logit(1.5, x, 3, true));
+    for ([_]f32{ nan, inf, -inf, -1e-6, -0.04, -0.05, -3 }) |x| try std.testing.expectEqual(@as(f64, 1.5), t.logit(1.5, x, 3, true));
     for ([_]f32{ inf, -inf }) |x| try std.testing.expectEqual(@as(f64, x), t.logit(x, 1.0, 3, true));
     // the switch off: survivals' bits
     const conf = [_]f32{ 1.7, -0.3, 14.5, -13.0, 0.0 };
@@ -2941,9 +2942,11 @@ test "TF_DS_DRAFT_MARGIN: a landing chance is the stated formula; no finite marg
         marginSurvivals(&conf, &@as([5]f32, @splat(nan)), hot, &b);
         try std.testing.expectEqualSlices(f64, &a, &b);
     }
-    // one draft without a margin falls back alone
-    marginSurvivals(conf[0..2], &.{ 1.0, nan }, true, b[0..2]);
-    try std.testing.expectApproxEqAbs(b[0] / (1.0 + @exp(@as(f64, 0.3))), b[1], 1e-6);
+    // one draft without a margin, or with a negative one, falls back alone
+    for ([_]f32{ nan, -2 }) |x| {
+        marginSurvivals(conf[0..2], &.{ 1.0, x }, true, b[0..2]);
+        try std.testing.expectApproxEqAbs(b[0] / (1.0 + @exp(@as(f64, 0.3))), b[1], 1e-6);
+    }
 }
 
 test "a lane's held drafts keep their confidences and margins together" {

@@ -433,6 +433,9 @@ pub const Identity = struct {
     /// model.Modalities as its tag (text 0, text_image 1)
     modalities: u8,
     plan: []const u8,
+    /// whether this rank's drafter keeps race margins (draft.marginMode: the mode it runs, after a fallback). Not in
+    /// `plan`, which names the prompt cache's disk namespace: a kept state does not depend on it.
+    draft_margin: bool = false,
 };
 
 /// Opens a rank's collectives over its links (handshake first): the transport a HIP build plugs in. Errors here are

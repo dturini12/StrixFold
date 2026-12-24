@@ -879,7 +879,8 @@ fn markovRace(r: *Receipt, e: *const Env) !void {
             const bias = if (sl >= 0) cache[@as(usize, @intCast(sl)) * nc ..][0..cols] else stage[row * nc ..][0..cols];
             const want = tri_markov.raceRowTop2(lg[(row * block + i) * nc ..][0..cols], bias, keys[row], keys[row].position + i, id0);
             const tol: f32 = if (keys[row].inv_t > 0) 1e-4 * @max(1.0, @abs(want.r)) else 0;
-            const near_r = g[2] == want.r or (std.math.isNan(g[2]) and std.math.isNan(want.r)) or @abs(g[2] - want.r) <= tol;
+            const near_r = g[2] == want.r or (std.math.isNan(g[2]) and std.math.isNan(want.r)) or
+                (std.math.isFinite(want.r) and @abs(g[2] - want.r) <= tol); // (an infinite one exactly)
             try r.expect(std.mem.eql(u8, std.mem.sliceAsBytes(g[0..2]), std.mem.sliceAsBytes(got[0][row * 4 ..][0..2])) and near_r and g[3] == 0, "runner-up, {d} columns, {d} rows, id0 {d} step {d} row {d}: {any}, the race ({d}, {d}), host's runner-up {d}", .{ cols, n, id0, i, row, g.*, got[0][row * 4], got[0][row * 4 + 1], want.r });
             seconds += 1;
         }

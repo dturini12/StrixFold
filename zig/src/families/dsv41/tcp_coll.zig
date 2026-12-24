@@ -431,10 +431,12 @@ fn controlEnds(fd: c.fd_t, rank: u32) !struct { ip: [4]u8, port: u16 } {
     return .{ .ip = @bitCast(a.addr), .port = std.mem.bigToNative(u16, a.port) };
 }
 
+const margin_on = "draft_margin=1"; // a rank without margins says nothing: its text is the one before the setting
+
 /// This rank's handshake text: the identity and the transport settings, as space-separated key=value pairs.
 fn identityText(buf: []u8, id: *const coll.Identity, s: Settings, data_links: usize) ![]u8 {
-    return std.fmt.bufPrint(buf, "world={d} kit_abi={d} kit_sha256={s} modalities={d} {s} wire={d} data_port={d} links={d} stripe_mib={d} rto_min_us={d} progress_ms={d} gpu_wait_s={d} staging={s} pipe_mib={d} chunk_mib={d}", .{
-        id.world,               id.kit_abi,       &id.kit_sha256,                         id.modalities,                     id.plan,             wire.version,     s.data_port,   data_links,
+    return std.fmt.bufPrint(buf, "world={d} kit_abi={d} kit_sha256={s} modalities={d} {s}{s} wire={d} data_port={d} links={d} stripe_mib={d} rto_min_us={d} progress_ms={d} gpu_wait_s={d} staging={s} pipe_mib={d} chunk_mib={d}", .{
+        id.world,               id.kit_abi,       &id.kit_sha256,                         id.modalities,                     id.plan,             if (id.draft_margin) " " ++ margin_on else "", wire.version, s.data_port, data_links,
         s.opt.stripe_min >> 20, s.opt.rto_min_us, s.opt.progress_ns / std.time.ns_per_ms, s.gpu_wait_ns / std.time.ns_per_s, @tagName(s.staging), s.pipe_min >> 20, s.chunk >> 20,
     });
 }
@@ -479,10 +481,40 @@ pub const Session = struct {
     settings: Settings,
 };
 
+/// Why agree refused: the texts differ, and the margin modes' own line when they do (the same on both ranks).
+const Refusal = struct {
+    differ: bool = false,
+    buf: [128]u8 = undefined,
+    len: usize = 0,
+
+    fn margin(w: *const Refusal) []const u8 {
+        return w.buf[0..w.len];
+    }
+
+    fn compare(w: *Refusal, rank: u32, mine: []const u8, theirs: []const u8) !void {
+        w.differ = !compareText(mine, theirs);
+        const own = findKey(mine, "draft_margin") != null;
+        const peer = findKey(theirs, "draft_margin") != null;
+        if (own == peer) return;
+        const modes: [2]u1 = if (rank == 0) .{ @intFromBool(own), @intFromBool(peer) } else .{ @intFromBool(peer), @intFromBool(own) };
+        w.len = (try std.fmt.bufPrint(&w.buf, "draft margin mismatch: rank 0 runs TF_DS_DRAFT_MARGIN={d}, rank 1 runs TF_DS_DRAFT_MARGIN={d}", .{ modes[0], modes[1] })).len;
+    }
+};
+
 /// The peers' handshake on the control link: hello (magic, rank, a fresh nonce) both ways, then each rank's identity
 /// text (coll.Identity, this transport's settings and `extra`), compared key by key. Both ranks send first (small
 /// frames). Refuses with Mismatch, logging every key that differs.
 pub fn handshake(fan: *const Fan, id: *const coll.Identity, extra: []const u8) !Session {
+    var why: Refusal = .{};
+    return agree(fan, id, extra, &why) catch |err| {
+        if (why.len > 0) std.log.err("collectives handshake refused: {s}", .{why.margin()});
+        if (why.differ) std.log.err("collectives handshake refused: the ranks differ in the settings listed above", .{});
+        return err;
+    };
+}
+
+/// handshake without its error lines (a test's runner counts them as failures).
+fn agree(fan: *const Fan, id: *const coll.Identity, extra: []const u8, why: *Refusal) !Session {
     if (id.world != 2) return error.UnsupportedWorld;
     const link: Link = fan.links[0] orelse return error.NoControlLink;
     const ends = try controlEnds(link.fd, id.rank);
@@ -514,10 +546,8 @@ pub fn handshake(fan: *const Fan, id: *const coll.Identity, extra: []const u8) !
     if (std.mem.allEqual(u8, &se.epoch, 0)) return error.Mismatch;
     var peer_buf: [1280]u8 = undefined;
     const theirs = try link.recv(&peer_buf);
-    if (!compareText(line, theirs)) {
-        std.log.err("collectives handshake refused: the ranks differ in the settings listed above", .{});
-        return error.Mismatch;
-    }
+    try why.compare(id.rank, line, theirs);
+    if (why.differ) return error.Mismatch;
     return se;
 }
 
@@ -565,6 +595,78 @@ test "the handshake text names every differing setting" {
     try std.testing.expect(!compareText("a=1", "a=1 c=4"));
     try std.testing.expectEqualStrings("b=2", findKey("a=1 b=2", "b").?);
     try std.testing.expect(findKey("ab=1", "a") == null);
+}
+
+test "two ranks that differ in the margin mode both refuse the handshake at once, with the same line" {
+    const draft = @import("draft.zig");
+    const tri_aux = @import("tri_aux.zig");
+    const f: gpu.Function = undefined; // only its presence is read
+    const full: tri_aux.Aux = .{ .markov_race = f, .markov_race_top2 = f, .markov_race_part_top2 = f, .markov_race_finish_top2 = f, .markov_margin = f };
+    var without = full;
+    without.markov_margin = null;
+    const Rank = struct {
+        asked: bool,
+        ax: *const tri_aux.Aux = &full,
+
+        fn identity(r: @This(), rank: u32) coll.Identity {
+            // the same plan= and conf= on both ranks
+            return .{ .rank = rank, .world = 2, .kit_abi = 1, .kit_sha256 = @splat('0'), .modalities = 0, .plan = "p=1 conf=abcd", .draft_margin = draft.marginMode(r.asked, true, 2, r.ax) };
+        }
+    };
+    const on = "draft margin mismatch: rank 0 runs TF_DS_DRAFT_MARGIN=1, rank 1 runs TF_DS_DRAFT_MARGIN=0";
+    const off = "draft margin mismatch: rank 0 runs TF_DS_DRAFT_MARGIN=0, rank 1 runs TF_DS_DRAFT_MARGIN=1";
+    const fell: Rank = .{ .asked = true, .ax = &without };
+    const cases = [_]struct { Rank, Rank, []const u8 }{
+        .{ .{ .asked = false }, .{ .asked = false }, "" },
+        .{ .{ .asked = true }, .{ .asked = true }, "" },
+        .{ .{ .asked = true }, .{ .asked = false }, on },
+        .{ .{ .asked = false }, .{ .asked = true }, off },
+        .{ .{ .asked = true }, fell, on },
+        .{ fell, .{ .asked = true }, off },
+        .{ fell, fell, "" },
+        .{ fell, .{ .asked = false }, "" }, // the mode a rank runs, not its setting
+    };
+    const End = struct {
+        id: coll.Identity,
+        port: u16,
+        why: Refusal = .{},
+        result: anyerror!void = error.NeverRan,
+
+        fn run(x: *@This()) void {
+            x.result = x.go();
+        }
+
+        fn go(x: *@This()) !void {
+            const ip: [4]u8 = .{ 127, 0, 0, 1 };
+            var fan: Fan = .{};
+            defer fan.close(); // (as Model.open's errdefer)
+            fan.links[0] = if (x.id.rank == 0) try Link.listen(ip, x.port, 10) else try Link.connect(std.testing.io, ip, x.port, 10);
+            // a rank that waited for more than the peer's two frames would end here, not hang the test
+            const limit: c.timeval = .{ .sec = 5, .usec = 0 };
+            _ = c.setsockopt(fan.links[0].?.fd, c.SOL.SOCKET, c.SO.RCVTIMEO, std.mem.asBytes(&limit), @sizeOf(c.timeval));
+            _ = try agree(&fan, &x.id, "kind=host", &x.why);
+        }
+    };
+    const base: u16 = 28000 + @as(u16, @intCast(@mod(std.Io.Timestamp.now(std.testing.io, .awake).nanoseconds, 900)));
+    for (cases, 0..) |k, n| {
+        var ends = [2]End{ .{ .id = k[0].identity(0), .port = base + @as(u16, @intCast(n)) }, .{ .id = k[1].identity(1), .port = base + @as(u16, @intCast(n)) } };
+        const t = try std.Thread.spawn(.{}, End.run, .{&ends[1]});
+        ends[0].run();
+        t.join();
+        for (&ends) |*x| {
+            try std.testing.expectEqualStrings(k[2], x.why.margin());
+            try std.testing.expectEqual(k[2].len > 0, x.why.differ);
+            if (k[2].len > 0) try std.testing.expectError(error.Mismatch, x.result) else try x.result;
+        }
+    }
+    // no drafter, no peer: nothing to keep
+    try std.testing.expect(!draft.marginMode(true, false, 2, &full));
+    try std.testing.expect(!draft.marginMode(true, true, 1, &full));
+    // off, the text is the one before the setting
+    const s: Settings = .{ .data_port = 29616, .stripe = null, .opt = .{} };
+    var buf: [1280]u8 = undefined;
+    const id = (Rank{ .asked = false }).identity(0);
+    try std.testing.expect(std.mem.indexOf(u8, try identityText(&buf, &id, s, 1), " p=1 conf=abcd wire=") != null);
 }
 
 test "TF_COLL_GPU_WAIT_S and TF_COLL_GPU_WARN_S: whole seconds in range, the defaults when unset" {
