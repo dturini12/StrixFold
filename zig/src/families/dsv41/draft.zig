@@ -424,6 +424,7 @@ pub const Drafter = struct {
         dr.gm = try a.take(e.world * R * d * 4);
         // Model._moe_scratch(("moe", top-k + 1, the stages' experts, decode)): one decode scratch of their own
         dr.xsd = try prompt.decodeScratch(e, a, b0.experts, dr.slots_moe);
+        dr.xsd.split_rows = e.experts_split.drafter;
         {
             const ex = b0.experts;
             const sz = exl3_experts.Scratch.sizes(R, dr.slots_moe, ex.dims, ex.width, ex.count);

@@ -271,6 +271,7 @@ pub const Model = struct {
     draft_head: draft.HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS: the drafter's head on the rows its steps read
     draft_margin: bool = false, // TF_DS_DRAFT_MARGIN as this rank runs it (draft.marginMode; the handshake compares it)
     dense_fuse: index_rows.Mode = .off, // TF_DS_DENSE_FUSE: wo_a and wo_b of a decode window in one launch (HIP; rank-local, the same bits)
+    experts_split: exl3_experts.SplitRows = .{}, // TF_DS_EXPERTS_SPLIT_ROWS: expert launches by row count (HIP; rank-local, the same bits)
     round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: decode rounds' index selection split by rows (HIP TP2)
     index_dec: index_rows.Mode = .off, // TF_DS_INDEX_DEC: decode rounds' index scoring on aux.index_dec (HIP)
     index_dec_rows: usize = tri_index.dec_rows_default, // TF_DS_INDEX_DEC_ROWS: from this many rows a rank's call
@@ -468,6 +469,14 @@ pub const Model = struct {
             std.log.err("dsv41: TF_DS_DENSE_FUSE needs a TP2 HIP build", .{});
             return error.BadSetting;
         }
+        m.experts_split = exl3_experts.SplitRows.parse(if (std.c.getenv("TF_DS_EXPERTS_SPLIT_ROWS")) |v| std.mem.span(v) else null) catch {
+            std.log.err("dsv41: TF_DS_EXPERTS_SPLIT_ROWS is 0 or L,D: the least rows of the 3-bit layers and of the drafter, each 0 (never) to {d}", .{exl3_experts.exact_rows - 1});
+            return error.BadSetting;
+        };
+        if (m.experts_split.on() and (gpu.backend != .hip or o.world != 2)) {
+            std.log.err("dsv41: TF_DS_EXPERTS_SPLIT_ROWS needs a TP2 HIP build", .{});
+            return error.BadSetting;
+        }
         m.round_index = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_ROUND_INDEX_ROWS")) |v| std.mem.span(v) else null);
         if (m.round_index != .off and (gpu.backend != .hip or o.world != 2)) {
             std.log.err("dsv41: TF_DS_ROUND_INDEX_ROWS needs a TP2 HIP build", .{});
@@ -641,6 +650,7 @@ pub const Model = struct {
             // kit's functions: the set's errdefer above is all there is to undo)
             try hip_load.coverage(&m.w, &m.pf, &m.lg, &m.exk);
             if (m.dense_fuse != .off) try hip_load.densePairs(&m.w, &m.lg);
+            if (m.experts_split.on()) std.log.info("dsv41: TF_DS_EXPERTS_SPLIT_ROWS={d},{d}: gate / up and down in two launches from so many rows in the 3-bit layers, in the drafter (0: never)", .{ m.experts_split.layers, m.experts_split.drafter });
             if (m.tile_select != .off) std.log.info("dsv41: TF_DS_INDEX_TILE_SELECT={s}: decode rounds pick {d} to {d} index tiles with aux.topk_i64", .{ if (m.tile_select == .check) "check" else "1", tri_index.tile_select_min, tri_index.topk_fused_max });
             m.dk = try hip_load.dense(m.kit);
         }
@@ -717,7 +727,7 @@ pub const Model = struct {
             std.log.err("TF_DS_PREFILL_INDEX_ROWS requires DMA-BUF RDMA on both ranks", .{});
             return error.BadSetting;
         }
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys, .round_index = m.round_index, .index_dec = m.index_dec, .tile_select = m.tile_select, .round_engram = m.round_engram, .dense_fuse = m.dense_fuse };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys, .round_index = m.round_index, .index_dec = m.index_dec, .tile_select = m.tile_select, .round_engram = m.round_engram, .dense_fuse = m.dense_fuse, .experts_split = m.experts_split };
         m.eng.round_rows = o.round_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)

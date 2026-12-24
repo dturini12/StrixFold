@@ -163,6 +163,7 @@ pub const Engine = struct {
     index_dec: index_rows.Mode = .off, // TF_DS_INDEX_DEC (tri_index.decTakes routes by t.aux); check: round.checkIndexDec
     tile_select: index_rows.Mode = .off, // TF_DS_INDEX_TILE_SELECT: decode rounds pick index tiles with the top-k (tri_index.tileTakes); check: round.checkTileSelect
     round_engram: index_rows.Mode = .off, // TF_DS_ROUND_ENGRAM_ROWS: decode rounds exchange the Engram layers' input rows (round.zig engramByRows)
+    experts_split: exl3_experts.SplitRows = .{}, // TF_DS_EXPERTS_SPLIT_ROWS: the rounds' and the drafter's expert launches by rows
     moe_atomic: bool = false, // opt-in (TF_DS_PREFILL_MOE_ATOMIC=1, default off): fused fp32 atomicAdd in down_atomic (skips combine); not run-to-run deterministic
     // engramHalves' rows exchange (engramPeerLoad), by Engram layer: the peer rank's projection of this rank's column
     // half (colHalf of its linear: its strips' words and svh, and its suh); null: the fp32 projections exchange
@@ -771,6 +772,7 @@ pub fn decodeScratch(e: *const Engine, a: *Arena, ex: weights.Experts, slots: us
         try fill(e, ptr, 0, 16);
         break :blk ptr;
     } else 0;
+    sc.split_rows = 0; // the rounds and the drafter set their own; a prompt's short chunk keeps the fused launch
     return sc;
 }
 
