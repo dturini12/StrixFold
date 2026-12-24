@@ -11,6 +11,7 @@
 //! the peer's call fails promptly too. Deadlines: a call waits up to `arrival_ns` for the peer's first byte, then fails
 //! with Timeout when no byte has moved in either direction for `progress_ns`; a closed peer fails it at once.
 const std = @import("std");
+const builtin = @import("builtin");
 const Trace = @import("prefill_trace.zig").Trace;
 const c = std.c;
 const linux = std.os.linux;
@@ -57,9 +58,15 @@ pub const Options = struct {
     rto_min_us: c_int = 8000,
     /// payloads of at least this many bytes are split evenly over every link
     stripe_min: usize = 4 << 20,
+    /// a link's payload of up to `piece_max` bytes goes out in sends of at most this many bytes, cut at its multiples,
+    /// with receives in between (0: whole). This rank's own: the bytes on the wire are the same, one header first
+    piece: usize = 0,
     /// connect retries for this long while the peer starts listening
     connect_ns: u64 = 300 * std.time.ns_per_s,
 };
+
+/// The largest payload Options.piece cuts: TCP hands a longer one to the link in several segments anyway.
+pub const piece_max: usize = 64 << 10;
 
 const State = enum(u32) { ok = 0, peer_lost, timeout, mismatch, aborted, socket_failed, closed };
 
@@ -207,6 +214,7 @@ pub const Wire = struct {
                 .hdr_out = .{ .magic = magic, .version = version, .flags = 0, .epoch = w.epoch, .seq = w.seq, .bytes = out.len, .site = site, .rank = w.rank, .part = @intCast(i), .parts = @intCast(parts) },
                 .out = out[lo..hi],
                 .in = in[lo..hi],
+                .piece = if (hi - lo <= piece_max) w.opt.piece else 0,
             };
         }
         return w.run(io[0..parts]);
@@ -223,12 +231,20 @@ pub const Wire = struct {
         hdr_in: Header = undefined,
         out: []const u8,
         in: []u8,
+        piece: usize = 0, // Options.piece where it cuts this payload, else 0
         sent: usize = 0, // header + payload bytes sent
         got: usize = 0, // header + payload bytes received
         checked: bool = false,
 
         fn total(p: *const Part) usize {
             return @sizeOf(Header) + p.out.len;
+        }
+
+        /// Where the next send stops in the payload: its end, or the first multiple of `piece` past what was sent.
+        fn sendEnd(p: *const Part) usize {
+            if (p.piece == 0) return p.out.len;
+            const off = p.sent -| @sizeOf(Header);
+            return @min(p.out.len, (off / p.piece + 1) * p.piece);
         }
     };
 
@@ -317,21 +333,24 @@ pub const Wire = struct {
 
 const Step = enum { moved, again, closed, err };
 
+const sendmsg = if (builtin.is_test) testSendmsg else c.sendmsg;
+
 fn sendPart(p: *Wire.Part) Step {
     const hdr = std.mem.asBytes(&p.hdr_out);
+    const end = p.sendEnd();
     var iov: [2]std.posix.iovec_const = undefined;
     var n_iov: usize = 0;
     if (p.sent < hdr.len) {
         iov[0] = .{ .base = hdr.ptr + p.sent, .len = hdr.len - p.sent };
-        iov[1] = .{ .base = p.out.ptr, .len = p.out.len };
+        iov[1] = .{ .base = p.out.ptr, .len = end };
         n_iov = if (p.out.len > 0) 2 else 1;
     } else {
         const off = p.sent - hdr.len;
-        iov[0] = .{ .base = p.out.ptr + off, .len = p.out.len - off };
+        iov[0] = .{ .base = p.out.ptr + off, .len = end - off };
         n_iov = 1;
     }
     const msg: c.msghdr_const = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = n_iov, .control = null, .controllen = 0, .flags = 0 };
-    const r = c.sendmsg(p.fd, &msg, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL);
+    const r = sendmsg(p.fd, &msg, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL);
     if (r > 0) {
         p.sent += @intCast(r);
         return .moved;
@@ -582,4 +601,271 @@ test "a peer from another session is refused" {
     t.join();
     try testing.expectEqual(@as(?Error, error.Mismatch), p0.result);
     try testing.expectEqual(@as(?Error, error.Mismatch), p1.result);
+}
+
+/// Tests only: what this thread's sends do, one entry a call: at most this many bytes taken (> 0), EAGAIN (0) or EINTR
+/// (-1); past the script, the kernel decides.
+const Faults = struct {
+    script: []const i32 = &.{},
+    calls: usize = 0,
+
+    /// 40 entries: short sends around the header's 48 bytes and the pieces' ends, longer ones, EAGAIN and EINTR
+    fn random(r: std.Random, buf: *[40]i32) Faults {
+        const at = [_]i32{ 1, 7, 40, 47, 48, 49, 100, 4095, 4096, 4097, 16383, 16384, 16385, 24576, 24624 };
+        for (buf) |*s| s.* = switch (r.uintLessThan(u8, 8)) {
+            0 => 0,
+            1 => -1,
+            2 => r.intRangeAtMost(i32, 1, 30000),
+            else => at[r.uintLessThan(usize, at.len)],
+        };
+        return .{ .script = buf };
+    }
+};
+threadlocal var faults: ?*Faults = null;
+
+fn testSendmsg(fd: c.fd_t, msg: *const c.msghdr_const, flags: u32) isize {
+    const f = faults orelse return c.sendmsg(fd, msg, flags);
+    var iov: [2]std.posix.iovec_const = undefined;
+    const n: usize = @intCast(msg.iovlen);
+    @memcpy(iov[0..n], msg.iov[0..n]);
+    defer f.calls += 1;
+    if (f.calls < f.script.len) {
+        const s = f.script[f.calls];
+        if (s <= 0) {
+            c._errno().* = @intCast(@backingInt(if (s == 0) c.E.AGAIN else c.E.INTR));
+            return -1;
+        }
+        var left: usize = @intCast(s);
+        for (iov[0..n]) |*v| {
+            v.len = @min(v.len, left);
+            left -= v.len;
+        }
+    }
+    var m = msg.*;
+    m.iov = &iov;
+    return c.sendmsg(fd, &m, flags);
+}
+
+fn testPart(fd: c.fd_t, out: []const u8, piece: usize) Wire.Part {
+    return .{
+        .fd = fd,
+        .hdr_out = .{ .magic = magic, .version = version, .flags = 0, .epoch = test_epoch, .seq = 1, .bytes = out.len, .site = 5, .rank = 0, .part = 0, .parts = 1 },
+        .out = out,
+        .in = &.{},
+        .piece = piece,
+    };
+}
+
+/// Sends a part to its end over a socketpair, reading after each send; returns where each call left `sent`.
+fn sendWhole(p: *Wire.Part, peer: c.fd_t, stream: []u8, ends: []usize) ![]usize {
+    var n: usize = 0;
+    while (p.sent < p.total()) {
+        const before = p.sent;
+        const r = sendPart(p);
+        ends[n] = p.sent;
+        n += 1;
+        if (r == .again) {
+            try testing.expectEqual(before, p.sent);
+            continue;
+        }
+        try testing.expect(r == .moved);
+        try recvAll(peer, stream[before..p.sent]);
+    }
+    return ends[0..n];
+}
+
+test "pieces: each send ends at the payload's next multiple; empty, exact and tail pieces" {
+    const fds = try pairs(1);
+    defer for (fds) |f| {
+        _ = c.close(f[0]);
+    };
+    const a = testing.allocator;
+    const out = try a.alloc(u8, 70000);
+    defer a.free(out);
+    fill(out, 1);
+    const got = try a.alloc(u8, 70100);
+    defer a.free(got);
+    var ends: [64]usize = undefined;
+    const h = @sizeOf(Header);
+    const Case = struct { len: usize, piece: usize, ends: []const usize };
+    for ([_]Case{
+        .{ .len = 61440, .piece = 0, .ends = &.{h + 61440} },
+        .{ .len = 0, .piece = 24576, .ends = &.{h} },
+        .{ .len = 24575, .piece = 24576, .ends = &.{h + 24575} },
+        .{ .len = 24576, .piece = 24576, .ends = &.{h + 24576} },
+        .{ .len = 24577, .piece = 24576, .ends = &.{ h + 24576, h + 24577 } },
+        .{ .len = 61440, .piece = 24576, .ends = &.{ h + 24576, h + 49152, h + 61440 } },
+        .{ .len = 65536, .piece = 16384, .ends = &.{ h + 16384, h + 32768, h + 49152, h + 65536 } },
+        .{ .len = 3, .piece = 1, .ends = &.{ h + 1, h + 2, h + 3 } },
+    }) |k| {
+        var p = testPart(fds[0][0], out[0..k.len], k.piece);
+        try testing.expectEqualSlices(usize, k.ends, try sendWhole(&p, fds[1][0], got, &ends));
+        try testing.expectEqualSlices(u8, std.mem.asBytes(&p.hdr_out), got[0..h]);
+        try testing.expectEqualSlices(u8, out[0..k.len], got[h..][0..k.len]);
+    }
+}
+
+test "pieces: after a short send the next boundary comes from the bytes really sent" {
+    const fds = try pairs(1);
+    defer for (fds) |f| {
+        _ = c.close(f[0]);
+    };
+    var out: [100]u8 = undefined;
+    fill(&out, 2);
+    var got: [148]u8 = undefined;
+    var ends: [64]usize = undefined;
+    // inside the header, EAGAIN, across header and payload, EINTR, one short of a boundary, onto it, past the script
+    var f: Faults = .{ .script = &.{ 10, 0, 45, -1, 24, 1, 5 } };
+    faults = &f;
+    defer faults = null;
+    var p = testPart(fds[0][0], &out, 32);
+    try testing.expectEqualSlices(usize, &.{ 10, 10, 55, 55, 79, 80, 85, 112, 144, 148 }, try sendWhole(&p, fds[1][0], &got, &ends));
+    try testing.expectEqualSlices(u8, &out, got[48..]);
+}
+
+/// Two ends of a loopback TCP connection; `small`: with little room in the kernel (and segments that fit it), so sends
+/// stop inside a piece.
+fn tcpPair(small: bool) ![2]c.fd_t {
+    const l = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    if (l < 0) return error.SocketFailed;
+    defer _ = c.close(l);
+    var a = sockaddr(.{ 127, 0, 0, 1 }, 0);
+    var len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    const s = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    const room: c_int = 6000;
+    const mss: c_int = 1000;
+    if (small) for ([_]c.fd_t{ l, s }) |fd| {
+        for ([_]u32{ c.SO.SNDBUF, c.SO.RCVBUF }) |o| _ = c.setsockopt(fd, c.SOL.SOCKET, o, std.mem.asBytes(&room), @sizeOf(c_int));
+        _ = c.setsockopt(fd, c.IPPROTO.TCP, linux.TCP.MAXSEG, std.mem.asBytes(&mss), @sizeOf(c_int));
+    };
+    if (c.bind(l, @ptrCast(&a), len) != 0 or c.listen(l, 1) != 0 or c.getsockname(l, @ptrCast(&a), &len) != 0) return error.SocketFailed;
+    if (c.connect(s, @ptrCast(&a), len) != 0) return error.SocketFailed;
+    const t = c.accept(l, null, null);
+    if (t < 0) return error.SocketFailed;
+    return .{ s, t };
+}
+
+test "pieces: exchanges under short sends, EAGAIN and EINTR, each rank with its own piece size, over loopback TCP" {
+    const sizes = [_]usize{ 0, 1, 47, 48, 10240, 16384, 16385, 24576, 24577, 40960, 61440, 65535, 65536, 65537, 122880, 5 };
+    const sites: [sizes.len]u32 = @splat(1);
+    const Side = struct {
+        fn run(p: *Peer, seed: u64) void {
+            var prng = std.Random.DefaultPrng.init(seed);
+            var buf: [40]i32 = undefined;
+            var f = Faults.random(prng.random(), &buf);
+            faults = &f;
+            defer faults = null;
+            p.run();
+        }
+    };
+    const caps = [_][2]usize{ .{ 0, 0 }, .{ 24576, 24576 }, .{ 16384, 16384 }, .{ 24576, 0 }, .{ 0, 16384 }, .{ 1, 24576 }, .{ 7, 1 } };
+    for (0..42) |k| {
+        const tiny = @min(caps[k % caps.len][0] -% 1, caps[k % caps.len][1] -% 1) < 100;
+        const fd = try tcpPair(k % 3 == 2 and !tiny); // (a one-byte segment fills a small buffer: 40 ms each)
+        const n = if (tiny) 7 else sizes.len;
+        var o = test_opt;
+        o.progress_ns = 5 * std.time.ns_per_s;
+        o.piece = caps[k % caps.len][0];
+        var w0 = Wire.fromFds(0, fd[0..1], test_epoch, o);
+        o.piece = caps[k % caps.len][1];
+        var w1 = Wire.fromFds(1, fd[1..2], test_epoch, o);
+        defer w0.close(std.time.ns_per_s);
+        defer w1.close(std.time.ns_per_s);
+        var p0: Peer = .{ .w = &w0, .sizes = sizes[0..n], .sites = sites[0..n] };
+        var p1: Peer = .{ .w = &w1, .sizes = sizes[0..n], .sites = sites[0..n] };
+        const t = try std.Thread.spawn(.{}, Side.run, .{ &p1, 1000 + k });
+        Side.run(&p0, k);
+        t.join();
+        try testing.expectEqual(@as(?Error, null), p0.result);
+        try testing.expectEqual(@as(?Error, null), p1.result);
+        try testing.expectEqual(@as(usize, 0), p0.bad + p1.bad);
+    }
+}
+
+/// A raw peer: takes `take` bytes of the stream, slowly, answers with its own header and payload when `answer`, then
+/// closes or goes silent until `quit`.
+const RawPeer = struct {
+    fd: c.fd_t,
+    take: usize,
+    stream: []u8,
+    answer: []const u8 = &.{},
+    header_only: bool = false,
+    hang_up: bool = false,
+    quit: std.atomic.Value(u32) = .init(0),
+
+    fn nap(ns: isize) void {
+        var d: c.timespec = .{ .sec = 0, .nsec = ns };
+        _ = c.nanosleep(&d, null);
+    }
+
+    fn run(p: *RawPeer) void {
+        var h = testPart(p.fd, p.answer, 0).hdr_out;
+        h.rank = 1;
+        sendAll(p.fd, std.mem.asBytes(&h)) catch return;
+        var got: usize = 0;
+        var sent: usize = if (p.header_only) p.answer.len else 0;
+        while (got < p.take or sent < p.answer.len) {
+            const n = @min(p.take - got, 1500);
+            recvAll(p.fd, p.stream[got..][0..n]) catch return;
+            got += n;
+            const m = @min(p.answer.len - sent, 1300);
+            sendAll(p.fd, p.answer[sent..][0..m]) catch return;
+            sent += m;
+            nap(100 * std.time.ns_per_us);
+        }
+        if (p.hang_up) _ = c.shutdown(p.fd, linux.SHUT.RDWR);
+        while (p.quit.load(.acquire) == 0) nap(std.time.ns_per_ms);
+    }
+};
+
+test "pieces: a slow receiver gets one header and the same bytes whatever the piece size" {
+    var out: [61440]u8 = undefined;
+    fill(&out, 3);
+    var theirs: [61440]u8 = undefined;
+    fill(&theirs, 4);
+    var in: [61440]u8 = undefined;
+    var stream: [48 + 61440]u8 = undefined;
+    for ([_]usize{ 0, 1000, 16384, 24576 }) |piece| {
+        const fd = try tcpPair(true);
+        var o = test_opt;
+        o.progress_ns = 5 * std.time.ns_per_s;
+        o.piece = piece;
+        var w = Wire.fromFds(0, fd[0..1], test_epoch, o);
+        defer w.close(std.time.ns_per_s);
+        defer _ = c.close(fd[1]);
+        @memset(&stream, 0);
+        var peer: RawPeer = .{ .fd = fd[1], .take = stream.len, .stream = &stream, .answer = &theirs };
+        const t = try std.Thread.spawn(.{}, RawPeer.run, .{&peer});
+        const r = w.exchange(5, &out, &in);
+        peer.quit.store(1, .release);
+        t.join();
+        try r;
+        try testing.expectEqualSlices(u8, std.mem.asBytes(&testPart(0, &out, 0).hdr_out), stream[0..48]);
+        try testing.expectEqualSlices(u8, &out, stream[48..]);
+        try testing.expectEqualSlices(u8, &theirs, &in);
+    }
+}
+
+test "pieces: a peer that hangs up or falls silent inside a piece fails the call, and the failure sticks" {
+    var out: [61440]u8 = undefined;
+    fill(&out, 5);
+    var in: [61440]u8 = undefined;
+    var stream: [61440]u8 = undefined;
+    for ([_]usize{ 0, 1000, 16384, 24576 }) |piece| for ([_]bool{ true, false }) |hang_up| {
+        const fd = try tcpPair(true);
+        var o = test_opt;
+        o.piece = piece;
+        var w = Wire.fromFds(0, fd[0..1], test_epoch, o);
+        defer w.close(std.time.ns_per_s);
+        defer _ = c.close(fd[1]);
+        // 20,000 bytes: inside the second 16 KiB piece, inside the first of 24 KiB
+        var peer: RawPeer = .{ .fd = fd[1], .take = 20000, .stream = &stream, .answer = &out, .header_only = true, .hang_up = hang_up };
+        const t = try std.Thread.spawn(.{}, RawPeer.run, .{&peer});
+        const r = w.exchange(5, &out, &in);
+        peer.quit.store(1, .release);
+        t.join();
+        const want: Error = if (hang_up) error.PeerLost else error.Timeout;
+        try testing.expectError(want, r);
+        try testing.expectError(want, w.exchange(5, &out, &in));
+    };
 }
