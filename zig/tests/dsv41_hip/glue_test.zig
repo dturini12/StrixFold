@@ -8,6 +8,8 @@
 //! - argmax_rows against sampling.argmax, the host rule it implements (ties, NaN, ±inf, ±0, row lengths);
 //! - the profile clock: count, cap, reset, order, and its nanoseconds bracketed by the host's clock;
 //! - the decode index's tile selection by the top-k (TF_DS_INDEX_TILE_SELECT) against _topk_sel's and the host's;
+//! - the same selection split between two ranks by keys (tri_index.topkKeysPruned, topkMerge) against the whole row's and
+//!   the host's, and both forms' times with the caches swept before each launch;
 //! - hipBLAS's fp32 GEMMs in the family's four call shapes against an FP64 reference: every element within
 //!   γ_k·Σ|x·w| (u = 2^-24), and a second run bit-identical.
 //! With --cross LABEL=DIR (repeatable): another implementation's code objects (CUDA kernel names), each glue operation
@@ -1314,6 +1316,276 @@ fn indexTiles(r: *Receipt, e: *const Env) !void {
     std.debug.print("GATE i bytes=ok saved4096={d:.1}\n", .{saved});
 }
 
+// ---- the decode index's selection split between the ranks by keys
+
+/// Row q's visible keys of n: long and short streams side by side, cuts on, before and past a tile's and the halves' edges.
+fn splitVis(q: usize, n: usize) usize {
+    return switch (q) {
+        0 => n,
+        1 => 700, // under 512 a half
+        2 => n - 37,
+        3 => 1,
+        4 => n / 2 + 1,
+        5 => 0,
+        6 => 63, // cut past the last visible key: rank 1 has none
+        7 => 65,
+        8 => 511,
+        9 => 1024,
+        10 => 1025,
+        11 => n / 2,
+        12 => 2 * 512 * 64 + 5,
+        13 => 3000,
+        14 => n - 64,
+        else => n / 2 + 33,
+    };
+}
+
+const split_rows = 16;
+const split_k = 512;
+
+/// `rows` rows of n keys as index_keys leaves them for columns [first, first + n) of a wider row: dead tiles unwritten
+/// (stale keys here), their maxima padding. best: each row's 512 best keys by ascending column, padding last.
+const SplitSide = struct {
+    keys: []i64,
+    tmax: []i64,
+    best: [][split_k]i64,
+    dk: gpu.DeviceBuffer,
+    dt: gpu.DeviceBuffer,
+
+    /// score: tileScore's kind of each row, at its column of the whole row (`whole` keys)
+    fn init(e: *const Env, n: usize, whole: usize, first: []const usize, vis: []const usize, score: []const usize) !SplitSide {
+        const nt = n / 64;
+        const keys = try e.gpa.alloc(i64, split_rows * n);
+        const tmax = try e.gpa.alloc(i64, split_rows * nt);
+        const best = try e.gpa.alloc([split_k]i64, split_rows);
+        const live = try e.gpa.alloc(i64, n);
+        defer e.gpa.free(live);
+        for (0..split_rows) |q| {
+            var m: usize = 0;
+            for (0..nt) |b| {
+                var top: i64 = pad_key;
+                for (b * 64..b * 64 + 64) |c| {
+                    const at = &keys[q * n + c];
+                    if (b * 64 >= vis[q]) {
+                        at.* = std.math.maxInt(i64) - @as(i64, @intCast(c));
+                        continue;
+                    }
+                    at.* = indexKey(if (c < vis[q]) tileScore(score[q], whole, first[q] + c) else -std.math.inf(f32), c);
+                    top = @max(top, at.*);
+                    live[m] = at.*;
+                    m += 1;
+                }
+                tmax[q * nt + b] = top;
+            }
+            std.mem.sort(i64, live[0..m], {}, std.sort.desc(i64));
+            for (&best[q], 0..) |*w, j| w.* = if (j < m) live[j] else pad_key;
+            std.mem.sort(i64, &best[q], {}, byColumn);
+        }
+        return .{ .keys = keys, .tmax = tmax, .best = best, .dk = try upload(e, keys), .dt = try upload(e, tmax) };
+    }
+
+    fn deinit(s: *SplitSide, e: *const Env) void {
+        e.gpa.free(s.keys);
+        e.gpa.free(s.tmax);
+        e.gpa.free(s.best);
+        s.dk.free();
+        s.dt.free();
+    }
+};
+
+fn keyColumn(key: i64) i64 {
+    return 0xffffffff - (key & 0xffffffff);
+}
+
+fn byColumn(_: void, a: i64, b: i64) bool {
+    return keyColumn(a) < keyColumn(b);
+}
+
+fn keySplit(r: *Receipt, e: *const Env) !void {
+    const tri_index = dsv41.tri_index;
+    const k = split_k;
+    const R = split_rows;
+    const Top = struct {
+        fn run(ctx: ?*anyopaque, _: dsv41.tri.Tri, keys: u64, ks: usize, rows: usize, n: usize, kk: usize, top: u64) anyerror!void {
+            const x: *const Env = @ptrCast(@alignCast(ctx.?));
+            try x.o.topkI64(x.s, keys, ks, rows, n, kk, top);
+        }
+    };
+    var set = try gpu.aot.Set.fromKit(e.gpa, e.kit);
+    defer set.deinit();
+    const ax = try hip_load.aux(e.kit, .{});
+    const t: dsv41.tri.Tri = .{ .set = &set, .stream = e.s, .aux = &ax };
+    try r.expect(tri_index.keySplitTakes(t, 65536, k), "the kit has no aux.topk_keys_tiles or aux.topk_merge", .{});
+    // tpos, ktop | glue: every, vis, cut | lists [2, R + 1 guard, k] | ids [R + 1, k] of the whole row's and the split's
+    var tpos = try gpu.DeviceBuffer.alloc(e.d, 40 * k * 8);
+    defer tpos.free();
+    var ktop = try gpu.DeviceBuffer.alloc(e.d, 40 * k * 8);
+    defer ktop.free();
+    var glue = try gpu.DeviceBuffer.alloc(e.d, 3 * 40 * 8);
+    defer glue.free();
+    var lists = try gpu.DeviceBuffer.alloc(e.d, 2 * (R + 1) * k * 8);
+    defer lists.free();
+    var ids: [2]gpu.DeviceBuffer = undefined;
+    for (&ids) |*b| b.* = try gpu.DeviceBuffer.alloc(e.d, (R + 1) * k * 8);
+    defer for (&ids) |*b| b.free();
+    const every: [40]i64 = @splat(tri_index.every_vis);
+    try glue.upload(0, std.mem.sliceAsBytes(&every));
+    const vis_at = glue.ptr + 40 * 8;
+    const cut_at = glue.ptr + 80 * 8;
+    const bufs: tri_index.PrunedBufs = .{ .tpos = tpos.ptr, .cand = 0, .every = glue.ptr };
+    const poison: i64 = 0x5555555555555555;
+    var cases: usize = 0;
+    // the whole row's tiles: 128-256K, 256-512K and 512K-1M positions at ratio 2
+    for ([_]usize{ 2048, 4096, 8192 }, 0..) |nt, size| {
+        const n = nt * 64;
+        const h = n / 2;
+        var vis: [R]usize = undefined;
+        var score: [R]usize = undefined;
+        var first: [2][R]usize = undefined;
+        var hv: [2][R]usize = undefined;
+        for (0..R) |q| {
+            vis[q] = splitVis(q, n);
+            score[q] = (q * 5 + size * 3 + 6) % 16;
+            const v: i64 = @intCast(vis[q]);
+            const cut = tri_index.keySplitCut(v);
+            first[0][q] = 0;
+            first[1][q] = @intCast(cut);
+            for (0..2) |rank| hv[rank][q] = @intCast(tri_index.keySplitVis(v, cut, rank));
+        }
+        var whole = try SplitSide.init(e, n, n, &first[0], &vis, &score);
+        defer whole.deinit(e);
+        var half: [2]SplitSide = undefined;
+        for (&half, 0..) |*s, rank| s.* = try SplitSide.init(e, h, n, &first[rank], &hv[rank], &score);
+        defer for (&half) |*s| s.deinit(e);
+        for (1..R + 1) |rows| for ([_]usize{ 0, R - rows }) |at| for ([_]bool{ false, true }) |tiles| for ([_]bool{ false, true }) |graph| {
+            // (a captured graph at the row counts of one and more streams)
+            if (graph and rows != 3 and rows != R) continue;
+            var g64: [2][R]i64 = undefined;
+            for (0..rows) |q| {
+                g64[0][q] = @intCast(vis[at + q]);
+                g64[1][q] = @intCast(first[1][at + q]);
+            }
+            for (&g64, 1..) |*g, i| try glue.upload(i * 40 * 8, std.mem.sliceAsBytes(g[0..rows]));
+            for ([_]gpu.DeviceBuffer{ tpos, ktop, lists, ids[0], ids[1] }) |b| try b.fill8(0x55, null);
+            const top: tri_index.TopK = .{ .top = ktop.ptr, .ctx = @ptrCast(@constCast(e)), .run = Top.run, .tiles = tiles };
+            if (graph) try gpu.graph.beginCapture(e.s, .thread_local);
+            try tri_index.topkSelectPruned(t, whole.dk.ptr + at * n * 8, n, whole.dt.ptr + at * nt * 8, k, vis_at, ids[0].ptr, bufs, top, rows, n);
+            for (0..2) |rank| // the gathered block: rank 0's rows, rank 1's right behind
+                try tri_index.topkKeysPruned(t, half[rank].dk.ptr + at * h * 8, h, half[rank].dt.ptr + at * nt / 2 * 8, k, lists.ptr + rank * rows * k * 8, bufs, top, rows, h);
+            try tri_index.topkMerge(t, lists.ptr, lists.ptr + rows * k * 8, cut_at, vis_at, k, ids[1].ptr, rows);
+            if (graph) {
+                var g = try gpu.graph.endCapture(e.s);
+                defer g.deinit();
+                var x = try g.instantiate();
+                defer x.deinit();
+                try x.launchOn(e.s);
+                try e.s.synchronize();
+            }
+            const got = try e.gpa.alloc([k]i64, 2 * (R + 1));
+            defer e.gpa.free(got);
+            try download(e, lists, 0, got);
+            for (0..2) |rank| for (0..rows) |q| if (std.mem.indexOfDiff(i64, &half[rank].best[at + q], &got[rank * rows + q])) |j|
+                try r.expect(false, "{d} tiles, {d} rows, kind {d}, rank {d}: key {d} is {x}, host {x}", .{ nt, rows, at + q, rank, j, got[rank * rows + q][j], half[rank].best[at + q][j] });
+            for (got[2 * rows]) |v| try r.expect(v == poison, "{d} tiles, {d} rows: a key past the lists", .{ nt, rows });
+            for (ids, 0..) |b, form| {
+                try download(e, b, 0, got[0 .. R + 1]);
+                for (0..rows) |q| for (got[q], whole.best[at + q], 0..) |v, key, j| {
+                    const c = keyColumn(key);
+                    const want: i64 = if (c < vis[at + q]) c else -1;
+                    if (v != want) try r.expect(false, "{d} tiles, {d} rows, kind {d}, {s}{s}: id {d} is {d}, host {d}", .{ nt, rows, at + q, if (form == 0) "whole row" else "split", if (graph) " replayed" else "", j, v, want });
+                };
+                for (got[rows]) |v| try r.expect(v == poison, "{d} tiles, {d} rows: an id past the rows", .{ nt, rows });
+            }
+            cases += rows;
+        };
+    }
+    r.note("{d} rows: both ranks' keys and the merged ids equal the host's and the whole row's (ties, padding, short halves beside long rows, 1 to 16 rows, eager and replayed)", .{cases});
+    std.debug.print("GATE k bytes=ok rows={d}\n", .{cases});
+    try keySplitTimes(e, t, bufs, .{ .top = ktop.ptr, .ctx = @ptrCast(@constCast(e)), .run = Top.run }, lists, ids[0], vis_at, cut_at, glue);
+}
+
+/// Both forms as a decode round meets them: before every timed launch 64 MiB of other traffic goes through the L2 and MALL
+/// caches and about 40 KB of other kernels' code through the instruction caches. Absolute us between two clock kernels (`empty`:
+/// nothing between them, included in every figure), medians of 21, forms interleaved. today: a rank's half of the rows over the
+/// whole width (the row split's slower rank); today_all: every row; keys, merge: the split by keys, every row.
+fn keySplitTimes(e: *const Env, t: dsv41.tri.Tri, bufs: dsv41.tri_index.PrunedBufs, top: dsv41.tri_index.TopK, lists: gpu.DeviceBuffer, out: gpu.DeviceBuffer, vis_at: u64, cut_at: u64, glue: gpu.DeviceBuffer) !void {
+    const tri_index = dsv41.tri_index;
+    const k = split_k;
+    const R = split_rows;
+    var sweep = try gpu.DeviceBuffer.alloc(e.d, 64 << 20);
+    defer sweep.free();
+    const cap = 2;
+    var dclock = try gpu.DeviceBuffer.alloc(e.d, (1 + 2 * cap) * 8);
+    defer dclock.free();
+    // the code sweep's rows: 40 blocks of 1,024 threads reach every workgroup processor
+    var junk = try gpu.DeviceBuffer.alloc(e.d, 40 * 2048 * 8);
+    defer junk.free();
+    var junk_out = try gpu.DeviceBuffer.alloc(e.d, 40 * 2048 * 8);
+    defer junk_out.free();
+    const jk = try e.gpa.alloc(i64, 40 * 2048);
+    defer e.gpa.free(jk);
+    for (jk, 0..) |*v, i| v.* = indexKey(@floatFromInt(mix(i) % 4096), i % 2048);
+    try junk.upload(0, std.mem.sliceAsBytes(jk));
+    for ([_]usize{ 2048, 4096, 8192 }) |nt| {
+        const n = nt * 64;
+        const h = n / 2;
+        // long streams of scattered scores
+        var vis: [R]usize = undefined;
+        var first: [2][R]usize = undefined;
+        var hv: [2][R]usize = undefined;
+        var score: [R]usize = undefined;
+        var g64: [2][R]i64 = undefined;
+        for (0..R) |q| {
+            vis[q] = n - n / 8 - 101 * q;
+            score[q] = 16 + q;
+            g64[0][q] = @intCast(vis[q]);
+            g64[1][q] = tri_index.keySplitCut(g64[0][q]);
+            first[0][q] = 0;
+            first[1][q] = @intCast(g64[1][q]);
+            for (0..2) |rank| hv[rank][q] = @intCast(tri_index.keySplitVis(g64[0][q], g64[1][q], rank));
+        }
+        for (&g64, 1..) |*g, i| try glue.upload(i * 40 * 8, std.mem.sliceAsBytes(g));
+        var whole = try SplitSide.init(e, n, n, &first[0], &vis, &score);
+        defer whole.deinit(e);
+        var half: [2]SplitSide = undefined;
+        for (&half, 0..) |*s, rank| s.* = try SplitSide.init(e, h, n, &first[rank], &hv[rank], &score);
+        defer for (&half) |*s| s.deinit(e);
+        for ([_]usize{ 3, 4, 5, 6, 8, 12, 16 }) |rows| {
+            const Form = enum { empty, today, today_all, keys, merge };
+            const forms = std.enums.values(Form);
+            var ns: [forms.len][21]u64 = undefined;
+            // the lists the merge reads
+            for (0..2) |rank| try tri_index.topkKeysPruned(t, half[rank].dk.ptr, h, half[rank].dt.ptr, k, lists.ptr + rank * rows * k * 8, bufs, top, rows, h);
+            for (0..24) |i| for (0..forms.len) |j| {
+                const f = forms[(i + j) % forms.len];
+                try gpu.fill8Async(e.d, e.s.handle, sweep.ptr, @truncate(i), 64 << 20);
+                try e.o.topkI64(e.s, junk.ptr, 2048, 40, 2048, k, junk_out.ptr);
+                try e.o.topkIndices(e.s, junk.ptr, 4096, 40, 4096, 2048, bufs.every, junk_out.ptr);
+                try tri_index.topkSelect(t, junk.ptr, 512, k, bufs.every, junk_out.ptr, top, 40, 512);
+                try e.o.gpuClock(e.s, dclock.ptr, 0, true, cap);
+                switch (f) {
+                    .empty => {},
+                    .today, .today_all => try tri_index.topkSelectPruned(t, whole.dk.ptr, n, whole.dt.ptr, k, vis_at, out.ptr, bufs, top, if (f == .today) (rows + 1) / 2 else rows, n),
+                    // (rank 1's list goes where it is already: the merge's input stays the same)
+                    .keys => try tri_index.topkKeysPruned(t, half[1].dk.ptr, h, half[1].dt.ptr, k, lists.ptr + rows * k * 8, bufs, top, rows, h),
+                    .merge => try tri_index.topkMerge(t, lists.ptr, lists.ptr + rows * k * 8, cut_at, vis_at, k, out.ptr, rows),
+                }
+                try e.o.gpuClock(e.s, dclock.ptr, 1, false, cap);
+                var c: [1 + 2 * cap]u64 = undefined;
+                try download(e, dclock, 0, c[0..]);
+                if (i >= 3) ns[@backingInt(f)][i - 3] = c[3] - c[1]; // (the first ones load code)
+            };
+            var us: [forms.len]f64 = undefined;
+            for (&ns, &us) |*x, *m| {
+                std.mem.sort(u64, x, {}, std.sort.asc(u64));
+                m.* = @as(f64, @floatFromInt(x[x.len / 2])) / 1e3;
+            }
+            // (saved: selection alone; the scoring's half width and the wider exchange are not in it)
+            std.debug.print("key_split time: tiles {d} rows {d} empty_us {d:.1} today_us {d:.1} today_all_us {d:.1} keys_us {d:.1} merge_us {d:.1} saved_us {d:.1}\n", .{ nt, rows, us[0], us[1], us[2], us[3], us[4], us[1] + us[0] - us[3] - us[4] });
+        }
+    }
+}
+
 // ---- the profile clock
 
 fn clock(r: *Receipt, e: *const Env) !void {
@@ -1775,6 +2047,7 @@ pub fn main(init: std.process.Init) !u8 {
     try r.run("markov_race", markovRace, &env);
     try r.run("draft_conf", draftConf, &env);
     try r.run("index_tiles", indexTiles, &env);
+    try r.run("key_split", keySplit, &env);
     try r.run("clock", clock, &env);
     try r.run("hipblas_fp64", hipblas, &env);
     try r.run("exl3_bindings", exl3Bindings, &env);
