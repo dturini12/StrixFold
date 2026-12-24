@@ -3,10 +3,11 @@
 //! ranks exchange them, and the 512 best of the two lists are the full selection's: every key is unique, and the order
 //! inside a part does not change when one constant is added to its columns. This file is the arithmetic of the cut.
 const std = @import("std");
+const tri_index = @import("tri_index.zig");
 
-/// The indexer's key tile (tri_index.tile). A cut inside a tile would give rank 0 dead keys whose columns are visible in
+/// The indexer's key tile. A cut inside a tile would give rank 0 dead keys whose columns are visible in
 /// the whole row, and rank 1 keys at other positions of a tile, whose score's rounding order may differ.
-pub const tile = 64;
+pub const tile = tri_index.tile;
 /// The rows and the least keys a row (a layer's part of the context bucket) that split by keys; else the row split. At 2
 /// rows the row split is as fast. Under 131,072 keys a part is at most 512 tiles, whose selection takes other kernels
 /// than the full row's. A row that is no power of two (a context cap's bucket: 524,263 keys) keeps the row split too:
@@ -25,7 +26,7 @@ pub fn takes(rows: usize, nb: usize) bool {
 /// The visible keys of a row whose stream's deepest row in the round sees `deepest` that rank 0 scores: half, on a tile
 /// edge. One cut a stream, not a row: aux.index_dec loads a tile once for the rows that share its first pool row.
 pub fn cut(deepest: usize) usize {
-    return std.mem.alignForward(usize, (deepest + 1) / 2, tile);
+    return @intCast(tri_index.keySplitCut(@intCast(deepest)));
 }
 
 /// The keys a row either part is scored over, in a round of `nb` keys a row: no part of a row is larger.
@@ -37,7 +38,7 @@ pub fn width(nb: usize) usize {
 pub const Part = struct { first: usize, vis: usize };
 
 pub fn part(vis: usize, at: usize, rank: usize) Part {
-    return if (rank == 0) .{ .first = 0, .vis = @min(vis, at) } else .{ .first = at, .vis = vis -| at };
+    return .{ .first = if (rank == 0) 0 else at, .vis = @intCast(tri_index.keySplitVis(@intCast(vis), @intCast(at), rank)) };
 }
 
 /// Every row's part on `rank`, from its stream's first pool row (base) and visible keys: the pool row its columns start
@@ -232,4 +233,43 @@ test "a shared round of one long and one short stream: both ranks' parts of ever
             try std.testing.expectEqualSlices(i64, &want, &got);
         }
     };
+}
+
+test "rows of 0, 1, 63, 64 and 65 visible keys on both ranks: rank 1 sees none before the 65th, and the merge is the row's" {
+    const F = struct {
+        fn any(c: usize) u32 {
+            return @truncate((c *% 0x9e3779b97f4a7c15 >> 37) & 0xffff);
+        }
+    };
+    const k = 512;
+    const nb = 2048;
+    const w = width(nb);
+    const vis = [_]i64{ 0, 1, 63, 64, 65 };
+    // streams of their own, then rows of one stream, whose deepest sets the cut
+    for ([_][5]i64{ .{ 0, 4096, 8192, 12288, 16384 }, @splat(4096) }, 0..) |base, shared| {
+        var pb: [2][5]i64 = undefined;
+        var pv: [2][5]i64 = undefined;
+        var pc: [2][5]i64 = undefined;
+        for (0..2) |rank| parts(rank, &base, &vis, &pb[rank], &pv[rank], &pc[rank]);
+        const cuts: [5]i64 = if (shared == 1) @splat(64) else .{ 0, 64, 64, 64, 64 };
+        try std.testing.expectEqualSlices(i64, &cuts, &pc[0]);
+        try std.testing.expectEqualSlices(i64, &cuts, &pc[1]);
+        try std.testing.expectEqualSlices(i64, &.{ 0, 1, 63, 64, 64 }, &pv[0]);
+        try std.testing.expectEqualSlices(i64, &.{ 0, 0, 0, 0, 1 }, &pv[1]);
+        for (0..5) |r| {
+            try std.testing.expect(pb[0][r] == base[r] and pb[1][r] == base[r] + cuts[r]);
+            var both: [2 * k]i64 = undefined;
+            for (0..2) |rank| {
+                var half: [w]i64 = undefined;
+                scored(F.any, .{ .first = @intCast(pb[rank][r] - base[r]), .vis = @intCast(pv[rank][r]) }, w, &half);
+                std.mem.sort(i64, &half, {}, std.sort.desc(i64));
+                for (both[rank * k ..][0..k], half[0..k]) |*o, x| o.* = if (x == pad or rank == 0) x else x - pc[rank][r];
+                if (pv[rank][r] == 0) try std.testing.expect(std.mem.allEqual(i64, both[rank * k ..][0..k], pad)); // padding, never offset
+            }
+            var got: [k]i64 = undefined;
+            select(&both, k, @intCast(vis[r]), &got);
+            // fewer keys than are picked: every visible column, then -1
+            for (got, 0..) |id, j| try std.testing.expectEqual(if (j < vis[r]) @as(i64, @intCast(j)) else -1, id);
+        }
+    }
 }
