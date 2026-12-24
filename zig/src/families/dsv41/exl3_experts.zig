@@ -593,6 +593,11 @@ pub const SplitRows = struct {
         return x.layers != 0 or x.drafter != 0;
     }
 
+    /// Whether the setting is refused beside `fused` (TF_DS_EXPERTS_FUSED): at 0 every call splits already.
+    pub fn idle(x: SplitRows, fused: ?[]const u8) bool {
+        return x.on() and std.mem.eql(u8, fused orelse return false, "0");
+    }
+
     /// Whether a call of r rows splits, from `least` on: never a table that holds an expert under 3 bits (K2 6). At 2 bits
     /// the two launches gained nothing at any row count (measured 2026-12-23).
     pub fn takes(least: usize, ex: weights.Experts, r: usize) bool {
@@ -749,6 +754,12 @@ test "TF_DS_EXPERTS_SPLIT_ROWS: the setting, and which calls split" {
     try std.testing.expectEqual(SplitRows{ .drafter = 63 }, try SplitRows.parse("0,63"));
     try std.testing.expectEqual(SplitRows{ .layers = 1 }, try SplitRows.parse("1,0"));
     for ([_][]const u8{ "12", "1", ",", "12,", ",8", "12,8,4", "64,0", "0,64", "-1,0", "+1,0", "a,b", "12, 8", "012,0", "1_2,0" }) |s| try std.testing.expectError(error.BadSetting, SplitRows.parse(s));
+    // refused only when on beside TF_DS_EXPERTS_FUSED=0
+    for ([_][]const u8{ "12,8", "0,8", "12,0" }) |s| {
+        const x = try SplitRows.parse(s);
+        try std.testing.expect(x.idle("0") and !x.idle("1") and !x.idle("") and !x.idle(null));
+    }
+    for ([_][]const u8{ "0", "0,0" }) |s| try std.testing.expect(!(try SplitRows.parse(s)).idle("0"));
     var ex: weights.Experts = undefined;
     const Bits = struct { gu: [2]u32, d: [2]u32, splits: bool };
     // 3-bit experts with the shared one's 4 and 5; the drafter's; 2 and 2.5 bits, alone or beside others
