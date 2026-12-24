@@ -51,6 +51,10 @@ for rank in 0 1; do
   for v in 12 1 , 12, ,8 64,0 0,64 12,8,4 check 012,8; do
     check "EXPERTS_SPLIT_ROWS=$v refused (rank $rank)" 1 "EXPERTS_SPLIT_ROWS must be 0 or L,D, each a whole number of rows from 0 to 63, not $v" $rank EXPERTS_SPLIT_ROWS=$v
   done
+  for v in 0 0,0; do
+    check "EXPERTS_SPLIT_ROWS=$v is off (rank $rank)" 0 '' $rank EXPERTS_SPLIT_ROWS=$v
+    check "EXPERTS_SPLIT_ROWS=$v beside EXPERTS_FUSED=0 is off (rank $rank)" 0 '' $rank EXPERTS_SPLIT_ROWS=$v EXPERTS_FUSED=0
+  done
   check "beside EXPERTS_FUSED=0 refused (rank $rank)" 1 "EXPERTS_SPLIT_ROWS must be 0" $rank EXPERTS_SPLIT_ROWS=12,8 EXPERTS_FUSED=0
 done
 

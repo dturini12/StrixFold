@@ -196,10 +196,11 @@ pub fn deviceGaveUp(shared: *Shared, rank: u32, q: u64, nslot: u32, what: []cons
 /// One line about a proxy exchange, a failure (`outcome` the error) or past the warn threshold, and the peer's arrival.
 fn logExchange(w: *const wire.Wire, rank: u32, cable: u8, q: u64, site: u32, bytes: usize, t0: u64, outcome: []const u8) void {
     var buf: [48]u8 = undefined;
+    const why = w.reason();
     const arrival = if (w.peer_wait_ns == wire.never_arrived) "peer not arrived" else std.fmt.bufPrint(&buf, "peer arrived after {d} ms", .{w.peer_wait_ns / std.time.ns_per_ms}) catch "";
     std.log.warn("collectives: rank {d} proxy cable {d} exchange of gather {d} ({s} layer {d}, {d} bytes) after {d} ms: {s}{s}{s}; {s}", .{
         rank, cable, q, phaseName(site), site & 0xffff, bytes, (wire.monotonicNs() -| t0) / std.time.ns_per_ms, outcome,
-        if (w.status() != null) " " else "", if (w.status() != null) std.mem.sliceTo(&w.why, 0) else "", arrival,
+        if (why.len > 0) " " else "", why, arrival,
     });
 }
 

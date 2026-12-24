@@ -110,8 +110,10 @@ pub const Wire = struct {
     state: std.atomic.Value(u32) = .init(0),
     /// set while a call is inside exchange, so close can wait for it after aborting it
     busy: std.atomic.Value(u32) = .init(0),
-    /// the first failure's description, for the log
+    /// the first failure's description, for the log: read through reason()
     why: [96]u8 = @splat(0),
+    /// set once `why` is whole: the state is already set while it is being written
+    why_set: std.atomic.Value(u32) = .init(0),
     /// how long the last call waited for the peer's first byte (never_arrived: it did not come); caller's thread only
     peer_wait_ns: u64 = 0,
     trace: ?*Trace = null,
@@ -167,6 +169,11 @@ pub const Wire = struct {
         return if (s == .ok) null else stateError(s);
     }
 
+    /// The first failure's description; empty without one, and while another thread is still writing it. Any thread.
+    pub fn reason(w: *const Wire) []const u8 {
+        return if (w.why_set.load(.acquire) != 0) std.mem.sliceTo(&w.why, 0) else "";
+    }
+
     /// Fails the call in flight and every later one with Aborted (unless already failed) and shuts the sockets down,
     /// so the peer's call fails with PeerLost. Idempotent; any thread.
     pub fn abort(w: *Wire) void {
@@ -177,6 +184,7 @@ pub const Wire = struct {
         if (w.state.cmpxchgStrong(0, @backingInt(errorState(e)), .acq_rel, .acquire) == null) {
             const n = @min(why.len, w.why.len - 1);
             @memcpy(w.why[0..n], why[0..n]);
+            w.why_set.store(1, .release);
             for (w.fds[0..w.links]) |fd| {
                 if (fd >= 0) _ = c.shutdown(fd, linux.SHUT.RDWR);
             }
@@ -586,6 +594,20 @@ test "abort from another thread ends a waiting call; the peer then loses its lin
     try testing.expect(monotonicNs() - t0 < 2 * std.time.ns_per_s);
     t.join();
     try testing.expectError(error.PeerLost, w1.exchange(1, &buf, &in));
+}
+
+test "a failure's description is empty until it is whole" {
+    var w: Wire = .{ .rank = 0, .epoch = @splat(0), .opt = .{} };
+    try std.testing.expectEqualStrings("", w.reason());
+    // another thread's failure between its state and its text
+    w.state.store(@backingInt(State.aborted), .release);
+    @memcpy(w.why[0..3], "abo");
+    try std.testing.expectEqual(@as(?Error, error.Aborted), w.status());
+    try std.testing.expectEqualStrings("", w.reason());
+    var v: Wire = .{ .rank = 0, .epoch = @splat(0), .opt = .{} };
+    v.abort();
+    v.fail(error.Timeout, "a later failure");
+    try std.testing.expectEqualStrings("aborted", v.reason());
 }
 
 test "a peer from another session is refused" {
