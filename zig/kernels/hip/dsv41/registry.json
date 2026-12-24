@@ -315,6 +315,15 @@
    ]
   },
   {
+   "source": "aux_keysplit.hip",
+   "owner": "the index selection split by keys",
+   "kit": "dsv41",
+   "kernels": [
+    {"id": "aux.topk_keys_tiles", "symbol": "tf_ds_aux_topk_keys_tiles", "block": [1024, 1, 1], "numerics": "exact"},
+    {"id": "aux.topk_merge", "symbol": "tf_ds_aux_topk_merge", "block": [1024, 1, 1], "numerics": "exact"}
+   ]
+  },
+  {
    "source": "dense.hip",
    "owner": "p-par",
    "kit": "dsv41",

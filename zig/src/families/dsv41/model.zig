@@ -31,6 +31,7 @@ const blas = @import("blas.zig");
 const comm_mod = @import("comm.zig");
 const coll = @import("coll.zig");
 const index_rows = @import("prefill_index_rows.zig");
+const index_keys = @import("index_keys.zig");
 const fan_mod = @import("fan.zig");
 /// HIP builds: kernel sets from the AMD kit (CUDA builds never reference it).
 const hip_load = @import("hip_load.zig");
@@ -274,6 +275,7 @@ pub const Model = struct {
     dense_fuse: index_rows.Mode = .off, // TF_DS_DENSE_FUSE: wo_a and wo_b of a decode window in one launch (HIP; rank-local, the same bits)
     experts_split: exl3_experts.SplitRows = .{}, // TF_DS_EXPERTS_SPLIT_ROWS: expert launches by row count (HIP; rank-local, the same bits)
     round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: decode rounds' index selection split by rows (HIP TP2)
+    split_keys: index_rows.Mode = .off, // TF_DS_INDEX_SPLIT_KEYS: that split by keys in the layers before the candidate source (index_keys.zig)
     index_dec: index_rows.Mode = .off, // TF_DS_INDEX_DEC: decode rounds' index scoring on aux.index_dec (HIP)
     index_dec_rows: usize = tri_index.dec_rows_default, // TF_DS_INDEX_DEC_ROWS: from this many rows a rank's call
     tile_select: index_rows.Mode = .off, // TF_DS_INDEX_TILE_SELECT: decode rounds' index tiles without the full sort (HIP; rank-local, the same bits)
@@ -495,6 +497,11 @@ pub const Model = struct {
             std.log.err("dsv41: TF_DS_ROUND_INDEX_ROWS needs a TP2 HIP build", .{});
             return error.BadSetting;
         }
+        m.split_keys = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_INDEX_SPLIT_KEYS")) |v| std.mem.span(v) else null);
+        if (m.split_keys != .off and m.round_index == .off) {
+            std.log.err("dsv41: TF_DS_INDEX_SPLIT_KEYS needs TF_DS_ROUND_INDEX_ROWS, whose split the other rounds and layers keep", .{});
+            return error.BadSetting;
+        }
         m.index_dec = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_INDEX_DEC")) |v| std.mem.span(v) else null);
         m.index_dec_rows = try tri_index.decRowsSetting(if (std.c.getenv("TF_DS_INDEX_DEC_ROWS")) |v| std.mem.span(v) else null);
         if (m.index_dec != .off and gpu.backend != .hip) {
@@ -664,6 +671,10 @@ pub const Model = struct {
                     return error.BadSetting;
                 };
             }
+            if (m.split_keys != .off and !tri_index.keySplitTakes(.{ .set = &m.set, .stream = m.stream, .aux = &m.aux }, index_keys.width(index_keys.min_keys), c.index_topk)) {
+                std.log.err("dsv41: TF_DS_INDEX_SPLIT_KEYS needs a kit with aux.topk_keys_tiles and aux.topk_merge and index in TF_DS_AUX", .{});
+                return error.BadSetting;
+            }
             var nb: [32]u8 = undefined;
             std.log.info("dsv41: w-tri's HIP kernels in place of Triton: {s} (TF_DS_AUX)", .{m.aux_which.name(&nb)});
             // every specialization these weights reach, now rather than at its first launch (the sets hold only the
@@ -747,7 +758,7 @@ pub const Model = struct {
             std.log.err("TF_DS_PREFILL_INDEX_ROWS requires DMA-BUF RDMA on both ranks", .{});
             return error.BadSetting;
         }
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys, .round_index = m.round_index, .index_dec = m.index_dec, .tile_select = m.tile_select, .round_engram = m.round_engram, .dense_fuse = m.dense_fuse, .experts_split = m.experts_split };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys, .round_index = m.round_index, .split_keys = m.split_keys, .index_dec = m.index_dec, .tile_select = m.tile_select, .round_engram = m.round_engram, .dense_fuse = m.dense_fuse, .experts_split = m.experts_split };
         m.eng.round_rows = o.round_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)
@@ -1012,6 +1023,7 @@ pub const Model = struct {
             .draft_head = m.draft_head,
             .index_dec = m.index_dec,
             .index_dec_rows = m.index_dec_rows,
+            .split_keys = m.split_keys,
         });
         return id;
     }
@@ -1053,6 +1065,7 @@ pub const Model = struct {
         draft_head: draft.HeadRows = .off, // TF_DS_DRAFT_HEAD_ROWS: " draft_head_rows=check" last (the check gathers twice; 1 changes no gather)
         index_dec: index_rows.Mode = .off, // TF_DS_INDEX_DEC: " index_dec=1|check" and " index_dec_rows=N" last, only when on
         index_dec_rows: usize = tri_index.dec_rows_default,
+        split_keys: index_rows.Mode = .off, // TF_DS_INDEX_SPLIT_KEYS: " index_split_keys=1|check" last, only when on
     };
 
     pub const plan_text_max = 768; // the longest planText, every optional setting in it
@@ -1089,6 +1102,13 @@ pub const Model = struct {
             .split => try std.fmt.bufPrint(&db, " index_dec=1 index_dec_rows={d}", .{p.index_dec_rows}),
             .check => try std.fmt.bufPrint(&db, " index_dec=check index_dec_rows={d}", .{p.index_dec_rows}),
         };
+        // (one word with the last: a format call takes 32 arguments at most)
+        var tb: [80]u8 = undefined;
+        const tail = switch (p.split_keys) {
+            .off => dec,
+            .split => try std.fmt.bufPrint(&tb, "{s} index_split_keys=1", .{dec}),
+            .check => try std.fmt.bufPrint(&tb, "{s} index_split_keys=check", .{dec}),
+        };
         return std.fmt.bufPrint(buf, "drafts={} engram={} graphs={} pool={d}{s} streams={d} round_rows={d} chunk_rows={d} replay_floor={} aux={s} {s} engram_rows={} deploy={s} bundle={s} conf={s} kv={s} strict={}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
             p.drafts,       p.engram, p.graphs,  p.pool,  ctx, p.streams,  p.round_rows, chunk_rows,
             p.replay_floor, p.aux,    p.gather,  p.engram_rows, p.deploy, p.bundle, p.conf,
@@ -1101,7 +1121,7 @@ pub const Model = struct {
             ri,
             re,
             if (p.draft_head == .check) " draft_head_rows=check" else "",
-            dec,
+            tail,
         });
     }
 
@@ -2038,7 +2058,7 @@ pub const Model = struct {
         try m.coll.check();
         if (m.rd.head == .check) try m.checkHeadArgmax(R);
         if (m.dense_fuse == .check) try round.checkDenseFuse(e, &m.rd);
-        if (m.round_index == .check) try round.checkIndexRows(e, &m.rd);
+        if (m.round_index == .check or m.split_keys == .check) try round.checkIndexRows(e, &m.rd);
         if (m.round_engram == .check) try round.checkEngramRows(e, &m.rd);
         if (m.index_dec == .check) try round.checkIndexDec(e, &m.rd);
         if (m.tile_select == .check) try round.checkTileSelect(e, &m.rd);
@@ -2295,6 +2315,12 @@ test "TF_DS_HEAD_ARGMAX: unset/1 is the default (stock plan), 0 and check change
     try std.testing.expectEqualStrings(stock ++ " index_dec=1 index_dec_rows=3", try Model.planText(&buf, p));
     p.index_dec = .check;
     try std.testing.expectEqualStrings(stock ++ " index_dec=check index_dec_rows=3", try Model.planText(&buf, p));
+    // TF_DS_INDEX_SPLIT_KEYS: ranks that differ in it would stall a gather: the last word when on, nothing when off
+    p.split_keys = .split;
+    try std.testing.expectEqualStrings(stock ++ " index_dec=check index_dec_rows=3 index_split_keys=1", try Model.planText(&buf, p));
+    p.index_dec = .off;
+    p.split_keys = .check;
+    try std.testing.expectEqualStrings(stock ++ " index_split_keys=check", try Model.planText(&buf, p));
 }
 
 test "the handshake's plan text is the stock one with sf-disk off, and says disk=1, edit= and image_tokens= only when set" {
@@ -2374,8 +2400,9 @@ test "the longest plan text, every optional setting in it, fits Model.open's buf
         .draft_head = .check,
         .index_dec = .check,
         .index_dec_rows = 16,
+        .split_keys = .check,
     });
-    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 head_argmax=check round_index_rows=check round_engram_rows=check draft_head_rows=check index_dec=check index_dec_rows=16"));
+    try std.testing.expect(std.mem.endsWith(u8, text, " disk=1 edit=" ++ id16 ++ " hc_inline=1 image_tokens=65536 prefill_index_rows=check prefill_index_min_keys=16777216 engram_pipe=1 prefill_moe_atomic=1 reply_states=1 head_argmax=check round_index_rows=check round_engram_rows=check draft_head_rows=check index_dec=check index_dec_rows=16 index_split_keys=check"));
 }
 
 test "TF_DS_HC_INLINE is resolved before any Round: off keeps the stock plan and namespace, on changes both" {

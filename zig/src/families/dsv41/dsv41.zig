@@ -86,6 +86,7 @@ test {
     refAll(exl3_linear);
     refAll(tri_norm);
     refAll(tri_index);
+    refAll(@import("index_keys.zig"));
     refAll(tri_attn);
     refAll(tri_markov);
     refAll(tri_hc);

@@ -65,6 +65,9 @@ pub const TopkTilesArgs = extern struct { keys: u64, tpos: u64, vis: u64, out: u
 pub const topk_tiles_block = 1024;
 pub const topk_tiles_max_k = 512;
 
+/// tf_ds_aux_topk_merge_args: two ranks' best keys lo, hi int64 [rows, k] into the row's ids (tri_index.topkMerge).
+pub const TopkMergeArgs = extern struct { lo: u64, hi: u64, cut: u64, vis: u64, out: u64, rows: i32, k: i32 };
+
 /// tf_ds_aux_gate_args: out fp32 [rows, ne] = x bf16 [rows, 5120] . w fp16 [ne, 5120]^T. flags 0.
 pub const GateArgs = extern struct { x: u64, w: u64, out: u64, rows: i32, ne: i32, flags: i32 = 0, pad0: i32 = 0 };
 
@@ -210,6 +213,8 @@ pub const Aux = struct {
     hc_finish: ?gpu.Function = null, // 0-ULP HIP _hc_finish (single X pass, 10-VGPR cc cache)
     hc_partial: ?gpu.Function = null, // 0-ULP row-tiled HIP _hc_partial (32 rows/WG)
     topk_i64_tiles: ?gpu.Function = null, // fused tile-gather + topk_i64 + finish (k <= 512)
+    topk_keys_tiles: ?gpu.Function = null, // the same gather and top-k, the keys themselves by column (tri_index.topkKeysPruned)
+    topk_merge: ?gpu.Function = null, // two ranks' best keys into a row's ids (tri_index.topkMerge)
     gate: ?gpu.Function = null, // aux.gate_logits, ne a multiple of 64 (the router)
     gate32: ?gpu.Function = null, // aux.gate_logits, ne = 32 (the indexer's head weights)
     rope: ?gpu.Function = null,
