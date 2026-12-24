@@ -854,7 +854,7 @@ fn fakeEntry(a: std.mem.Allocator, comptime P: type, id: []const u8, k2: usize, 
     };
 }
 
-test "TF_DS_DENSE_KERNEL: off launches today's kernels whatever forms the kit holds; a form replaces K2 8, 10 and 12 at both warps and the pair; rows is rp to 8 rows (8 warps: 12), r above" {
+test "TF_DS_DENSE_KERNEL: off launches today's kernels whatever forms the kit holds; a form replaces K2 8, 10 and 12 at both warps and the pair; rows is rp to 8 rows, r above" {
     const saved = gpu.launch.before;
     defer gpu.launch.before = saved;
     gpu.launch.before = record;
@@ -894,8 +894,7 @@ test "TF_DS_DENSE_KERNEL: off launches today's kernels whatever forms the kit ho
                 const lin: weights.Linear = .{ .words = 0x10000, .suh = 0x20000, .svh = 0x30000, .k = 1280, .n = @intCast(shape[0]), .k2 = @intCast(k2) };
                 const call: exl3_linear.Call = .{ .layer = lin, .x = 0x1000, .ldx = 1280, .x_dtype = .bf16, .xh = 0x2000, .y = 0x3000, .ldy = @intCast(lin.n), .y_dtype = .bf16, .counters = 0x4000 };
                 try std.testing.expectEqual(@as(u32, @intCast(shape[1])), exl3_linear.plan(lin.k, lin.n).wk);
-                const last_rp: usize = if (shape[1] == 8) 12 else 8;
-                const want: Form = if (!formed) .off else if (form != .rows) form else if (m <= last_rp) .rp else .r;
+                const want: Form = if (!formed) .off else if (form != .rows) form else if (m <= 8) .rp else .r;
                 try expectPacked(exl3_linear.glinear(&lg, s, &.{call}, m, 0x5000, false, false), .{.{ gpu.Function{ .d = &fake_driver, .handle = @ptrFromInt(H.of(want, false, k2, shape[1])) }, params.Exl3GLinear }});
             };
             if (formed) {

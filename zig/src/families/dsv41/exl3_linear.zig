@@ -111,8 +111,8 @@ pub const Kernels = struct {
     /// The K2 with forms: every dense linear of the served checkpoint but the indexer's one-block wk (K2 16).
     pub const form_k2 = [_]usize{ 8, 10, 12 };
     /// Form.rows: the most rows an rp launch takes, at 4 warps (the pair too) and at 8. gfx1151, K2 10, 2026-12-24: at 4
-    /// warps rp saves 1-4 us of r at 1-8 rows and loses from 9 (cold); at 8 it still gains at 12 and not at 16.
-    pub const rp_rows = [2]usize{ 8, 12 };
+    /// warps rp saves 1-4 us of r at 1-8 rows and loses from 9 (cold); at 8 warps the same (cold, 9 and 12 rows: 1.5-2 us).
+    pub const rp_rows = [2]usize{ 8, 8 };
 
     module: gpu.Module,
     rot_many: gpu.Function,
