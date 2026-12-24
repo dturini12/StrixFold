@@ -301,6 +301,51 @@ pub fn topkSelectPruned(t: Tri, keys: u64, ks: usize, tmax: u64, k: usize, vis: 
     try topkSelect(t, bufs.cand, k * tile, k, vis, out, top, rows, k * tile);
 }
 
+/// Where a row of `vis` visible keys is cut for a selection split by keys: rank 0 scores columns [0, cut), rank 1 [cut, vis).
+/// On a tile's edge, so no tile holds keys of both halves, and neither half is wider than half of a bucket of whole tiles.
+pub fn keySplitCut(vis: i64) i64 {
+    return @divTrunc(vis + 2 * tile - 1, 2 * tile) * tile;
+}
+
+/// Rank 0's or rank 1's visible keys of that row: a row that ends inside its first tile leaves rank 1 none.
+pub fn keySplitVis(vis: i64, cut: i64, rank: usize) i64 {
+    return if (rank == 0) @min(vis, cut) else @max(vis - cut, 0);
+}
+
+/// Whether halves of n keys can select by topkKeysPruned and topkMerge: the kernels are there and the row prunes (an
+/// unpruned row's dead tiles hold keys, not padding).
+pub fn keySplitTakes(t: Tri, n: usize, k: usize) bool {
+    const x = t.aux orelse return false;
+    return x.topk_keys_tiles != null and x.topk_merge != null and k == tri_aux.topk_tiles_max_k and prunes(n, k);
+}
+
+/// topkSelectPruned's two steps over a rank's half of a row (n keys, columns from 0), but the k best keys themselves, int64
+/// [R, k] into out: ascending columns, INT64_MIN past the live keys.
+pub fn topkKeysPruned(t: Tri, keys: u64, ks: usize, tmax: u64, k: usize, out: u64, bufs: PrunedBufs, top: TopK, rows: usize, n: usize) !void {
+    if (!keySplitTakes(t, n, k)) return error.NoKeySplitKernels;
+    const nt = tri.cdiv(n, tile);
+    if (top.tiles and tileTakes(n, k)) {
+        try topkRunFinish(t, tmax, nt, k, bufs.every, bufs.tpos, top, rows, nt);
+    } else try topkSelect(t, tmax, nt, k, bufs.every, bufs.tpos, top, rows, nt);
+    try topkKeysTiles(t, keys, ks, k, out, bufs, rows, n);
+}
+
+/// The k best keys of the tiles in bufs.tpos.
+pub fn topkKeysTiles(t: Tri, keys: u64, ks: usize, k: usize, out: u64, bufs: PrunedBufs, rows: usize, n: usize) !void {
+    const f = (t.aux orelse return error.NoKeySplitKernels).topk_keys_tiles orelse return error.NoKeySplitKernels;
+    const a: tri_aux.TopkTilesArgs = .{ .keys = keys, .tpos = bufs.tpos, .vis = 0, .out = out, .ks = @intCast(ks), .rows = @intCast(rows), .n = @intCast(n), .k = @intCast(k) };
+    try t.runHipBlock("aux.topk_keys_tiles", f, .{ u(rows), 1, 1 }, tri_aux.topk_tiles_block, a);
+}
+
+/// Both halves' lists (topkKeysPruned's: rank 0's lo, rank 1's hi) into the ids topkSelectPruned gives over the whole row:
+/// hi's columns move up by cut [R] (keySplitCut) here and nowhere else; vis [R] is the whole row's.
+pub fn topkMerge(t: Tri, lo: u64, hi: u64, cut: u64, vis: u64, k: usize, out: u64, rows: usize) !void {
+    const f = (t.aux orelse return error.NoKeySplitKernels).topk_merge orelse return error.NoKeySplitKernels;
+    std.debug.assert(k <= tri_aux.topk_tiles_max_k);
+    const a: tri_aux.TopkMergeArgs = .{ .lo = lo, .hi = hi, .cut = cut, .vis = vis, .out = out, .rows = @intCast(rows), .k = @intCast(k) };
+    try t.runHipBlock("aux.topk_merge", f, .{ u(rows), 1, 1 }, tri_aux.topk_tiles_block, a);
+}
+
 /// score_keys: fp32 scores [R, n] (contiguous) -> out [R, n] int64 keys; tmax: each 64-key tile's largest [R, cdiv(n, 64)].
 pub fn scoreKeys(t: Tri, score: u64, tmax: ?u64, out: u64, rows: usize, n: usize) !void {
     try t.run("_score_keys", .{ u(rows), tri.cdiv(n, 1024), 1 }, &.{
@@ -452,6 +497,57 @@ test "TF_DS_INDEX_TILE_SELECT: 2,048 and 4,096 tiles leave _topk_sel, with the 8
             try std.testing.expectEqualDeep(a.args, b.args);
         }
     };
+}
+
+test "a row's cut for a selection split by keys: a tile's edge, both halves within half a bucket, every key once" {
+    for ([_]i64{ 131072, 262144, 524288 }) |n| {
+        var v: i64 = 0;
+        while (v <= n) : (v += if (v < 2000 or v > n - 2000 or @abs(v - @divExact(n, 2)) < 2000) 1 else 997) {
+            const cut = keySplitCut(v);
+            const lo = keySplitVis(v, cut, 0);
+            const hi = keySplitVis(v, cut, 1);
+            try std.testing.expect(@mod(cut, tile) == 0 and cut >= 0 and cut <= @divExact(n, 2) and lo >= 0 and hi >= 0 and hi <= @divExact(n, 2));
+            try std.testing.expect(lo + hi == v and (hi == 0 or lo == cut) and lo - hi <= 2 * tile);
+        }
+    }
+}
+
+test "topkKeysPruned and topkMerge: today's tile choice at the half's width, then the two kernels; refused without them" {
+    const F = struct {
+        fn run(_: ?*anyopaque, _: Tri, _: u64, _: usize, _: usize, _: usize, _: usize, _: u64) anyerror!void {}
+    };
+    const f: gpu.Function = undefined; // a logging Tri launches nothing
+    const aux: tri_aux.Aux = .{ .topk_i64_tiles = f, .topk_keys_tiles = f, .topk_merge = f };
+    const bufs: PrunedBufs = .{ .tpos = 0x1000, .cand = 0, .every = 0x3000 };
+    for ([_]usize{ 65536, 131072, 262144 }) |h| for ([_]bool{ false, true }) |tiles| for (1..17) |rows| {
+        var logs: [2]tri.Log = .{ .{ .gpa = std.testing.allocator }, .{ .gpa = std.testing.allocator } };
+        defer for (&logs) |*l| l.deinit();
+        const top: TopK = .{ .top = 0x8000, .run = F.run, .tiles = tiles };
+        const t: Tri = .{ .log = &logs[0], .aux = &aux };
+        try std.testing.expect(keySplitTakes(t, h, 512));
+        try topkKeysPruned(t, 0x4000, h, 0x5000, 512, 0x7000, bufs, top, rows, h);
+        try topkMerge(t, 0x7000, 0x9000, 0xa000, 0xb000, 512, 0xc000, rows);
+        try topkSelectPruned(.{ .log = &logs[1], .aux = &aux }, 0x4000, h, 0x5000, 512, 0x6000, 0x7000, bufs, top, rows, h);
+        const a = logs[0].items.items;
+        const b = logs[1].items.items;
+        try std.testing.expect(a.len == 3 and b.len == 2);
+        try std.testing.expectEqualStrings(b[0].name, a[0].name);
+        try std.testing.expectEqualDeep(b[0].args, a[0].args);
+        try std.testing.expectEqualStrings("aux.topk_keys_tiles", a[1].name);
+        try std.testing.expectEqual([3]u32{ @intCast(rows), 1, 1 }, a[1].grid);
+        var want = logs[1].hipArgs(tri_aux.TopkTilesArgs, 1);
+        want.vis = 0;
+        try std.testing.expectEqual(want, logs[0].hipArgs(tri_aux.TopkTilesArgs, 1));
+        try std.testing.expectEqualStrings("aux.topk_merge", a[2].name);
+        try std.testing.expectEqual(tri_aux.TopkMergeArgs{ .lo = 0x7000, .hi = 0x9000, .cut = 0xa000, .vis = 0xb000, .out = 0xc000, .rows = @intCast(rows), .k = 512 }, logs[0].hipArgs(tri_aux.TopkMergeArgs, 2));
+    };
+    // rows whose halves do not prune, another k, a kit without the kernels
+    const t: Tri = .{ .aux = &aux };
+    try std.testing.expect(!keySplitTakes(t, 32768, 512) and !keySplitTakes(t, 65536, 256));
+    const old: tri_aux.Aux = .{ .topk_i64_tiles = f };
+    try std.testing.expect(!keySplitTakes(.{ .aux = &old }, 65536, 512));
+    try std.testing.expectError(error.NoKeySplitKernels, topkKeysPruned(.{ .aux = &old }, 0x4000, 65536, 0x5000, 512, 0x7000, bufs, .{ .top = 0x8000, .run = F.run }, 4, 65536));
+    try std.testing.expectError(error.NoKeySplitKernels, topkMerge(.{ .aux = &old }, 0x7000, 0x9000, 0xa000, 0xb000, 512, 0xc000, 4));
 }
 
 test "score_keys launches _score_keys as recorded" {
