@@ -81,6 +81,7 @@ pub const Phase = enum(u16) {
     round_index, // TF_DS_ROUND_INDEX_ROWS: an index layer's selected ids of each rank's half of the rows, int64 [half, k]
     round_engram_rows, // TF_DS_ROUND_ENGRAM_ROWS: the ranks' Engram input rows, bf16 [R, engram_wkv.k]
     round_engram_sums, // TF_DS_ROUND_ENGRAM_ROWS: each rank's column half of the projections' sum, bf16 [R, engram_wkv.n / 2]
+    round_index_keys, // TF_DS_INDEX_SPLIT_KEYS: each rank's best keys of its part of every row's keys, int64 [R, k]
     test_only = 0xffff,
 };
 
