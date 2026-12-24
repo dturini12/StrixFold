@@ -63,6 +63,12 @@ onoff() {
 
 onoff DRAFT_CLOCK
 onoff DRAFT_MARGIN
+# one conf, two modes (serve.conf is sourced with RANK set): what the engines' handshake must refuse
+for on in 0 1; do
+  split="case \${RANK:-} in $on) DRAFT_MARGIN=1;; *) DRAFT_MARGIN=0;; esac"
+  check "a conf that turns DRAFT_MARGIN on at rank $on alone: rank $on" 0 'ENV TF_DS_DRAFT_MARGIN=1' '' "$on" "$split"
+  check "a conf that turns DRAFT_MARGIN on at rank $on alone: rank $((1 - on))" 0 'ENV TF_DS_AUX=hip' 'ENV TF_DS_DRAFT_MARGIN=.*' "$((1 - on))" "$split"
+done
 onoff DRAFT_PREFETCH L2_PREFETCH=1
 check "DRAFT_PREFETCH=1 without L2_PREFETCH refused" 1 ".*DRAFT_PREFETCH=1 needs L2_PREFETCH=1.*" 'ENV .*' 0 DRAFT_PREFETCH=1 L2_PREFETCH=0
 onoff DRAFT_HEAD_ROWS

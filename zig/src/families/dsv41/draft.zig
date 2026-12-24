@@ -153,6 +153,14 @@ pub fn switchSetting(v: ?[]const u8) error{BadSetting}!bool {
     return tri_markov.racePartsSetting(v);
 }
 
+/// Whether a rank asked for TF_DS_DRAFT_MARGIN runs with it: a TP2 drafter and a kit with the race's _top2 kernels, else
+/// the confidences alone. Known before the peers' handshake, which compares it (coll.Identity.draft_margin): a rank
+/// without it gathers a zero where the other reads a runner-up.
+pub fn marginMode(asked: bool, drafts: bool, world: u32, ax: *const tri_aux.Aux) bool {
+    return asked and drafts and world == 2 and ax.markov_race != null and ax.markov_race_top2 != null and
+        ax.markov_race_part_top2 != null and ax.markov_race_finish_top2 != null and ax.markov_margin != null;
+}
+
 /// TF_DS_DRAFT_CLOCK=1: each pass's GPU time by phase, from clock kernels on the pass's stream (in its graph too), for
 /// a stderr line a pass. A phase's time runs from the clock before it to its own, summed over the stages.
 pub const Clock = struct {
@@ -568,12 +576,14 @@ pub const Drafter = struct {
         } else std.log.warn("dsv41: TF_DS_MARKOV_RACE_PARTS=1: the kit has no aux.markov_race_part, keeping aux.markov_race", .{});
     }
 
-    /// TF_DS_DRAFT_MARGIN=1, before any pass is captured: a kit without the kernels, or a Markov loop that cannot race,
-    /// keeps the confidences alone.
+    /// marginMode's kernels, before any pass is captured. The peer was told this rank keeps margins: one that cannot
+    /// fails its open, it does not fall back.
     pub fn useMargin(dr: *Drafter, e: *const Engine, a: *prompt.Arena) !void {
         const ax: tri_aux.Aux = if (e.t.aux) |x| x.* else .{};
-        if (!dr.races(e) or ax.markov_race_top2 == null or ax.markov_race_part_top2 == null or ax.markov_race_finish_top2 == null or ax.markov_margin == null)
-            return std.log.warn("dsv41: TF_DS_DRAFT_MARGIN=1: no aux.markov_race_top2 for this drafter, draft depths from the confidences alone", .{});
+        if (!marginMode(true, true, @intCast(e.world), &ax) or !dr.races(e)) {
+            std.log.err("dsv41: TF_DS_DRAFT_MARGIN=1: the drafter's Markov loop cannot keep the margins the handshake named", .{});
+            return error.BadSetting;
+        }
         dr.margin = .{
             .race = ax.markov_race_top2.?,
             .part = ax.markov_race_part_top2.?,
