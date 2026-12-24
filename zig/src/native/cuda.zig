@@ -205,7 +205,8 @@ const Host = struct {
         return x.lone.?(x.family, s, hooks.ctx, hooks.committed, hooks.yield);
     }
 
-    /// The family's backend, each call made with the context current on the calling thread.
+    /// The family's backend, each call made with the context current on the calling thread. Left out on purpose:
+    /// prefill_slice, held and captured, whose settings (sliced passes, COPY_TAIL, RATE_BLEND) this host does not read.
     fn backend(h: *Host) lanes.backend.Backend {
         const v = h.inner.vtable;
         h.vtable = .{

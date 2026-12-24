@@ -312,6 +312,12 @@ const Host = struct {
                     return x.inner.vtable.probabilities.?(x.inner.ptr, s, out);
                 }
             }.f else null,
+            .held = if (v.held != null) struct {
+                fn f(p: *anyopaque, s: *lanes.Stream, out: []u32) anyerror!bool {
+                    const x = bind(p);
+                    return x.inner.vtable.held.?(x.inner.ptr, s, out);
+                }
+            }.f else null,
             .tree = if (v.tree != null) struct {
                 fn f(p: *anyopaque, s: *lanes.Stream, gpa: Allocator) anyerror!?lanes.stream.Held {
                     const x = bind(p);
@@ -505,4 +511,83 @@ test "the default device limit leaves the host its share of a 128 GiB Strix Halo
     const p: Pool = .{ .free = 120 * g, .total = 128 * g, .reserve = try budget.reserveBytes(null, 128 * g), .limit = default_limit, .unified = true };
     try std.testing.expectEqual(p.free - p.reserve, p.room(0));
     try std.testing.expectEqual(@as(u64, 10 * g), p.room(100 * g));
+}
+
+test "the host's table passes on every call its family's backend has" {
+    var h: Host = undefined;
+    var some: lanes.backend.Backend.VTable = undefined; // compared with null, never called
+    const info = @typeInfo(lanes.backend.Backend.VTable).@"struct";
+    inline for (info.field_names, info.field_types) |name, T| @field(some, name) = @ptrFromInt(0x1000 * @as(usize, @alignOf(T)));
+    h.inner = .{ .ptr = undefined, .vtable = &some };
+    try std.testing.expectEqualStrings("", some.dropped(h.backend().vtable) orelse "");
+    // and what the family lacks stays null, for the round loop's own way
+    inline for (info.field_names, info.field_types) |name, T| if (@typeInfo(T) == .optional) {
+        @field(some, name) = null;
+    };
+    const none = h.backend().vtable;
+    inline for (info.field_names, info.field_types) |name, T| if (@typeInfo(T) == .optional) try std.testing.expect(@field(none, name) == null);
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "COPY_TAIL from its variable to the reply's counts, through this host's table" {
+    const gpa = std.testing.allocator;
+    _ = setenv("TF_LANES_COPY_MATCH", "off", 1);
+    _ = setenv("TF_LANES_COPY_TAIL", "0,5", 1);
+    defer _ = unsetenv("TF_LANES_COPY_MATCH");
+    defer _ = unsetenv("TF_LANES_COPY_TAIL");
+    var costs: [16]lanes.config.Cost = undefined;
+    for (&costs, 1..) |*c, w| c.* = .{ .width = @intCast(w), .ms = 30.0 + 5.0 * @as(f64, @floatFromInt(w)) };
+    const Family = struct {
+        fn sure(_: *anyopaque, _: *lanes.Stream, out: []f64) void {
+            for (out, 0..) |*o, j| o.* = 0.99 - 0.01 * @as(f64, @floatFromInt(j));
+        }
+        fn release(_: *anyopaque) void {}
+    };
+    var target: lanes.fake.Fake = .{ .gpa = gpa, .cycle_after = 20, .probe_prompt = 11, .pattern = &.{ 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23 }, .wrong_every = 17, .chance = Family.sure, .chance_ctx = &costs };
+    defer target.deinit();
+    const h = try gpa.create(Host);
+    defer gpa.destroy(h);
+    h.* = .{ .gpa = gpa, .gpu = null, .family = &target, .release = Family.release, .inner = target.backend(), .vtable = undefined, .cfg = undefined, .clock = undefined, .core = undefined, .host = undefined };
+    // the facts dsv41 gives (families/dsv41/lanes.zig facts)
+    try h.serve(std.testing.io, .{ .exact_width = 6, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 5, .window_costs = costs[0..6], .shared_costs = &costs, .streams_exact = true, .hidden_rows = true, .batch_rows = 16, .max_streams = 4, .draft_probabilities = true, .draft_streams = true }, 16, .{ .lanes = 2 }, null, null, null);
+    defer {
+        h.host.stop();
+        h.core.deinit();
+        h.cfg.deinit(gpa);
+    }
+    const Box = struct {
+        tokens: std.ArrayList(u32) = .empty,
+        telemetry: std.ArrayList(u8) = .empty,
+        done: std.atomic.Value(bool) = .init(false),
+        fn event(ctx: *anyopaque, _: api.Id, ev: *const api.Event) void {
+            const b: *@This() = @ptrCast(@alignCast(ctx));
+            switch (ev.*) {
+                .tokens => |t| b.tokens.appendSlice(gpa, t) catch {},
+                .finished => |f| {
+                    b.telemetry.appendSlice(gpa, f.stats.telemetry_json) catch {};
+                    b.done.store(true, .release);
+                },
+                else => {},
+            }
+        }
+    };
+    const Said = struct { copy_tail: u32, tail_found: u64, tail_rounds: u64, tail_kept: u64 };
+    var boxes: [2]Box = @splat(.{});
+    defer for (&boxes) |*b| {
+        b.tokens.deinit(gpa);
+        b.telemetry.deinit(gpa);
+    };
+    const prompt = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5 };
+    for (&boxes, 0..) |*b, i| {
+        try h.host.engine().submit(i + 1, &.{ .prompt = &prompt, .max_tokens = 160 }, .{ .ctx = b, .event = Box.event });
+        while (!b.done.load(.acquire)) std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+        const said = try std.json.parseFromSlice(Said, gpa, b.telemetry.items, .{ .ignore_unknown_fields = true });
+        defer said.deinit();
+        try std.testing.expectEqual(([_]u32{ 0, 5 })[i], said.value.copy_tail);
+        try std.testing.expectEqual(i == 1, said.value.tail_found > 0 and said.value.tail_rounds > 0 and said.value.tail_kept > 0);
+    }
+    try std.testing.expectEqual(@as(usize, 160), boxes[0].tokens.items.len);
+    try std.testing.expectEqualSlices(u32, boxes[0].tokens.items, boxes[1].tokens.items);
 }

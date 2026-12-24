@@ -77,6 +77,16 @@ pub const Backend = struct {
         captured: ?*const fn (ptr: *anyopaque) u64 = null,
         /// The stream left the rounds: free its caches and held drafts.
         release: *const fn (ptr: *anyopaque, s: *Stream) void,
+
+        /// An optional call `inner` has and a table wrapping it (`outer`: an engine host's) does not pass on, else null.
+        /// The round loop goes on without a call that is null, so a host that forgets one turns its feature off unseen.
+        pub fn dropped(inner: *const VTable, outer: *const VTable) ?[]const u8 {
+            const info = @typeInfo(VTable).@"struct";
+            inline for (info.field_names, info.field_types) |name, T| if (@typeInfo(T) == .optional) {
+                if (@field(inner, name) != null and @field(outer, name) == null) return name;
+            };
+            return null;
+        }
     };
 
     pub fn prefill(b: Backend, s: *Stream) !void {
