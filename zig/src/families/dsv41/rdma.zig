@@ -171,7 +171,9 @@ pub const Ring = struct {
     proxy: ?std.Thread = null,
     running: std.atomic.Value(bool) = .init(false),
     failed: std.atomic.Value(bool) = .init(false),
-    why: [128]u8 = @splat(0),
+    why: [128]u8 = @splat(0), // read through failure()
+    /// set once `why` is whole: `failed` is already set while it is being written
+    why_set: std.atomic.Value(bool) = .init(false),
 
     // the metadata block: flags [slots][world], doorbell, sizes [slots], sent [slots], abort word
     fn flags(r: *const Ring) [*]u64 {
@@ -338,15 +340,17 @@ pub const Ring = struct {
         r.fail(why);
     }
 
+    /// The first failure's text, null without one; empty while another thread is still writing it. Any thread.
     pub fn failure(r: *const Ring) ?[]const u8 {
         if (!r.failed.load(.acquire)) return null;
-        return std.mem.sliceTo(&r.why, 0);
+        return if (r.why_set.load(.acquire)) std.mem.sliceTo(&r.why, 0) else "";
     }
 
     fn fail(r: *Ring, why: []const u8) void {
         if (!r.failed.swap(true, .acq_rel)) {
             const n = @min(why.len, r.why.len - 1);
             @memcpy(r.why[0..n], why[0..n]);
+            r.why_set.store(true, .release);
         }
         @atomicStore(u64, r.abortWord(), 1, .release);
     }
@@ -537,6 +541,27 @@ test "every declaration compiles (the GPU and verbs paths run only on the nodes)
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(Ring);
     std.testing.refAllDecls(Kernels);
+}
+test "a ring's failure text is empty until it is whole, and the ring refuses work from the failure on" {
+    var words: [4 * max_ranks + 16]u64 align(std.heap.page_size_min) = @splat(0);
+    var r: Ring = undefined;
+    r.world = 2;
+    r.s = .{ .max_bytes = 64, .slots = 2 };
+    r.meta.mem = std.mem.sliceAsBytes(&words);
+    r.failed = .init(false);
+    r.why_set = .init(false);
+    r.why = @splat(0);
+    try std.testing.expectEqual(@as(?[]const u8, null), r.failure());
+    // another thread's failure between its flag and its text
+    r.failed.store(true, .release);
+    @memcpy(r.why[0..3], "ibv");
+    try std.testing.expectEqualStrings("", r.failure().?);
+    r.failed.store(false, .release);
+    r.why = @splat(0);
+    r.fail("ibv_poll_cq failed");
+    r.fail("a later failure");
+    try std.testing.expectEqualStrings("ibv_poll_cq failed", r.failure().?);
+    try std.testing.expectEqual(@as(u64, 1), r.abortWord().*);
 }
 test "the info a peer reads is a plain extern struct (it crosses the link as bytes)" {
     try std.testing.expectEqual(@as(usize, 144), @sizeOf(Info));
