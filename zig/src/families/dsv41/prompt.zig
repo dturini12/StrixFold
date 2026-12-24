@@ -160,6 +160,7 @@ pub const Engine = struct {
     index_min_keys: usize = index_rows.default_min_keys,
     dense_fuse: index_rows.Mode = .off, // TF_DS_DENSE_FUSE: wo_a and wo_b of a decode window in one launch (groupedPair); check: round.checkDenseFuse
     round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: the ranks split a decode round's index selection by rows
+    split_keys: index_rows.Mode = .off, // TF_DS_INDEX_SPLIT_KEYS: a round_index split's layers before the candidate source by keys (index_keys.zig); check: round.checkIndexRows
     index_dec: index_rows.Mode = .off, // TF_DS_INDEX_DEC (tri_index.decTakes routes by t.aux); check: round.checkIndexDec
     tile_select: index_rows.Mode = .off, // TF_DS_INDEX_TILE_SELECT: decode rounds pick index tiles with the top-k (tri_index.tileTakes); check: round.checkTileSelect
     round_engram: index_rows.Mode = .off, // TF_DS_ROUND_ENGRAM_ROWS: decode rounds exchange the Engram layers' input rows (round.zig engramByRows)

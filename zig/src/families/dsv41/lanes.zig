@@ -642,7 +642,7 @@ const Telemetry = struct {
     full_accepted: u64 = 0,
     eos_drafted: u64 = 0,
     budget_reached: u64 = 0,
-    graphs0: [5]u64 = @splat(0), // the graphs' counters at the request's prefill
+    graphs0: [6]u64 = @splat(0), // the graphs' counters at the request's prefill
 
     /// One verify window of a stream (its end-of-sequence tokens, the reply tokens it had, its budget).
     fn verified(t: *Telemetry, eos: []const u32, emitted: usize, max_new: usize, ids: []const i32, drawn: []const u32, ms: f64) void {
@@ -679,6 +679,7 @@ const Telemetry = struct {
         try w.print("}}, \"draft_ms\": [{d}, {d:.3}, {d:.3}], \"drafted\": {d}, \"accepted\": {d}, \"committed\": {d}, \"first_rejected\": {d}, \"full_accepted\": {d}, \"eos_drafted\": {d}, \"budget_reached\": {d}", .{ t.draft.n, t.draft.sum, t.draft.sq, t.drafted, t.accepted, t.committed, t.first_rejected, t.full_accepted, t.eos_drafted, t.budget_reached });
         if (graphs) |g| try w.print(", \"graphs\": {{\"captured\": {d}, \"replayed\": {d}, \"eager\": {d}}}", .{ g.captured - t.graphs0[0], g.replayed - t.graphs0[1], g.eager - t.graphs0[2] });
         if (graphs) |g| if (g.split > 0) try w.print(", \"index_split_rounds\": {d}", .{g.split - t.graphs0[3]});
+        if (graphs) |g| if (g.split_keys > 0) try w.print(", \"index_split_keys_rounds\": {d}", .{g.split_keys - t.graphs0[5]});
         if (graphs) |g| if (g.engram_rows > 0) try w.print(", \"engram_rows_rounds\": {d}", .{g.engram_rows - t.graphs0[4]});
         try w.writeAll("}");
     }
@@ -1109,7 +1110,7 @@ pub const Lanes = struct {
             notePass(m, self.step, 0, len, slot, base, detail);
         }
         var tel: Telemetry = .{};
-        if (m.graphs) |*g| tel.graphs0 = .{ g.captured, g.replayed, g.eager, g.split, g.engram_rows };
+        if (m.graphs) |*g| tel.graphs0 = .{ g.captured, g.replayed, g.eager, g.split, g.engram_rows, g.split_keys };
         try self.streams.put(gpa, s, .{ .slot = slot, .base = base, .end = base + size, .grammar = constraint, .tel = tel });
         self.used[slot] = true;
         errdefer {
