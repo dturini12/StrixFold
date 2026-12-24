@@ -82,7 +82,7 @@ serve_load() {
   REPLAY_FLOOR=${REPLAY_FLOOR:-0} HC_SIDE=${HC_SIDE:-0} HC_INLINE=${HC_INLINE:-0} ENGRAM_AIO=${ENGRAM_AIO:-0} TOP_K_MAX=${TOP_K_MAX:-0} SEED_RANDOM=${SEED_RANDOM:-0}
   REPLY_STATES=${REPLY_STATES:-0}
   MARKOV_RACE_PARTS=${MARKOV_RACE_PARTS:-0}
-  KEEP_DRAFTS=${KEEP_DRAFTS:-0} RATE_BLEND=${RATE_BLEND:-0}
+  KEEP_DRAFTS=${KEEP_DRAFTS:-0} RATE_BLEND=${RATE_BLEND:-0} COPY_MATCH=${COPY_MATCH:-8}
   DRAFT_PREFETCH=${DRAFT_PREFETCH:-0} DRAFT_CLOCK=${DRAFT_CLOCK:-0} DRAFT_MARGIN=${DRAFT_MARGIN:-0}
   DONE_TIMES=${DONE_TIMES:-0}
   SCHEMA_PROMPT=${SCHEMA_PROMPT:-0}
@@ -119,6 +119,7 @@ serve_load() {
   # the switch acts only on drafted TP2 shared rounds that can hold that many streams; elsewhere it is off
   if [ "$DRAFTS" != 1 ] || [ "$WORLD" != 2 ] || [ "$DRAFT_BYPASS_AT" -gt "$STREAMS" ]; then DRAFT_BYPASS_AT=0; fi
   for v in REPLAY_FLOOR HC_SIDE HC_INLINE ENGRAM_AIO SEED_RANDOM L2_PREFETCH LOOP_GUARD SCHEMA_PROMPT LOG_TIME HIPBLASLT ATTN_SIDE REPLY_STATES FILL_ROUNDS_AUTO MARKOV_RACE_PARTS KEEP_DRAFTS RATE_BLEND DRAFT_CLOCK DRAFT_PREFETCH DRAFT_MARGIN DONE_TIMES; do case ${!v} in 0|1) ;; *) die "$v must be 0 or 1, not ${!v}";; esac; done
+  [[ $COPY_MATCH =~ ^([4-9]|[1-5][0-9]|6[0-4]|off)$ ]] || die "COPY_MATCH must be a whole number of tokens from 4 to 64, or off, not $COPY_MATCH"
   [ "$DRAFT_PREFETCH" = 0 ] || [ "$L2_PREFETCH" = 1 ] || die "DRAFT_PREFETCH=1 needs L2_PREFETCH=1: it forks onto the rounds' prefetch stream"
   # the inline mixes leave no side work for HC_SIDE's stream (the engine refuses the pair too: Round.useSide)
   [ "$HC_INLINE" = 0 ] || [ "$HC_SIDE" = 0 ] || die "HC_INLINE=1 leaves the mixes no side work: HC_SIDE must be 0"
@@ -331,6 +332,7 @@ serve_env() {
   # which drafts a round verifies (rank 1 follows the frames; not in the handshake); nothing at all when off
   if [ "$KEEP_DRAFTS" = 1 ] && [ "$RANK" = 0 ]; then SERVE_ENV+=(TF_LANES_KEEP_DRAFTS=1); fi
   if [ "$RATE_BLEND" = 1 ] && [ "$RANK" = 0 ]; then SERVE_ENV+=(TF_LANES_RATE_BLEND=1); fi
+  if [ "$COPY_MATCH" != 8 ] && [ "$RANK" = 0 ]; then SERVE_ENV+=(TF_LANES_COPY_MATCH="$COPY_MATCH"); fi
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_DS_DRAFT_BYPASS_AT="$DRAFT_BYPASS_AT")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_FILL_SLICE_MS="$FILL_SLICE_MS")
   [ "$RANK" = 0 ] && SERVE_ENV+=(TF_FILL_ROUNDS="$FILL_ROUNDS")

@@ -148,6 +148,17 @@ pub const Config = struct {
     }
 };
 
+/// COPY_MATCH's "off": more tokens than a match can count (proposer.zig's max_extension), so no copy opens.
+pub const copy_off: i64 = 65;
+
+/// COPY_MATCH, the matching tokens a copy needs: a whole number from 4 (the host's shortest match) to 64, or "off".
+pub fn copyMatchSetting(s: []const u8) error{BadSetting}!i64 {
+    if (std.mem.eql(u8, s, "off")) return copy_off;
+    for (s) |c| if (!std.ascii.isDigit(c)) return error.BadSetting;
+    const n = std.fmt.parseInt(i64, s, 10) catch return error.BadSetting;
+    return if (n >= 4 and n <= 64) n else error.BadSetting;
+}
+
 /// A switch's environment value: unset or "0" off, "1" on, anything else refused.
 pub fn switchSetting(v: ?[]const u8) error{BadSetting}!bool {
     const s = v orelse return false;
@@ -164,6 +175,15 @@ test "setup derives widths like Python" {
     try std.testing.expectEqual(@as(u32, 16), c.base_width);
     try std.testing.expectEqual(@as(u32, 4), c.most_drafts);
     try std.testing.expect(c.family_mtp and c.family_streams);
+}
+
+test "COPY_MATCH: 4 to 64 or off, anything else refused; off is past every match the lookup counts" {
+    try std.testing.expectEqual(@as(i64, 4), try copyMatchSetting("4"));
+    try std.testing.expectEqual(@as(i64, 16), try copyMatchSetting("16"));
+    try std.testing.expectEqual(@as(i64, 64), try copyMatchSetting("64"));
+    try std.testing.expectEqual(copy_off, try copyMatchSetting("off"));
+    for ([_][]const u8{ "", "0", "3", "65", "-8", "+8", "1_6", "8 ", "on", "99999999999999999999" }) |v| try std.testing.expectError(error.BadSetting, copyMatchSetting(v));
+    try std.testing.expect(copy_off > (@import("proposer.zig").Params{}).max_extension);
 }
 
 test "KEEP_DRAFTS and RATE_BLEND: 0 and 1 only, unset off, and off where shared rounds do not draft by chances" {
