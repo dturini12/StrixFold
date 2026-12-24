@@ -274,6 +274,7 @@ pub const Model = struct {
     round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: decode rounds' index selection split by rows (HIP TP2)
     index_dec: index_rows.Mode = .off, // TF_DS_INDEX_DEC: decode rounds' index scoring on aux.index_dec (HIP)
     index_dec_rows: usize = tri_index.dec_rows_default, // TF_DS_INDEX_DEC_ROWS: from this many rows a rank's call
+    tile_select: index_rows.Mode = .off, // TF_DS_INDEX_TILE_SELECT: decode rounds' index tiles without the full sort (HIP; rank-local, the same bits)
     round_engram: index_rows.Mode = .off, // TF_DS_ROUND_ENGRAM_ROWS: decode rounds exchange the Engram rows, not their projections (HIP TP2)
     moe_atomic: bool = false, // TF_DS_PREFILL_MOE_ATOMIC (opt-in, default off): fused fp32 atomicAdd in down_atomic; NOT bit-exact with the combine path and NOT run-to-run deterministic (the workgroups' add order varies)
     // TF_DS_WINDOW_LOGITS=DIR (every rank alike): the replay window's teacher-forced logits of each prompt, written by
@@ -478,6 +479,11 @@ pub const Model = struct {
             std.log.err("dsv41: TF_DS_INDEX_DEC needs a HIP build", .{});
             return error.BadSetting;
         }
+        m.tile_select = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_INDEX_TILE_SELECT")) |v| std.mem.span(v) else null);
+        if (m.tile_select != .off and gpu.backend != .hip) {
+            std.log.err("dsv41: TF_DS_INDEX_TILE_SELECT needs a HIP build", .{});
+            return error.BadSetting;
+        }
         m.round_engram = try index_rows.Mode.parse(if (std.c.getenv("TF_DS_ROUND_ENGRAM_ROWS")) |v| std.mem.span(v) else null);
         if (m.round_engram != .off and (gpu.backend != .hip or o.world != 2 or m.split_min == 0 or !m.split_zip or !m.engram_rows)) {
             std.log.err("dsv41: TF_DS_ROUND_ENGRAM_ROWS needs a TP2 HIP build with the prompt pass's rows exchange (TF_DS_PREFILL_SPLIT > 0, TF_DS_PREFILL_SPLIT_ZIP and TF_DS_ENGRAM_ROWS not 0), whose peer projections it uses", .{});
@@ -635,6 +641,7 @@ pub const Model = struct {
             // kit's functions: the set's errdefer above is all there is to undo)
             try hip_load.coverage(&m.w, &m.pf, &m.lg, &m.exk);
             if (m.dense_fuse != .off) try hip_load.densePairs(&m.w, &m.lg);
+            if (m.tile_select != .off) std.log.info("dsv41: TF_DS_INDEX_TILE_SELECT={s}: decode rounds pick {d} to {d} index tiles with aux.topk_i64", .{ if (m.tile_select == .check) "check" else "1", tri_index.tile_select_min, tri_index.topk_fused_max });
             m.dk = try hip_load.dense(m.kit);
         }
         errdefer m.unloadKernels();
@@ -710,7 +717,7 @@ pub const Model = struct {
             std.log.err("TF_DS_PREFILL_INDEX_ROWS requires DMA-BUF RDMA on both ranks", .{});
             return error.BadSetting;
         }
-        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys, .round_index = m.round_index, .index_dec = m.index_dec, .round_engram = m.round_engram, .dense_fuse = m.dense_fuse };
+        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream, .aux = if (gpu.backend == .hip) &m.aux else null }, .blas = undefined, .comm = &m.coll, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (gpu.features.world4) (if (m.two) |*t| t else null) else null, .staging = &m.staging, .dk = if (m.dk) |*k| k else null, .moe_atomic = m.moe_atomic, .index_rows = m.index_rows, .index_min_keys = m.index_min_keys, .round_index = m.round_index, .index_dec = m.index_dec, .tile_select = m.tile_select, .round_engram = m.round_engram, .dense_fuse = m.dense_fuse };
         m.eng.round_rows = o.round_rows;
         // split prefill: two halves in the space of one whole chunk (TP2 only; an Engram layer past the replay cut would
         // need fillSplit's Engram steps after it)
@@ -2003,6 +2010,7 @@ pub const Model = struct {
         if (m.round_index == .check) try round.checkIndexRows(e, &m.rd);
         if (m.round_engram == .check) try round.checkEngramRows(e, &m.rd);
         if (m.index_dec == .check) try round.checkIndexDec(e, &m.rd);
+        if (m.tile_select == .check) try round.checkTileSelect(e, &m.rd);
         if (cand) {
             // TF_DS_HEAD_ARGMAX sampled rows: candidates to the host; a rank-0 NaN flag falls back to the full gather
             if (!overlap) {

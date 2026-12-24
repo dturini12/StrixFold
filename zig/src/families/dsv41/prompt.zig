@@ -161,6 +161,7 @@ pub const Engine = struct {
     dense_fuse: index_rows.Mode = .off, // TF_DS_DENSE_FUSE: wo_a and wo_b of a decode window in one launch (groupedPair); check: round.checkDenseFuse
     round_index: index_rows.Mode = .off, // TF_DS_ROUND_INDEX_ROWS: the ranks split a decode round's index selection by rows
     index_dec: index_rows.Mode = .off, // TF_DS_INDEX_DEC (tri_index.decTakes routes by t.aux); check: round.checkIndexDec
+    tile_select: index_rows.Mode = .off, // TF_DS_INDEX_TILE_SELECT: decode rounds pick index tiles with the top-k (tri_index.tileTakes); check: round.checkTileSelect
     round_engram: index_rows.Mode = .off, // TF_DS_ROUND_ENGRAM_ROWS: decode rounds exchange the Engram layers' input rows (round.zig engramByRows)
     moe_atomic: bool = false, // opt-in (TF_DS_PREFILL_MOE_ATOMIC=1, default off): fused fp32 atomicAdd in down_atomic (skips combine); not run-to-run deterministic
     // engramHalves' rows exchange (engramPeerLoad), by Engram layer: the peer rank's projection of this rank's column
