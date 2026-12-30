@@ -17,7 +17,7 @@ is delicate by nature is no finding. How far C1 and C2 are from each other says 
   place           rows at one place (row of the chunk, from its end, of its part, ring slot, position), in 3 chunks or more, whose
                   median error, over the larger control's and the plane's median, is over 2x (more than the plane's own ratio)
                   and over 1.25 times the largest that C1 and C2 have against each other at any place seen as often.
-  steady          rows at one place in 5 chunks or more whose error is over the control's again and again, if only by a little: the
+  steady          rows at one place in 8 chunks or more whose error is over the control's again and again, if only by a little: the
                   mean log ratio (clipped at 1.5, less the plane's median if that is over 0) is over 6 standard errors, and over
                   1.25 times the largest that C1 and C2 have against each other.
   group           the same as place for 32 rows and more of a kind: over 1.5x and 1.5 times the control's largest.
@@ -221,7 +221,7 @@ def compare(paths, texts, logs=()):
                 s = order[f:f + c]
                 if len(np.unique(recs[f:f + c])) < 3:
                     continue
-                if c >= 5:
+                if c >= 8:
                     z = [float(d[on_big[s]].sum() / np.sqrt(c)) for d in steady]
                     steadies.append((plane, name, int(x), int(c), z[0], max(z[1:])))
                 places.append((plane, name, int(x), int(c), float(np.median(pu[on][s]) - max(0, level[plane][0])), float(max(np.median(pv[on][s]), np.median(pv2[on][s])))))
