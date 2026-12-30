@@ -6,7 +6,7 @@
 
 Every layer runs through fill.py's Layer.part, whose steps `fill.py check` holds against the float64 reference: from the dump's state,
 its own streams of the layer before, and the partials the dump's host made of x. Bit for bit: x of the 21 layers, the rows and
-`pre` handed back, the rings, the raw rows, the pools."""
+`pre` handed back, the rings, the raw rows, the pools. The rows handed back also against float64."""
 import argparse, json, sys
 from pathlib import Path
 import numpy as np
@@ -38,6 +38,13 @@ def same(what, a, b):
     if not ok: print(f"  FAIL {what}: {int((a != b).sum()) if a.size == b.size else 'sizes'} of {a.size} bytes differ", flush=True)
 
 
+def near(what, got, want):
+    global bad, n
+    ok, words = fill.verdict(got, want)
+    n += 1; bad += not ok
+    print(f"  {'ok  ' if ok else 'FAIL'} {what}, {len(got)} rows against float64: {words}", flush=True)
+
+
 fill.Layer.M = M
 st, k = W.Store(), fill.Kernels(o.kernels, o.arch)
 h = pre = post = comb = top = None
@@ -60,6 +67,14 @@ for l in range(21):
         f = c["back"]
         same("streams handed back", got["h1"][f:], np.fromfile(P / "back_h", np.uint8)[:(M - f) * 8 * D])
         same("pre handed back", np.ascontiguousarray(pre).view(np.uint8).reshape(M, 16)[f:], np.fromfile(P / "back_pre", np.uint8)[:(M - f) * 16])
+        # the same two against float64, no kernel in between: pre from layer 19's own hc_ffn weights, the streams from the partials
+        rows = lambda b, dt, w: np.ascontiguousarray(b).view(dt).reshape(M, *w)[f:]
+        h19 = fill.bf(rows(h, np.uint16, (4, D)))
+        want = X.coef(h19, *(st.plain(19, f"hc_ffn_{q}") for q in ("fn", "scale", "base")))
+        near("pre handed back", np.fromfile(P / "back_pre", np.float32)[:(M - f) * 4].reshape(-1, 4), want[0])
+        for name, b, w, e in (("post", post, (4,), want[1]), ("comb", comb, (4, 4), want[2])): near(f"layer 19 {name}", rows(b, np.float32, w), e)
+        v = val(x[19][f:])
+        near("streams handed back", np.fromfile(P / "back_h", np.uint16)[:(M - f) * 4 * D].reshape(-1, 4, D), X.post(h19, [np.float32(0.3) * v, np.roll(np.float32(0.2) * v, 1285, 1)], rows(post, np.float32, (4,)), rows(comb, np.float32, (4, 4))))
         fill.Buf.drop()
         break
     B["ring"].up(ring(0, l))
@@ -85,5 +100,5 @@ for l in range(21):
     h, pre, post, comb = got["h2"], got["pre_f"], got["post"], got["comb"]
     if not fill.Buf.guards(): bad += 1; print(f"  FAIL layer {l}: guard bytes")
     fill.Buf.drop()
-print(f"{M} rows at {p0} in parts of {cuts}, sm_{o.arch}: {n - bad} of {n} the same bits")
+print(f"{M} rows at {p0} in parts of {cuts}, sm_{o.arch}: {n - bad} of {n} checks pass")
 sys.exit(bad != 0)

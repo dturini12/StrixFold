@@ -6,7 +6,7 @@
 //!                  the next even one; two chunks in a row against one; a decode round before and after them
 //!   kit            the cases of check that matter most and fewer times, about a minute; a line `bits` for each whole chunk, the same on
 //!                  every card (out/.../w2-kit compares them with the 4090's)
-//!   dump DIR       one chunk (--start, --rows) with its state before and after, for tools/dsv41-cuda/fill/chunk.py
+//!   dump DIR       one chunk (--start, --rows, --back) with its state before and after, for tools/dsv41-cuda/fill/chunk.py
 //!   time           chunks whose partials are there at once, and with --work us an iGPU part; memory
 //!   fault KIND     rebase (a first three-part chunk after two-part ones, the epoch past 2^31, its first flag missing), own0, own1 (these never come), emb, eg0, eg1, peer, begin, launch: each ends in check()'s error, then close()
 //! Options: round_main.zig's; no --cubins: the kernels built into the program (step tf-dsv41-card-kit).
@@ -43,6 +43,7 @@ const Run = struct {
     base: usize = 524288,
     start: usize,
     rows: usize,
+    back: usize = fs.back_rows, // the last rows, handed back
     cut: ?[]const u32 = null,
     /// The rows' place in the made-up prompt, for a chunk that continues another.
     first: usize = 0,
@@ -108,7 +109,7 @@ const Host = struct {
 
     fn chunk(h: *Host, q: *const Run, o: ?*Out) !void {
         if (!q.keep) try h.place(q);
-        var c = try fs.describe(q.slot, q.base, q.start, q.rows, q.start + q.rows - @min(q.rows, fs.back_rows));
+        var c = try fs.describe(q.slot, q.base, q.start, q.rows, q.start + q.rows - @min(q.rows, q.back));
         if (q.cut) |cut| {
             c.parts = @intCast(cut.len);
             c.cut = @splat(c.rows);
@@ -317,9 +318,9 @@ fn write(h: *Host, a: std.mem.Allocator, dir: []const u8, name: []const u8, byte
     try f.writePositionalAll(h.r.io, bytes, 0);
 }
 
-fn dump(h: *Host, a: std.mem.Allocator, dir: []const u8, start: usize, rows: usize) !bool {
+fn dump(h: *Host, a: std.mem.Allocator, dir: []const u8, start: usize, rows: usize, back: usize) !bool {
     var o: Out = try .init(a, start + rows);
-    const q: Run = .{ .start = start, .rows = rows };
+    const q: Run = .{ .start = start, .rows = rows, .back = back };
     try h.place(&q);
     try h.state(&q, 0, start, &o);
     try write(h, a, dir, "image0", o.image);
@@ -426,6 +427,7 @@ pub fn main(init: std.process.Init) !u8 {
     var o: rounds.Opts = .{ .pool = "1048576", .context = "262144" };
     var start: usize = 0;
     var rows: usize = 2048;
+    var back: usize = fs.back_rows;
     var work: u32 = 8000;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -436,7 +438,7 @@ pub fn main(init: std.process.Init) !u8 {
         const name = args[i][2..];
         i += 1;
         if (i == args.len) return 2;
-        if (std.mem.eql(u8, name, "start")) start = try std.fmt.parseInt(usize, args[i], 10) else if (std.mem.eql(u8, name, "rows")) rows = try std.fmt.parseInt(usize, args[i], 10) else if (std.mem.eql(u8, name, "work")) work = try std.fmt.parseInt(u32, args[i], 10) else {
+        if (std.mem.eql(u8, name, "start")) start = try std.fmt.parseInt(usize, args[i], 10) else if (std.mem.eql(u8, name, "rows")) rows = try std.fmt.parseInt(usize, args[i], 10) else if (std.mem.eql(u8, name, "back")) back = try std.fmt.parseInt(usize, args[i], 10) else if (std.mem.eql(u8, name, "work")) work = try std.fmt.parseInt(u32, args[i], 10) else {
             const known = inline for (@typeInfo(rounds.Opts).@"struct".field_names) |f| {
                 if (std.mem.eql(u8, name, f)) {
                     @field(o, f) = args[i];
@@ -473,7 +475,7 @@ pub fn main(init: std.process.Init) !u8 {
     };
     var good = true;
     if (std.mem.eql(u8, o.mode, "check")) good = try check(&h, a, false);
-    if (std.mem.eql(u8, o.mode, "dump")) good = try dump(&h, a, o.kind, start, rows);
+    if (std.mem.eql(u8, o.mode, "dump")) good = try dump(&h, a, o.kind, start, rows, back);
     if (std.mem.eql(u8, o.mode, "time")) try time(&h, work, false);
     if (std.mem.eql(u8, o.mode, "kit")) {
         good = try check(&h, a, true);
