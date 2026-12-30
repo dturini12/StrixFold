@@ -18,7 +18,7 @@ is delicate by nature is no finding. How far C1 and C2 are from each other says 
                   median error, over the larger control's and the plane's median, is over 2x (more than the plane's own ratio)
                   and over 1.25 times the largest that C1 and C2 have against each other at any place seen as often.
   steady          rows at one place in 8 chunks or more whose error is over the control's again and again, if only by a little: the
-                  mean log ratio (clipped at 1.5, less the plane's median if that is over 0) is over 6 standard errors, and over
+                  mean log ratio (clipped at 1.5, less the plane's median if that is over 0) is over 7 standard errors, and over
                   1.25 times the largest that C1 and C2 have against each other.
   group           the same as place for 32 rows and more of a kind: over 1.5x and 1.5 times the control's largest.
   enters          the median error of a layer's ring is over 1.5 times the control's and over 1.3 times (and four times the control's
@@ -244,7 +244,7 @@ def compare(paths, texts, logs=()):
     most_z = max(p[5] for p in steadies)
     by = {}
     for plane, name, x, c, z, _ in steadies:
-        if z > max(6, 1.25 * most_z):
+        if z > max(7, 1.25 * most_z):
             by.setdefault(plane, []).append((z, name, x, c))
     for plane, hits in by.items():
         hits.sort(reverse=True)
