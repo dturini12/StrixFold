@@ -311,7 +311,8 @@ pub const Queue = struct {
             const r = c.back_first - c.cut[p];
             q.where = .{ .step = "the rows handed back", .layer = fs.layers, .part = p };
             try q.send(fs.spanOf(c, .back, 0, 0), q.b.tmp + r * fs.h_row);
-            try q.send(fs.backPre(c), q.b.pre_a + r * fs.pre_row);
+            // the pre that layer 20's mix read, not the one it made: HIP runs that mix again on these rows (prompt.replayCut)
+            try q.send(fs.backPre(c), q.chunkAt(q.b.pre, c, p, fs.pre_row) + r * fs.pre_row);
             try q.raise(.back, 0, 0, q.pass(p, fs.layers));
         }
         q.where = .{ .step = "the index's error word", .layer = fs.layers };

@@ -30,7 +30,7 @@
 //!         (prompt.kvSourceUpdate reads every row of the chunk), never followed by own0 or own1.
 //!   own0  rank 0's partial, as prompt.moe leaves it (routed experts, then the shared expert's half), own1 rank 1's. The card
 //!         computes own0 + own1 in that order in fp32, as the gather's post does.
-//!   back  the streams after layer 20's attention mix posted layer 19 into them, and `pre`, both for the rows from
+//!   back  the streams after layer 20's attention mix posted layer 19 into them, and the `pre` that mix read, both for the rows from
 //!         `replay` on (back_first .. rows - 1, at most the window's 128; row 0 of the region is row back_first): what
 //!         prompt.replayCut leaves in ch.h and ch.pre. One flag for all of it; none when the chunk has no such row.
 //!   eg    Engram's INPUT rows, each rank's 3,072 hash columns (rank 0's first), layer j of engram_at at j * eg_step. The card

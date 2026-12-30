@@ -376,6 +376,7 @@ test "a chunk's launches: every flag waited for before its data is touched, ever
         const last = Tape.polls[@backingInt(fill.Queue.Stream.polls)];
         try t.expect(Tape.flags.get(fs.flagAt(.xf, c.parts - 1, fs.layers)).?[@backingInt(fill.Queue.Stream.polls)] == last);
         if (c.back_count > 0) try t.expect(Tape.flags.get(fs.flagAt(.back, 0, 0)).?[@backingInt(fill.Queue.Stream.polls)] == last);
+        if (c.back_count > 0) try handedBack(&c);
         // pairs of uses: a kernel's as writes (it may), a copy's as they are
         const Seen = struct { u: Tape.Use, stream: u8, clock: Tape.Clock };
         var seen: std.ArrayList(Seen) = .empty;
@@ -398,6 +399,41 @@ test "a chunk's launches: every flag waited for before its data is touched, ever
             }
         }
         try t.expect(pairs > 1000);
+    }
+}
+
+/// `back` is what prompt.replayCut leaves in ch.h and ch.pre: the streams layer 20's attention mix posted, and the pre that mix
+/// READ (layer 19's), not the one it made: HIP runs the mix again on these rows.
+fn handedBack(c: *const fs.Chunk) !void {
+    const p = c.parts - 1;
+    const row = c.back_first - c.cut[p];
+    var at: usize = 0;
+    var mix: fg.MixArgs = undefined;
+    for (Tape.ops.items, 0..) |*o, i| if (o.kernel == @backingInt(fill.Kernel.fill_mix)) {
+        at = i;
+        mix = std.mem.bytesToValue(fg.MixArgs, o.args[0..@sizeOf(fg.MixArgs)]);
+    };
+    try t.expectEqual(@as(i32, @intCast(c.part(p).n)), mix.rows);
+    // that pre is layer 19's: its ffn site was the last to write there, before the mix
+    var made: ?usize = null;
+    for (Tape.ops.items, 0..) |*o, i| if (o.kernel == @backingInt(fill.Kernel.fill_finish)) {
+        const f = std.mem.bytesToValue(fg.FinishArgs, o.args[0..@sizeOf(fg.FinishArgs)]);
+        if (f.pre_out < mix.pre_in + c.part(p).n * fs.pre_row and mix.pre_in < f.pre_out + @as(u64, @intCast(f.rows)) * fs.pre_row) made = i;
+    };
+    try t.expect(made.? < at);
+    for ([_]struct { to: usize, from: u64, len: usize }{
+        .{ .to = fs.spanOf(c, .back, 0, 0).off, .from = mix.xo + row * fs.h_row, .len = c.back_count * fs.h_row },
+        .{ .to = fs.backPre(c).off, .from = mix.pre_in + row * fs.pre_row, .len = c.back_count * fs.pre_row },
+    }) |x| {
+        var copies: usize = 0;
+        for (Tape.ops.items) |*o| if (o.uses == 2 and o.use[1].writes and o.use[1].at == Tape.slab_from + x.to) {
+            copies += 1;
+            try t.expectEqual(x.from, o.use[0].at);
+            try t.expectEqual(x.len, o.use[0].len);
+            const m = &Tape.ops.items[at];
+            try t.expect(m.clock[m.stream] <= o.clock[m.stream]);
+        };
+        try t.expectEqual(@as(usize, 1), copies);
     }
 }
 

@@ -49,17 +49,17 @@ for l in range(21):
         v = val(x[l - 1])
         B["G0"].up(np.float32(0.3) * v); B["G1"].up(np.roll(np.float32(0.2) * v, 1285, 1))
         for name, a in (("h", h), ("pre", pre), ("post0", post), ("comb0", comb)): B[name].up(a)
-    if l == 20:                                                      # the posts and the attention mix alone
+    if l == 20:                                                      # the posts and the attention mix alone; back: its posted streams and the pre it READ
         got, r0 = {}, 0
         for R in cuts:
             s.site("attn", r0, R, 2, s.p("h", r0 * 8 * D), "h1", [s.p("G0", r0 * 4 * D), s.p("G1", r0 * 4 * D)], s.p("post0", r0 * 16), s.p("comb0", r0 * 64), s.p("pre", r0 * 16), "pre_a", "xA", [])
-            for q, b in (("h1", 8 * D), ("pre_a", 16), ("xA", 2 * D)): got.setdefault(q, []).append(s.dn(q, (R, b), np.uint8))
+            for q, b in (("h1", 8 * D), ("xA", 2 * D)): got.setdefault(q, []).append(s.dn(q, (R, b), np.uint8))
             r0 += R
         got = {q: np.concatenate(v) for q, v in got.items()}
         same("layer 20 x", got["xA"], x[20])
         f = c["back"]
         same("streams handed back", got["h1"][f:], np.fromfile(P / "back_h", np.uint8)[:(M - f) * 8 * D])
-        same("pre handed back", got["pre_a"][f:], np.fromfile(P / "back_pre", np.uint8)[:(M - f) * 16])
+        same("pre handed back", np.ascontiguousarray(pre).view(np.uint8).reshape(M, 16)[f:], np.fromfile(P / "back_pre", np.uint8)[:(M - f) * 16])
         fill.Buf.drop()
         break
     B["ring"].up(ring(0, l))
