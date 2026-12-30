@@ -220,7 +220,7 @@ pub const Run = struct {
     pub fn apply(x: *Run, e: *const prompt.Engine, ch: *const prompt.Chunk, li: usize, ring: u64) !void {
         if (x.oldRow(li)) |at| {
             const row = e.c.head_dim * 2;
-            if (x.old == null) x.old = undefined;
+            if (x.old == null) x.old = @as([ring_rows * 16]u8, @splat(0)); // (undefined would leave it null)
             try gpu.copyD2H(e.d, x.old.?[0..row], ring + at * row);
         }
         const width = e.c.hc * e.c.hidden;
@@ -247,6 +247,7 @@ pub const Run = struct {
             const li = x.what().planted.?.old.layer;
             try gpu.copyH2D(e.d, rings[li] + x.oldRow(li).? * c.head_dim * 2, row[0 .. c.head_dim * 2]);
             x.old = null;
+            std.log.info("dsv41: read state: layer {d}'s ring slot {d} got its old row back", .{ li, x.oldRow(li).? });
         }
         var k: Kept = .{ .start = start, .n = n, .pool_from = (start -| 2048) & ~@as(usize, 1), .len = 0, .hash = 0 };
         var buf: [most_spans]Piece = undefined;
