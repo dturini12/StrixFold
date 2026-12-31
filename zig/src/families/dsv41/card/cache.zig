@@ -586,6 +586,12 @@ pub const File = struct {
         return if (i == std.math.maxInt(u16)) null else &f.tensors[i];
     }
 
+    /// The layer the tensor at `index` of `tensors` belongs to; f.layers: none of them (the head, the last norm).
+    pub fn layerOf(f: *const File, index: usize) ?usize {
+        for (0..f.layers + 1) |l| for (f.slots[l * n_slots ..][0..n_slots]) |i| if (i == index) return l;
+        return null;
+    }
+
     /// The tensor of `role` in `layer` (null: outside the layers, norm); null when the layer has none.
     pub fn tensor(f: *const File, layer: ?usize, role: Role) ?*const Tensor {
         return f.find(layer, @backingInt(role));

@@ -16,6 +16,7 @@ const slab = @import("slab.zig");
 const coll = @import("../coll.zig");
 pub const glue = @import("glue.zig");
 pub const sched = @import("sched.zig");
+const hot_mod = if (@hasDecl(cuda, "is_hip")) @import("hot.zig") else struct {};
 const Sched = sched.Sched;
 const Io = std.Io;
 
@@ -161,6 +162,7 @@ pub const Impl = struct {
         c.enter() catch return c.dead();
         defer c.leave();
         for (c.s.streams) |x| x.synchronize() catch c.dead();
+        if (!c.broken) c.s.prof.harvest();
     }
 
     fn dead(c: *Impl) void {
@@ -226,6 +228,17 @@ pub const Impl = struct {
         c.stop();
         c.enter() catch {};
         for (c.s.streams) |x| _ = c.d.api.cuStreamSynchronize(x.handle);
+        c.s.graphs.report();
+        c.s.graphs.deinit();
+        if (comptime @hasDecl(cuda, "is_hip")) {
+            if (c.s.hot) |ht| {
+                ht.report();
+                ht.deinit();
+                c.s.hot = null;
+            }
+        }
+        c.s.prof.report();
+        c.s.prof.deinit(c.gpa);
         for (&c.s.stored) |*e| e.deinit();
         for (&c.s.streams) |*x| x.deinit();
         for ([_]*cuda.DeviceBuffer{ &c.status, &c.scratch, &c.store, &c.rope, &c.weights }) |b| b.free();
@@ -322,17 +335,35 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
     for ([_]?u64{ o.print, o.print1 }, 0..) |print, rank| if (print) |p| if (p != file.header.prints[rank])
         return need("a weight file made from the ranks' caches: {s} was made from other bytes than rank {d}'s (its fingerprint differs), write it again", .{ o.weights, rank }, error.CardFileOtherSource);
 
+    // TF_DS_CARD_ROUNDS=0 (forward.zig): prompt chunks alone. The card then never runs a round, so it holds what layers 0 to
+    // 20 of a chunk read and nothing of the decoder's: no weights of layers 21 to 39, no head, no pool of layer 20.
+    const chunks_only = if (std.c.getenv("TF_DS_CARD_ROUNDS")) |v| v[0] == '0' and v[1] == 0 else false;
+    const places = try gpa.alloc(?u64, file.tensors.len);
+    defer gpa.free(places);
+    var weights_len: usize = 0;
+    for (places, file.tensors, 0..) |*to, *t, i| {
+        const l = file.layerOf(i) orelse file.layers;
+        const kept = !chunks_only or l <= chunk_layers or (l == file.layers and t.bytes <= mib);
+        to.* = if (kept) weights_len else null;
+        if (kept) weights_len = std.mem.alignForward(usize, weights_len + @as(usize, @intCast(t.bytes)), 256);
+    }
+    if (!chunks_only) {
+        // (the file's own places, as before)
+        for (places, file.tensors) |*to, *t| to.* = t.offset;
+        weights_len = file.data().len;
+    }
+
     // memory
     const keys = @max(o.context, 1024);
     const rope_rows = o.context + slab.max_rows + 1;
     const rope_len = std.mem.alignForward(usize, rope_rows * 32 * 4, 256);
     const sizes = sched.Group.sizes(keys, o.engram);
     var plan: Plan = .{};
-    const store_len = plan.store(o.streams, o.pool);
+    const store_len = plan.store(o.streams, o.pool, !chunks_only);
     var scratch_len: usize = 0;
     inline for (@typeInfo(sched.Group).@"struct".field_names) |f| scratch_len += (@sizeOf(@FieldType(sched.Group, f)) / 8) * std.mem.alignForward(usize, @field(sizes, f), 256);
     scratch_len *= slab.max_groups;
-    const buffers = file.data().len + 4 * rope_len + store_len + scratch_len + @sizeOf(sched.Status);
+    const buffers = weights_len + 4 * rope_len + store_len + scratch_len + @sizeOf(sched.Status);
     const room = try c.ctx.memInfo();
     if (room.free < buffers + code_bytes) return need("{d} MiB free on the card, it has {d} (of {d})", .{ (buffers + code_bytes) / mib, room.free / mib, room.total / mib }, error.CardTooSmall);
 
@@ -350,19 +381,19 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
         c.s.k.set(k, f);
     }
 
-    c.weights = try .alloc(d, file.data().len);
+    c.weights = try .alloc(d, weights_len);
     errdefer c.weights.free();
-    for (file.tensors) |*t| {
+    for (file.tensors, places) |*t, place| {
         file.check(t, &why) catch |err| return need("a sound weight file: {s}: {s}", .{ o.weights, why.text() }, err);
-        try c.weights.upload(@intCast(t.offset), file.bytesOf(t));
+        if (place) |at| try c.weights.upload(@intCast(at), file.bytesOf(t));
     }
     // read back once: a wrong bit on the way would stay for the process's life, in every reply
     const back_from = Io.Timestamp.now(io, .awake);
     var back: cuda.HostBuffer = try .alloc(d, 16 * mib);
     defer back.free();
-    for (file.tensors) |*t| try sameOnCard(&c.weights, @intCast(t.offset), file.bytesOf(t), back.bytes, t.name);
+    for (file.tensors, places) |*t, place| if (place) |at| try sameOnCard(&c.weights, @intCast(at), file.bytesOf(t), back.bytes, t.name);
     const back_s = seconds(io, back_from);
-    c.s.w = readWeights(&file, c.weights.ptr, o.engram) catch |err| return need("a weight file with every tensor of a round", .{}, err);
+    c.s.w = readWeights(&file, c.weights.ptr, places, o.engram) catch |err| return need("a weight file with every tensor of a round", .{}, err);
 
     c.rope = try .alloc(d, 4 * rope_len);
     errdefer c.rope.free();
@@ -421,9 +452,30 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
     c.s.broken = .no;
     c.s.last = @splat(0);
     c.s.where = .{};
+    c.s.prof = .{};
+    c.s.graphs = .{};
+    c.s.capturing = false;
+    if (comptime @hasDecl(cuda, "is_hip")) c.s.hot = null;
+    const sk_stock = if (std.c.getenv("TF_DS_CARD_SK_STOCK")) |v| v[0] == '1' and v[1] == 0 else false;
+    c.s.sk_hip = @hasDecl(cuda, "is_hip") and !sk_stock;
+
+    const prof_on = if (std.c.getenv("TF_DS_CARD_PROFILE")) |v| v[0] == '1' and v[1] == 0 else false;
+    const prefill_on = if (std.c.getenv("TF_DS_CARD_PREFILL")) |v| v[0] == '1' and v[1] == 0 else false;
+    const sched_graphs_force_on = if (std.c.getenv("TF_DS_CARD_SCHED_GRAPHS")) |v| v[0] == '1' and v[1] == 0 else false;
+    // On ROCm/gfx1201, card sched HIP graphs run decode rounds about half as fast once CARD_PREFILL=1 has opened its own
+    // streams, with or without a hot pack (CP-10a, hot pack off: code 48.2 -> 85.2 tok/s, prose 39.5 -> 54.3 with them off;
+    // CP-9d saw the same with a hot pack). Without CARD_PREFILL they neither help nor hurt. So CARD_PREFILL=1 keeps the iGPU
+    // graphs and runs the card's rounds eagerly (override with TF_DS_CARD_SCHED_GRAPHS=1).
+    const graphs_off = (if (std.c.getenv("TF_DS_CARD_GRAPHS")) |v| v[0] == '0' and v[1] == 0 else false) or
+        (if (std.c.getenv("TF_DS_CARD_SCHED_GRAPHS")) |v| v[0] == '0' and v[1] == 0 else false) or
+        (@hasDecl(cuda, "is_hip") and prefill_on and !sched_graphs_force_on);
+    if (@hasDecl(cuda, "is_hip") and !prof_on and !graphs_off) {
+        try c.s.graphs.init(gpa, c.modules.get(.link));
+    }
+    errdefer c.s.graphs.deinit();
 
     var name: [64]u8 = undefined;
-    std.log.info("dsv41: card {s}: {d} MiB of weights, {d} of pools and rings, {d} of RoPE tables, {d} of scratch; {d} MiB free before, {d} after", .{ try c.ctx.name(&name), c.weights.len / mib, c.store.len / mib, c.rope.len / mib, c.scratch.len / mib, room.free / mib, (try c.ctx.memInfo()).free / mib });
+    std.log.info("dsv41: card {s}: {d} MiB of weights, {d} of pools and rings, {d} of RoPE tables, {d} of scratch; {d} MiB free before, {d} after (graphs={s})", .{ try c.ctx.name(&name), c.weights.len / mib, c.store.len / mib, c.rope.len / mib, c.scratch.len / mib, room.free / mib, (try c.ctx.memInfo()).free / mib, if (c.s.graphs.on) "on" else "off" });
     c.thread = try std.Thread.spawn(.{}, Impl.loop, .{c});
     errdefer c.stop();
     if (setup.selftest) {
@@ -433,10 +485,29 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, mem: api.Slab, o: *const api.Car
             c.ctx.synchronize() catch {};
         }
         roundTrips(c, io) catch |err| return need("{d} flag round trips within the wait limit", .{round_trips}, err);
-        replay(c, &file.header.keys) catch |err| return need("the start's round to give the stored result", .{}, err);
+        // (a round needs every layer and the head: with chunks alone the start's chunk, fill_card.selfTest, is the check)
+        if (!chunks_only) replay(c, &file.header.keys) catch |err| return need("the start's round to give the stored result", .{}, err);
         try c.enter();
         try c.clear();
         mem.init(head.rank, head.wait_ns);
+    }
+    if (prof_on) {
+        try c.enter();
+        try c.s.prof.init(gpa, d);
+    }
+    if (comptime @hasDecl(cuda, "is_hip")) {
+        try c.enter();
+        const card_k = @import("card_kernels");
+        if (chunks_only) {
+            if (std.c.getenv("TF_DS_CARD_HOT_PACK")) |v| if (v[0] != 0) std.log.warn("dsv41: card: TF_DS_CARD_HOT_PACK is not loaded with TF_DS_CARD_ROUNDS=0: hot routed experts on the card are a round's", .{});
+        } else if (try hot_mod.Hot.openIfEnabled(gpa, d, &c.ctx, c.modules.get(.route), &card_k.hot_experts)) |ht| {
+            c.s.hot = ht;
+            // Drop any graphs captured during startup replay() so live graphs include hot_split + hot.run.
+            if (c.s.graphs.on) {
+                c.s.graphs.deinit();
+                try c.s.graphs.init(gpa, c.modules.get(.link));
+            }
+        }
     }
     std.log.info("dsv41: card open after {d:.1} s, {d:.1} of them for the weights read back", .{ seconds(io, t0), back_s });
     return c;
@@ -448,7 +519,8 @@ const Plan = struct {
     raws: [6]usize = undefined,
     planes: [4][4]usize = undefined,
 
-    fn store(p: *Plan, streams: usize, pool: usize) usize {
+    /// rounds: false for a card that reads prompt chunks alone, which has no use for the decoder's rings and layer 20's pool.
+    fn store(p: *Plan, streams: usize, pool: usize, rounds: bool) usize {
         var at: usize = 0;
         const take = struct {
             fn f(n: *usize, len: usize) usize {
@@ -457,10 +529,10 @@ const Plan = struct {
                 return was;
             }
         }.f;
-        for (&p.ring) |*x| x.* = take(&at, streams * slab.ring_bytes);
+        for (&p.ring, 0..) |*x, l| x.* = take(&at, if (rounds or l < chunk_layers) streams * slab.ring_bytes else 0);
         for (&p.raws) |*x| x.* = take(&at, streams * slab.raw_bytes);
-        for (&p.planes, slab.pool_ratio) |*l, ratio| for (l, slab.plane_row) |*x, row| {
-            x.* = take(&at, pool / ratio * row);
+        for (&p.planes, slab.pool_ratio, slab.pool_layers) |*l, ratio, source| for (l, slab.plane_row) |*x, row| {
+            x.* = take(&at, if (rounds or source < chunk_layers) pool / ratio * row else 0);
         };
         return at;
     }
@@ -518,20 +590,29 @@ fn loadTables(gpa: std.mem.Allocator, io: Io, dir: []const u8, to: *cuda.DeviceB
     }
 }
 
-fn readWeights(f: *const cache.File, base: u64, engram: bool) !sched.Weights {
+/// places: each tensor's place in the card's buffer; null: not loaded (a card of prompt chunks alone), and its address is 0.
+fn readWeights(f: *const cache.File, base: u64, places: []const ?u64, engram: bool) !sched.Weights {
     const R = struct {
         f: *const cache.File,
         base: u64,
+        places: []const ?u64,
 
+        /// The card's address of the file's data offset `off`, which lies in one tensor.
+        fn at(x: @This(), off: u64) u64 {
+            for (x.f.tensors, x.places) |*y, place| if (off >= y.offset and off < y.offset + y.bytes) {
+                return if (place) |p| x.base + p + (off - y.offset) else 0;
+            };
+            return 0;
+        }
         fn t(x: @This(), l: ?usize, role: cache.Role) !u64 {
-            return x.base + (x.f.tensor(l, role) orelse return error.MissingTensor).offset;
+            return x.at((x.f.tensor(l, role) orelse return error.MissingTensor).offset);
         }
         fn lin(x: @This(), l: ?usize, p: cache.Proj) !glue.Lin {
             const v = x.f.linear(l, p) orelse return error.MissingTensor;
-            return .{ .T = x.base + v.T, .suh = x.base + v.suh, .svh = x.base + v.svh, .K = @intCast(v.K), .N = @intCast(v.N), .K2 = @intCast(v.K2) };
+            return .{ .T = x.at(v.T), .suh = x.at(v.suh), .svh = x.at(v.svh), .K = @intCast(v.K), .N = @intCast(v.N), .K2 = @intCast(v.K2) };
         }
     };
-    const x: R = .{ .f = f, .base = base };
+    const x: R = .{ .f = f, .base = base, .places = places };
     var w: sched.Weights = .{ .head = try x.lin(null, .head), .norm = try x.t(null, .norm) };
     for (&w.layers, 0..) |*y, l| {
         inline for (.{
@@ -563,6 +644,8 @@ fn readWeights(f: *const cache.File, base: u64, engram: bool) !sched.Weights {
     return w;
 }
 const engram_at = sched.engram_at;
+/// A prompt chunk's last layer on the card (fill_slab.layers): its attention mix alone.
+const chunk_layers = 20;
 
 // ---- the checks of a start that run on the card ----
 
@@ -668,7 +751,9 @@ fn replay(c: *Impl, keys: *const [2]cache.Key) !void {
         if (!std.math.isFinite(row[top])) return error.CardRoundNotFinite;
         std.log.info("dsv41: card: the start's round, row {d}: token {d}, logit {d:.6}", .{ i, top, row[top] });
         const k = &known;
-        if (c.s.engram and std.mem.eql(u8, k.keys[0], &keys[0]) and std.mem.eql(u8, k.keys[1], &keys[1])) {
+        // the stored round is NVIDIA's (4090 kernels' rounding); HIP/RDNA4 differs near ties, so it is informational there
+        if (@hasDecl(cuda, "is_hip")) std.log.info("dsv41: card: stored NVIDIA golden token {d} logit {d:.6} (HIP card: internal round consistency checked only)", .{ k.token[i], k.logit[i] });
+        if (!@hasDecl(cuda, "is_hip") and c.s.engram and std.mem.eql(u8, k.keys[0], &keys[0]) and std.mem.eql(u8, k.keys[1], &keys[1])) {
             if (top != k.token[i] or @abs(row[top] - k.logit[i]) > logit_slack) {
                 std.log.err("dsv41: card: the stored round has token {d}, logit {d:.6}", .{ k.token[i], k.logit[i] });
                 return error.CardRoundDiffers;

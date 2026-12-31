@@ -251,13 +251,25 @@ pub fn fits(start: usize, n: usize, replay: usize, plain: bool) bool {
     return plain and n >= min_rows and n <= max_rows and start % 2 == 0 and (start + n) -| @max(start, replay) <= back_rows;
 }
 
+/// Optional env override TF_DS_CARD_FILL_PARTS=2|3 (both ranks must match; 0/unset uses three_parts=1536).
+fn envParts(n: usize) u32 {
+    if (!@inComptime()) {
+        if (std.c.getenv("TF_DS_CARD_FILL_PARTS")) |v| {
+            const s = std.mem.span(v);
+            if (std.mem.eql(u8, s, "2") and n <= 2 * part_rows) return 2;
+            if (std.mem.eql(u8, s, "3")) return 3;
+        }
+    }
+    return if (n >= three_parts) 3 else 2;
+}
+
 /// The chunk's descriptor, without its epoch (publish's caller sets it).
 pub fn describe(slot: usize, base: usize, start: usize, n: usize, replay: usize) error{BadChunk}!Chunk {
     if (!fits(start, n, replay, true) or base % 2 != 0 or slot > std.math.maxInt(u32)) return error.BadChunk;
     const first = @min(@max(start, replay) - start, n);
     var c: Chunk = .{
         .rows = @intCast(n),
-        .parts = if (n >= three_parts) 3 else 2,
+        .parts = envParts(n),
         .slot = @intCast(slot),
         .base = base,
         .start = start,

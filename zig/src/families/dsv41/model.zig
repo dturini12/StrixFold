@@ -1343,6 +1343,13 @@ pub const Model = struct {
     }
 
     /// Whether this rank's device failed for good: a call saw a sticky fault (gpu.health) or the stream's query fails.
+    /// The card as the decode rounds' device: null without it, and with TF_DS_CARD_ROUNDS=0, where it reads prompt chunks
+    /// only and the rounds are the iGPUs' own.
+    fn roundCard(m: *const Model) ?*card_rounds.Join {
+        const x = m.card orelse return null;
+        return if (m.card_set.?.rounds) x else null;
+    }
+
     pub fn contextFailed(m: *Model) bool {
         if (gpu.health() != null) return true;
         _ = m.stream.done() catch return true;
@@ -2172,7 +2179,7 @@ pub const Model = struct {
     /// eager absorb: rows past the ones the round keeps sit where the drafter never reads, and the next window
     /// overwrites them). absorb[i]: window i's stream drafts. `read`: the overlapped readback; `head`: round.HeadMode.
     pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool, read: VerifyRead, head: round.HeadMode) !void {
-        return m.verifyRound(rows, absorb, read, head) catch |err| if (m.card) |x| x.verifyFailed(m, err) else err;
+        return m.verifyRound(rows, absorb, read, head) catch |err| if (m.roundCard()) |x| x.verifyFailed(m, err) else err;
     }
 
     fn verifyRound(m: *Model, rows: round.Rows, absorb: []const bool, read: VerifyRead, head: round.HeadMode) !void {
@@ -2190,7 +2197,7 @@ pub const Model = struct {
         m.rd.amax = m.amax;
         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
         const t0 = m.now();
-        if (m.card) |x| try x.queue(m, rows) else try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
+        if (m.roundCard()) |x| try x.queue(m, rows) else try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.context_cap, null, if (m.graphs) |*g| g else null);
         // check mode: argmaxRows over the full logits (the check's reference), after the round's own head work
         if (m.rd.head == .check) try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax_ref);
         if (m.prof) {
@@ -2248,7 +2255,7 @@ pub const Model = struct {
         } else {
             try m.stream.synchronize();
         }
-        if (m.card) |x| try x.finish(m, rows);
+        if (m.roundCard()) |x| try x.finish(m, rows);
         // a gather inside the round that gave up (a captured proxy gather past its deadline: its stretch ran on with
         // the peer's half missing) fails the round here, before any of its logits are read
         try m.coll.check();
@@ -2272,7 +2279,7 @@ pub const Model = struct {
             if (flagged) {
                 m.cand_fell_back = true;
                 if (m.rd.head == .candidates) {
-                    if (m.card) |x| try x.logits(m, rows) else try m.fullHeadGather(R);
+                    if (m.roundCard()) |x| try x.logits(m, rows) else try m.fullHeadGather(R);
                 } else if (!(overlap and read == .logits)) {
                     try gpu.copyD2H(m.ctx.d, std.mem.sliceAsBytes(m.logits[0..R * m.vocab]), m.rd.logits);
                 }
@@ -2314,7 +2321,7 @@ pub const Model = struct {
 
     /// The rounds' GPU clocks (a profile): the forward's start and each stretch's ends, for its gaps.
     pub fn useClock(m: *Model, marks: u8) !void {
-        if (marks != 0 and m.card != null) return error.ClockNeedsIgpuRounds;
+        if (marks != 0 and m.roundCard() != null) return error.ClockNeedsIgpuRounds;
         m.rd.clk_marks = marks == 1 or marks == 3;
         m.rd.clk_ratio = if (marks == 3) 2 else null;
         m.rd.clk_layers = marks == 2 or marks == 3;

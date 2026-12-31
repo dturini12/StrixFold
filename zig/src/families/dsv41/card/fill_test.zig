@@ -57,7 +57,7 @@ const Rec = struct {
     pub fn take(_: *fill.Join, _: *Model, _: *const Chunk, p: usize, l: usize) !void {
         return step(.take, p, l);
     }
-    pub fn moe(_: *Model, l: usize) !void {
+    pub fn moe(_: *fill.Join, _: *Model, l: usize) !void {
         return step(.moe, 0, l);
     }
     pub fn give(_: *fill.Join, _: *Model, _: *const Chunk, p: usize, l: usize) !void {
