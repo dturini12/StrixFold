@@ -31,7 +31,8 @@
     "card.tail",
     "card.fill_take",
     "card.fill_give",
-    "card.fill_back"
+    "card.fill_back",
+    "card.fill_drop_hot"
    ]
   }
  },
@@ -289,7 +290,8 @@
    "kernels": [
     {"id": "card.fill_take", "symbol": "tf_ds_card_fill_take", "block": [256, 1, 1], "numerics": "exact", "feature": "card"},
     {"id": "card.fill_give", "symbol": "tf_ds_card_fill_give", "block": [256, 1, 1], "numerics": "exact", "feature": "card"},
-    {"id": "card.fill_back", "symbol": "tf_ds_card_fill_back", "block": [256, 1, 1], "numerics": "exact", "feature": "card"}
+    {"id": "card.fill_back", "symbol": "tf_ds_card_fill_back", "block": [256, 1, 1], "numerics": "exact", "feature": "card"},
+    {"id": "card.fill_drop_hot", "symbol": "tf_ds_card_fill_drop_hot", "block": [256, 1, 1], "numerics": "exact", "feature": "card"}
    ]
   },
    {

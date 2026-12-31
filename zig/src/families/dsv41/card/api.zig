@@ -166,6 +166,7 @@ pub const Side = struct {
     embed: []const u16 = &.{}, // rank 0: the embedding [vocab, hidden] bf16, mapped from the rank cache
     epoch: u32 = 0, // the last round published
     slots: [max_streams]Slot = @splat(.{}),
+    igpu_graphs: ?*anyopaque = null,
 };
 
 /// The round's descriptor from the rows Model.verify gets, on both ranks. Rows keep today's order: the windows one

@@ -41,6 +41,9 @@ const coll = @import("../coll.zig");
 pub const fg = @import("fill_glue.zig");
 const glue = @import("glue.zig");
 const sched = @import("sched.zig");
+const hot_mod = if (@hasDecl(cuda, "is_hip")) @import("hot.zig") else struct {
+    pub const Hot = void;
+};
 pub const fs = @import("fill_slab.zig");
 const slab = @import("slab.zig");
 const Chunk = fs.Chunk;
@@ -243,6 +246,221 @@ pub fn ahead(parts: usize, layer: usize, part: usize) ?Ahead {
     return null;
 }
 
+/// Per-kernel-family GPU event timing of a chunk's compute stream (HIP, TF_DS_CARD_FILL_PROFILE=1; nothing when off).
+/// Mark i closes the interval since mark i - 1 and names the family it belongs to: a launch's own time, and before it
+/// whatever the stream waited for (wait_up: the partials' copies, which the polls release).
+pub const kprof_max = 4096;
+pub const KProf = struct {
+    pub const Fam = enum {
+        wait_up,
+        gemm_k10,
+        gemm_k12,
+        gemm_k16,
+        attn,
+        compress,
+        ring,
+        mix,
+        qkv_norm,
+        kv_store,
+        index,
+        rot,
+        hot,
+        other,
+
+        pub fn of(comptime name: []const u8) Fam {
+            const eq = std.mem.eql;
+            if (eq(u8, name, "fill_gemm_k10")) return .gemm_k10;
+            if (eq(u8, name, "fill_gemm_k12")) return .gemm_k12;
+            if (eq(u8, name, "fill_gemm_k16")) return .gemm_k16;
+            if (eq(u8, name, "fill_attn")) return .attn;
+            if (eq(u8, name, "fill_compress")) return .compress;
+            if (eq(u8, name, "fill_ring")) return .ring;
+            if (eq(u8, name, "fill_mix") or eq(u8, name, "fill_mix0") or eq(u8, name, "fill_finish") or eq(u8, name, "embed_init") or eq(u8, name, "engram_gate")) return .mix;
+            if (eq(u8, name, "q_kv_norm")) return .qkv_norm;
+            if (eq(u8, name, "kv_store")) return .kv_store;
+            if (eq(u8, name, "rot_many") or eq(u8, name, "fill_engram_rot")) return .rot;
+            if (std.mem.startsWith(u8, name, "index_") or eq(u8, name, "rope_qd") or eq(u8, name, "iota_vis")) return .index;
+            if (eq(u8, name, "swiglu_rot")) return .hot;
+            return .other;
+        }
+    };
+    ev: []cuda.Event, // kprof_max + 1, on the compute stream
+    fam: []Fam,
+    dn: []cuda.Event, // two a (layer, part), on the down stream: after the compute it follows, after its flag
+    n: usize = 0,
+    dn_n: usize = 0,
+    over: bool = false,
+
+    fn mark(kp: *KProf, s: cuda.Stream, f: Fam) void {
+        if (kp.n >= kprof_max) {
+            kp.over = true;
+            return;
+        }
+        kp.ev[kp.n + 1].record(s) catch return;
+        kp.fam[kp.n] = f;
+        kp.n += 1;
+    }
+};
+
+/// HIP, TF_DS_CARD_FILL_SUM (on unless 0): the two ranks' partials of a (part, layer) go to
+/// the card as ONE bf16 row a chunk row, not two fp32 ones: a quarter of the bytes on the card's cable, which is what a prompt
+/// chunk waits for (CP-10a: 1.68 GB a chunk up against 0.44 GB down, at about 2.4 GB/s).
+///
+/// The same bits. fill_mix and engram_gate take of the partials only y = bf16(own0 + own1) (mix.cuh's post_y: one fp32 add,
+/// then rne_hi). Rank 0's CPU makes exactly that: the IEEE add of the same two floats, the same integer rounding. The card
+/// widens the bf16 to fp32 (fill_y16, exact) and runs the mix with one partial, whose pack returns the bf16 it came from.
+///
+/// Who waits for what. Threads of this rank wait for own0(p, l) and own1(p, l), each sums its share of the part's rows into
+/// pinned memory of the card's driver, and the last one raises the pair's flag: a word of own0's flag page past the layers'
+/// (slot sum_slot + l), so the slab's layout, the kernels' headers and rank 1 know nothing of it. The card polls that flag
+/// alone. fill_slab's rules hold as they were: the sum of (p, l) is read from own0[p] and own1[p] before its flag, hence
+/// before the card can raise xf(p, l + 1), which is what lets the iGPU and the link write those places again; and the sum's
+/// place of part p is written again only behind own(p, l + 1), after the card's copy of (p, l).
+///
+/// WIDE (with TF_DS_CARD_FILL_HOT). The card then adds a partial of its own, so the sum stays fp32: own0 + own1 in one row,
+/// half the bytes, and the mix takes bf16((own0 + own1) + card's). Without the Summer that mode adds the card's to own0
+/// first; the two orders round differently, as the mode itself does against the iGPUs' shared expert.
+pub const Summer = struct {
+    pub const max_threads = 8;
+    pub const sum_slot = 32;
+    io: Io,
+    m: Fill,
+    out: []u8, // bf16 [max_rows][hidden], pinned; wide: fp32
+    wide: bool = false,
+    c: Chunk = undefined,
+    threads: [max_threads]?std.Thread = @splat(null),
+    want: usize,
+    go: std.atomic.Value(u32) = .init(0), // the threads that run, once all are started
+    stop: std.atomic.Value(bool) = .init(false),
+    done: [fs.max_parts * fs.layers]std.atomic.Value(u32) = @splat(.init(0)),
+    ns: std.atomic.Value(u64) = .init(0),
+    /// Thread 0's clock of a chunk's pairs (TF_DS_CARD_FILL_PROFILE): ns from both partials up to the sum's flag, and how
+    /// many pairs. (From x to a rank's partial: fill.zig's Watch, on each rank.)
+    lat: [2]u64 = @splat(0),
+    timed: bool = false,
+
+    pub fn flag(p: usize, l: usize) usize {
+        return fs.flagAt(.own0, p, 0) + (sum_slot + l) * fs.flag_step;
+    }
+    comptime {
+        std.debug.assert((sum_slot + fs.layers) * fs.flag_step <= fs.flag_part and sum_slot >= fs.layers);
+    }
+
+    fn start(s: *Summer, c: *const Chunk) void {
+        s.c = c.*;
+        s.stop.store(false, .release);
+        s.go.store(0, .release);
+        s.ns.store(0, .release);
+        s.lat = @splat(0);
+        for (&s.done) |*d| d.store(0, .release);
+        // (as Fill.setFlags does for the slab's own flags, which these are not among)
+        if (c.epoch % (1 << 30) == 0) for (0..fs.max_parts) |p| for (0..fs.layers) |l| s.m.s.raise(flag(p, l), c.epoch -% 1);
+        var n: u32 = 0;
+        for (0..s.want) |k| {
+            s.threads[n] = std.Thread.spawn(.{}, work, .{ s, @as(u32, @intCast(k)) }) catch null;
+            if (s.threads[n] == null) break;
+            n += 1;
+        }
+        if (n == 0) return s.m.s.fail(.host, .{ .why = .driver, .at = fs.Region.own0.at() }); // (every wait of the chunk ends by it)
+        s.go.store(n, .release);
+    }
+
+    fn join(s: *Summer) void {
+        s.stop.store(true, .release);
+        for (&s.threads) |*t| if (t.*) |th| {
+            th.join();
+            t.* = null;
+        };
+    }
+
+    fn work(s: *Summer, k: u32) void {
+        var n: u32 = 0;
+        while (true) {
+            n = s.go.load(.acquire);
+            if (n != 0) break;
+            if (s.stop.load(.acquire)) return;
+            std.atomic.spinLoopHint();
+        }
+        if (k >= n) return;
+        const c = &s.c;
+        for (0..fs.layers) |l| for (0..c.parts) |p| {
+            const f0 = fs.flagAt(.own0, p, l);
+            const f1 = fs.flagAt(.own1, p, l);
+            var turns: u32 = 0;
+            const clock = s.timed and k == 0;
+            while (true) : (turns +%= 1) {
+                if (s.m.s.isUp(f0, c.epoch) and s.m.s.isUp(f1, c.epoch)) break;
+                if (s.stop.load(.acquire)) return;
+                if (turns % 64 == 63 and s.m.s.failed()) return;
+                if (turns < 4096) std.atomic.spinLoopHint() else std.Io.sleep(s.io, .fromMicroseconds(20), .awake) catch {};
+            }
+            const t0 = Io.Timestamp.now(s.io, .awake);
+            const r = c.part(p);
+            const lo = r.n * k / n;
+            const hi = r.n * (k + 1) / n;
+            const a = floats(s.m.bytesAt(c, .own0, p, l));
+            const b = floats(s.m.bytesAt(c, .own1, p, l));
+            if (s.wide) {
+                const to = floats(s.out[(r.first + lo) * fs.own_row ..][0 .. (hi - lo) * fs.own_row]);
+                for (to, a[lo * D .. hi * D], b[lo * D .. hi * D]) |*y, x0, x1| y.* = x0 + x1;
+            } else {
+                const to: []u16 = @alignCast(std.mem.bytesAsSlice(u16, @as([]align(2) u8, @alignCast(s.out[(r.first + lo) * fs.x_row ..][0 .. (hi - lo) * fs.x_row]))));
+                sumRows(to, a[lo * D .. hi * D], b[lo * D .. hi * D]);
+            }
+            _ = s.ns.fetchAdd(@intCast(t0.durationTo(Io.Timestamp.now(s.io, .awake)).nanoseconds), .monotonic);
+            if (s.done[p * fs.layers + l].fetchAdd(1, .acq_rel) + 1 == n) s.m.s.raise(flag(p, l), c.epoch);
+            if (clock) {
+                s.lat[0] += @intCast(t0.durationTo(Io.Timestamp.now(s.io, .awake)).nanoseconds);
+                s.lat[1] += 1;
+            }
+        };
+    }
+
+    /// to[i] = mix.cuh's rne_hi(a[i] + b[i]) >> 16: post_y's sum and pack, in its order.
+    pub fn sumRows(to: []u16, a: []const f32, b: []const f32) void {
+        const W = 16;
+        const F = @Vector(W, f32);
+        const U = @Vector(W, u32);
+        var i: usize = 0;
+        while (i + W <= to.len) : (i += W) {
+            const x: F = a[i..][0..W].*;
+            const y: F = b[i..][0..W].*;
+            const u: U = @bitCast(x + y);
+            const v = (u +% @as(U, @splat(0x7fff)) +% ((u >> @splat(16)) & @as(U, @splat(1)))) >> @splat(16);
+            to[i..][0..W].* = @as(@Vector(W, u16), @truncate(v));
+        }
+        while (i < to.len) : (i += 1) {
+            const u: u32 = @bitCast(a[i] + b[i]);
+            to[i] = @truncate((u +% 0x7fff +% ((u >> 16) & 1)) >> 16);
+        }
+    }
+};
+
+test "Summer.sumRows is post_y's pack of the sum" {
+    var rng: std.Random.DefaultPrng = .init(7);
+    const r = rng.random();
+    var a: [1000]f32 = undefined;
+    var b: [1000]f32 = undefined;
+    var got: [1000]u16 = undefined;
+    for (&a, &b, 0..) |*x, *y, i| {
+        x.* = @bitCast(r.int(u32));
+        y.* = if (i % 7 == 0) -x.* else @bitCast(r.int(u32));
+        if (i % 5 == 0) {
+            x.* = (r.float(f32) - 0.5) * 8;
+            y.* = (r.float(f32) - 0.5) * 1e-3;
+        }
+    }
+    a[3] = 1.0;
+    b[3] = 0x1p-8; // a tie between two bf16 values: to the even one
+    Summer.sumRows(&got, &a, &b);
+    for (a, b, got) |x, y, g| {
+        const u: u32 = @bitCast(x + y);
+        const want: u16 = @truncate((u +% 0x7fff +% ((u >> 16) & 1)) >> 16);
+        try std.testing.expectEqual(want, g);
+    }
+    try std.testing.expectEqual(@as(u16, 0x3f80), got[3]);
+}
+
 pub const Queue = struct {
     k: Kernels,
     /// The decode rounds' kernels, weights, state and stream (its first).
@@ -260,7 +478,22 @@ pub const Queue = struct {
     engram: bool,
     launches: usize = 0, // of the last chunk
     where: struct { step: []const u8 = "", layer: usize = 0, part: usize = 0 } = .{},
+    prof_on: bool = false,
+    prof_ev: [130]cuda.Event = undefined,
+    prof_n: usize = 0,
+    prof_parts: usize = 0,
+    kp: ?*KProf = null,
+    fill_hot: FillHotMode = .off,
+    fill_max_hot: i32 = 6,
+    g_card: u64 = 0,
+    k_fill_add: ?cuda.Function = null,
+    /// The partials come summed (Summer): its pinned rows and the kernel that widens them, else null. sum_wide: fp32 rows,
+    /// which need no widening.
+    sum: ?[]u8 = null,
+    sum_wide: bool = false,
+    k_y16: ?cuda.Function = null,
 
+    pub const FillHotMode = enum { off, shared, all };
     pub const Stream = enum { compute, polls, up, down };
     pub const Error = cuda.Error || error{ CardRefused, BadChunk };
 
@@ -287,6 +520,17 @@ pub const Queue = struct {
             const w = q.stream(.polls);
             try w.d.check(w.d.api.cuMemsetD32Async(q.pass(0, 0), c.epoch -% 1, fs.max_parts * (fs.layers + 1), w.handle), "cuMemsetD32Async");
         }
+        if (q.prof_on) {
+            q.prof_n = 0;
+            q.prof_parts = c.parts;
+            try q.prof_ev[0].record(q.stream(.compute));
+            if (q.kp) |kp| {
+                kp.n = 0;
+                kp.dn_n = 0;
+                kp.over = false;
+                try kp.ev[0].record(q.stream(.compute));
+            }
+        }
         for (0..fs.layers + 1) |l| for (0..c.parts) |p| {
             if (c.engram != 0) if (ahead(c.parts, l, p)) |e| {
                 q.where = .{ .layer = fs.engram_at[e.j], .part = e.part };
@@ -296,15 +540,53 @@ pub const Queue = struct {
             if (l == 0) {
                 try q.fetch(c, .emb, p, 0, l, q.pass(p, l), q.b.xf);
             } else {
-                // rank 0's is the first of the two, by the link's way
-                try q.fetch(c, .own0, p, l - 1, l - 1, 0, q.b.g[0]);
-                try q.fetch(c, .own1, p, l - 1, l - 1, q.pass(p, l), q.b.g[1]);
+                if (q.sum != null) {
+                    try q.fetchSum(c, p, l - 1, q.pass(p, l));
+                } else {
+                    // rank 0's is the first of the two, by the link's way
+                    try q.fetch(c, .own0, p, l - 1, l - 1, 0, q.b.g[0]);
+                    try q.fetch(c, .own1, p, l - 1, l - 1, q.pass(p, l), q.b.g[1]);
+                }
             }
             try q.follow(.compute, .up);
+            if (l >= 1) if (q.k_y16) |k| if (q.sum != null and !q.sum_wide) {
+                // bf16 [n, hidden] at g[1]'s place of the part -> fp32 at g[0]'s
+                q.where.step = "fill_y16";
+                const n: u32 = @intCast(c.part(p).n * D);
+                var args: cuda.Args = .{};
+                args.add(q.chunkAt(q.b.g[0], c, p, fs.own_row));
+                args.add(q.chunkAt(q.b.g[1], c, p, fs.x_row));
+                args.add(n);
+                try cuda.launch.launch(k, .{ .grid = .{ .x = @min(@as(u32, 2048), (n / 4 + 255) / 256) }, .block = .{ .x = 256 } }, q.stream(.compute), &args);
+                q.launches += 1;
+                if (q.kp) |kp| kp.mark(q.stream(.compute), .other);
+            };
+            if (q.prof_on and q.prof_n * 2 + 2 < q.prof_ev.len) try q.prof_ev[q.prof_n * 2 + 1].record(q.stream(.compute));
+            if (q.kp) |kp| kp.mark(q.stream(.compute), .wait_up);
+            if (comptime @hasDecl(cuda, "is_hip")) {
+                if (l >= 1 and q.fill_hot != .off) try q.addCardMoE(c, p);
+            }
             if (l < fs.layers) try q.layer(c, p, l) else try q.site(c, p, l, .attn, q.chunkAt(q.b.h, c, p, fs.h_row), q.b.tmp, .pending, q.chunkAt(q.b.xf, c, p, fs.x_row), &.{});
+            if (q.kp) |kp| kp.mark(q.stream(.compute), .other);
             try q.follow(.down, .compute);
+            const dn_at: ?usize = if (q.kp) |kp| (if (kp.dn_n * 2 + 1 < kp.dn.len) kp.dn_n else null) else null;
+            if (dn_at) |i| try q.kp.?.dn[2 * i].record(q.stream(.down));
             try q.send(.{ .off = fs.spanOf(c, .xf, p, l).off, .len = fs.spanOf(c, .xf, p, l).len }, q.chunkAt(q.b.xf, c, p, fs.x_row));
             try q.raise(.xf, p, l, q.pass(p, l));
+            if (dn_at) |i| {
+                try q.kp.?.dn[2 * i + 1].record(q.stream(.down));
+                q.kp.?.dn_n += 1;
+            }
+            if (comptime @hasDecl(cuda, "is_hip")) {
+                if (l < fs.layers and q.fill_hot != .off) {
+                    try q.runCardMoE(c, p, l);
+                    if (q.kp) |kp| kp.mark(q.stream(.compute), .hot);
+                }
+            }
+            if (q.prof_on and q.prof_n * 2 + 2 < q.prof_ev.len) {
+                try q.prof_ev[q.prof_n * 2 + 2].record(q.stream(.compute));
+                q.prof_n += 1;
+            }
         };
         if (c.back_count > 0) {
             const p = c.parts - 1;
@@ -317,6 +599,12 @@ pub const Queue = struct {
         }
         q.where = .{ .step = "the index's error word", .layer = fs.layers };
         try s.d.check(s.d.api.cuMemcpyDtoHAsync_v2(q.err, q.state + @offsetOf(fg.State, "err"), 4, s.handle), "cuMemcpyDtoHAsync");
+        // Flush all four streams (notably .down after the final xf/back raises) before returning so ROCm/CLR does not
+        // hold the trailing DtoH flag copies in a deferred batch while fill.zig waits on link.finish() before card.finish().
+        if (@hasDecl(cuda, "is_hip")) {
+            try q.marks.get(.down).record(q.stream(.down));
+            for (&q.streams.values) |st| _ = st.done() catch {};
+        }
     }
 
     fn stream(q: *const Queue, x: Stream) cuda.Stream {
@@ -357,6 +645,29 @@ pub const Queue = struct {
         try s.d.check(s.d.api.cuMemcpyHtoDAsync_v2(to + from.len / c.part(p).n * c.cut[p], from.ptr, from.len, s.handle), "cuMemcpyHtoDAsync");
     }
 
+    /// The summed partials of (p, index) into g[1]'s place of the part as bf16, once the Summer's flag is up.
+    fn fetchSum(q: *Queue, c: *const Chunk, p: usize, index: usize, passed: u64) Error!void {
+        const a: fg.WaitArgs = .{
+            .slab = q.slab_at,
+            .state = q.state,
+            .pass = passed,
+            .wait_ns = q.wait_ns,
+            .flag = @intCast(Summer.flag(p, index)),
+            .epoch = c.epoch,
+            .fault = @bitCast(slab.Fault{ .why = .timeout, .at = fs.Region.own0.at(), .group = @intCast(p), .layer = @intCast(index) }),
+        };
+        if (!fg.waitOk(&a)) return q.refuse(.fill_wait);
+        try q.goOn(.polls, Kernel.fill_wait, .{ .x = 1, .y = 1, .z = 1, .threads = 1 }, .{a});
+        try q.follow(.up, .polls);
+        const r = c.part(p);
+        const row: usize = if (q.sum_wide) fs.own_row else fs.x_row;
+        const from = q.sum.?[r.first * row ..][0 .. r.n * row];
+        const s = q.stream(.up);
+        // bf16 to g[1]'s place, which fill_y16 widens into g[0]'s; wide: fp32 straight to g[0]'s
+        const to = if (q.sum_wide) q.chunkAt(q.b.g[0], c, p, fs.own_row) else q.chunkAt(q.b.g[1], c, p, fs.x_row);
+        try s.d.check(s.d.api.cuMemcpyHtoDAsync_v2(to, from.ptr, from.len, s.handle), "cuMemcpyHtoDAsync");
+    }
+
     fn send(q: *Queue, to: slab.Span, from: u64) Error!void {
         const s = q.stream(.down);
         const bytes = q.mem.s.span(to);
@@ -381,6 +692,7 @@ pub const Queue = struct {
         inline for (values) |v| args.add(v);
         try cuda.launch.launch(f, .{ .grid = .{ .x = g.x, .y = g.y, .z = g.z }, .block = .{ .x = g.threads } }, q.stream(s), &args);
         q.launches += 1;
+        if (q.kp) |kp| if (s == .compute) kp.mark(q.stream(.compute), comptime KProf.Fam.of(@tagName(k)));
     }
 
     fn go(q: *Queue, comptime k: anytype, g: glue.Grid, values: anytype) Error!void {
@@ -427,6 +739,7 @@ pub const Queue = struct {
         try q.fetch(c, .eg0, p, j, l, 0, q.b.eg[0]);
         try q.fetch(c, .eg1, p, j, l, 0, q.b.eg[1]);
         try q.follow(.compute, .up);
+        if (q.kp) |kp| kp.mark(q.stream(.compute), .wait_up);
         const a: fg.EngramRotArgs = .{ .x = .{ q.chunkAt(q.b.eg[0], c, p, fs.eg_row), q.chunkAt(q.b.eg[1], c, p, fs.eg_row) }, .suh = w.suh, .xh = q.b.work, .rows = n };
         if (w.K != 2 * fs.eg_k or w.N != 5 * D or !fg.engramRotOk(&a)) return q.refuse(Kernel.fill_engram_rot);
         try q.go(Kernel.fill_engram_rot, fg.engramRotGrid(n), .{a});
@@ -446,8 +759,9 @@ pub const Queue = struct {
         var m: fg.MixArgs = .{ .x = x, .xo = xo, .post = q.chunkAt(b.post, c, p, 16), .comb = q.chunkAt(b.comb, c, p, 64), .pre_in = from, .@"fn" = if (which == .attn) w.fn_a else w.fn_f, .part = b.part, .out = out, .rows = n, .np = 2 };
         switch (post) {
             .none => m.np = 0,
-            .pending => for (&m.g, b.g) |*g, y| {
-                g.* = q.chunkAt(y, c, p, fs.own_row);
+            .pending => {
+                for (&m.g, b.g) |*g, y| g.* = q.chunkAt(y, c, p, fs.own_row);
+                if (q.sum != null) m.np = 1; // (g[0] holds their sum's bf16, widened)
             },
             .at => |g| m.g = g,
         }
@@ -489,7 +803,7 @@ pub const Queue = struct {
             try q.go(sched.Kernel.embed_init, .{ .x = @intCast(5 * n), .y = 1, .z = 1, .threads = glue.mix_block }, .{e});
             try q.site(c, p, l, .attn, b.tmp, 0, .none, b.xa, next);
         } else if (c.engram != 0 and w.eng.T != 0) {
-            const e: glue.EngramArgs = .{ .h = h, .out = b.tmp, .kv = q.chunkAt(b.yeg, c, p, yeg_row), .qk = w.qk, .g = .{ q.chunkAt(b.g[0], c, p, fs.own_row), q.chunkAt(b.g[1], c, p, fs.own_row), 0, 0 }, .post = q.chunkAt(b.post, c, p, 16), .comb = q.chunkAt(b.comb, c, p, 64), .eps = eps, .rows = n, .np = 2 };
+            const e: glue.EngramArgs = .{ .h = h, .out = b.tmp, .kv = q.chunkAt(b.yeg, c, p, yeg_row), .qk = w.qk, .g = .{ q.chunkAt(b.g[0], c, p, fs.own_row), q.chunkAt(b.g[1], c, p, fs.own_row), 0, 0 }, .post = q.chunkAt(b.post, c, p, 16), .comb = q.chunkAt(b.comb, c, p, 64), .eps = eps, .rows = n, .np = if (q.sum != null) 1 else 2 };
             if (e.qk % 16 != 0) return q.refuse(sched.Kernel.engram_gate);
             try q.go(sched.Kernel.engram_gate, .{ .x = @intCast(n), .y = 1, .z = 1, .threads = glue.mix_block }, .{e});
             try q.site(c, p, l, .attn, b.tmp, 0, .none, b.xa, next);
@@ -548,7 +862,49 @@ pub const Queue = struct {
             }
             try q.linears(n, &o, tables, pos);
         }
-        try q.site(c, p, l, .ffn, b.tmp, h, .{ .at = .{ at, at + rows * fs.own_row } }, q.chunkAt(b.xf, c, p, fs.x_row), &.{});
+        const ffn_next: [2]*const Lin = .{ &w.w1, &w.w3 };
+        const ffn_rot: []const *const Lin = if (@hasDecl(cuda, "is_hip") and q.fill_hot != .off) ffn_next[0..] else &.{};
+        try q.site(c, p, l, .ffn, b.tmp, h, .{ .at = .{ at, at + rows * fs.own_row } }, q.chunkAt(b.xf, c, p, fs.x_row), ffn_rot);
+    }
+
+    fn addCardMoE(q: *Queue, c: *const Chunk, p: usize) Error!void {
+        if (comptime !@hasDecl(cuda, "is_hip")) return;
+        const rows = c.part(p).n;
+        const k_add = q.k_fill_add orelse return;
+        q.where.step = "fill_add_f32";
+        try hot_mod.Hot.fillAddFn(k_add, q.stream(.compute), q.chunkAt(q.b.g[0], c, p, fs.own_row), q.chunkAt(q.g_card, c, p, fs.own_row), @intCast(rows * D));
+        if (q.kp) |kp| kp.mark(q.stream(.compute), .hot);
+    }
+
+    fn runCardMoE(q: *Queue, c: *const Chunk, p: usize, l: usize) Error!void {
+        if (comptime !@hasDecl(cuda, "is_hip")) return;
+        const s = q.base;
+        const w = &s.w.layers[l];
+        const b = &q.b;
+        const rows = c.part(p).n;
+        const n: i32 = @intCast(rows);
+        const g_out = q.chunkAt(q.g_card, c, p, fs.own_row);
+
+        // Shared expert on card (rotated inputs already written to b.work by q.site(.ffn))
+        const g_sh = b.work + (24 << 20);
+        const u_sh = b.work + (36 << 20);
+        const xd_sh = b.work + (48 << 20);
+        try q.linears(n, &.{
+            .{ .w = w.w1, .xh = b.work, .ldx = D, .y = g_sh, .ldy = 2304, .dt = .f32 },
+            .{ .w = w.w3, .xh = b.work + rows * fs.x_row, .ldx = D, .y = u_sh, .ldy = 2304, .dt = .f32 },
+        }, .{ 0, 0 }, 0);
+        const sw: glue.SwigluArgs = .{ .g = g_sh, .u = u_sh, .suh = w.w2.suh, .h = xd_sh, .ld = 2304, .ldh = 2304, .width = 2304, .rows = n, .limit = 10 };
+        if (!glue.swigluOk(&sw)) return q.refuse(sched.Kernel.swiglu_rot);
+        try q.go(sched.Kernel.swiglu_rot, .{ .x = glue.swigluGrid(n, 2304), .y = 1, .z = 1, .threads = glue.swiglu_block }, .{sw});
+        try q.linears(n, &.{.{ .w = w.w2, .xh = xd_sh, .ldx = 2304, .y = g_out, .ldy = D, .dt = .f32 }}, .{ 0, 0 }, 0);
+
+        // Hot routed experts on card (accumulating into g_out)
+        if (q.fill_hot == .all) {
+            if (s.hot) |ht| {
+                q.where.step = "fill_hot_layer";
+                try ht.fillHotLayer(q.stream(.compute), s.k.get(.route_parts), l, n, q.chunkAt(b.xf, c, p, fs.x_row), w.gate, w.bias, b.work, g_out, q.fill_max_hot);
+            }
+        }
     }
 
     /// A kv source layer's rows into its stores: the raw rows, the closed pairs' compressed rows and their index keys.
@@ -645,6 +1001,11 @@ pub const Impl = struct {
     reg: cuda.Registered,
     modules: std.EnumArray(Kernel.Mod, cuda.Module),
     buffers: cuda.DeviceBuffer,
+    g_card_buf: ?cuda.DeviceBuffer = null,
+    own_hot_mod: ?cuda.Module = null,
+    summer: ?*Summer = null,
+    queue_ns: u64 = 0, // the launch thread's time in Queue.queue of the last chunk (profile)
+    sum_pinned: ?cuda.HostBuffer = null,
     status: cuda.DeviceBuffer,
     pinned: cuda.HostBuffer,
     q: Queue,
@@ -676,12 +1037,17 @@ pub const Impl = struct {
         }
         f.ran = true;
         f.last = x.*;
+        if (f.summer) |s| s.start(&f.last);
         f.c.start(.{ .ptr = f, .run = launchAll });
     }
 
     /// The card's launch thread, its context current.
     fn launchAll(ptr: *anyopaque) anyerror!void {
         const f = of(ptr);
+        const t0 = if (f.q.prof_on) Io.Timestamp.now(f.io, .awake) else undefined;
+        defer if (f.q.prof_on) {
+            f.queue_ns = @intCast(t0.durationTo(Io.Timestamp.now(f.io, .awake)).nanoseconds);
+        };
         f.q.queue(&f.last) catch |err| {
             const w = f.q.where;
             std.log.err("dsv41: card chunk {d}: {s} of layer {d}, part {d}: {s} ({t})", .{ f.last.epoch, w.step, w.layer, w.part, if (err == error.CardRefused) "its arguments are outside the kernel's limits, not launched" else "the driver refused it", err });
@@ -693,10 +1059,58 @@ pub const Impl = struct {
     fn finish(ptr: *anyopaque) anyerror!void {
         const f = of(ptr);
         f.c.queued();
+        defer if (f.summer) |s| s.join(); // (the streams are through, or a fault ends its waits)
         // an error here is check's to report: the caller still has the link to finish
         f.c.enter() catch return f.dead();
         defer f.c.leave();
         for (&f.q.streams.values) |s| s.synchronize() catch f.dead();
+        if (@hasDecl(cuda, "is_hip")) {
+            if (f.q.prof_on and f.q.prof_n > 0 and !f.c.broken) {
+                var wait_ms: f64 = 0;
+                var comp_ms: f64 = 0;
+                var idx_ms: f64 = 0;
+                const parts = f.q.prof_parts;
+                for (0..f.q.prof_n) |i| {
+                    const w = cuda.Event.elapsedMs(f.q.prof_ev[2 * i], f.q.prof_ev[2 * i + 1]) catch 0;
+                    const c = cuda.Event.elapsedMs(f.q.prof_ev[2 * i + 1], f.q.prof_ev[2 * i + 2]) catch 0;
+                    wait_ms += w;
+                    comp_ms += c;
+                    const lay = i / parts;
+                    if (lay == 2 or lay == 8 or lay == 14) idx_ms += c;
+                }
+                const tot = cuda.Event.elapsedMs(f.q.prof_ev[0], f.q.prof_ev[2 * f.q.prof_n]) catch 0;
+                std.log.info("dsv41: card_fill_profile: rows={d} parts={d} start={d} back={d}: compute={d:.1}ms (idx2_8_14={d:.1}ms) wait_up={d:.1}ms total_gpu={d:.1}ms", .{
+                    f.last.rows, parts, f.last.start, f.last.back_count, comp_ms, idx_ms, wait_ms, tot,
+                });
+                f.q.prof_n = 0;
+                if (f.q.kp) |kp| {
+                    const Fam = KProf.Fam;
+                    var ms: std.EnumArray(Fam, f64) = .initFill(0);
+                    var calls: std.EnumArray(Fam, u32) = .initFill(0);
+                    for (0..kp.n) |i| {
+                        const e = cuda.Event.elapsedMs(kp.ev[i], kp.ev[i + 1]) catch 0;
+                        ms.getPtr(kp.fam[i]).* += e;
+                        calls.getPtr(kp.fam[i]).* += 1;
+                    }
+                    var down: f64 = 0;
+                    for (0..kp.dn_n) |i| down += cuda.Event.elapsedMs(kp.dn[2 * i], kp.dn[2 * i + 1]) catch 0;
+                    var buf: [1024]u8 = undefined;
+                    var w: std.Io.Writer = .fixed(&buf);
+                    for (std.enums.values(Fam)) |fam| w.print(" {t}={d:.1}ms/{d}", .{ fam, ms.get(fam), calls.get(fam) }) catch {};
+                    var lat: f64 = 0;
+                    if (f.summer) |sm| if (sm.lat[1] > 0) {
+                        lat = @as(f64, @floatFromInt(sm.lat[0])) / 1e6 / @as(f64, @floatFromInt(sm.lat[1]));
+                    };
+                    std.log.info("dsv41: card_fill_kprof: rows={d} parts={d} start={d} back={d}:{s} | down={d:.1}ms/{d} sum_cpu={d:.1}ms, {d:.2} ms a pair; queue() {d:.1}ms for {d} launches{s}", .{
+                        f.last.rows, parts, f.last.start, f.last.back_count, w.buffered(), down, kp.dn_n,
+                        if (f.summer) |sm| @as(f64, @floatFromInt(sm.ns.load(.monotonic))) / 1e6 else 0,
+                        lat,
+                        @as(f64, @floatFromInt(f.queue_ns)) / 1e6, f.q.launches,
+                        if (kp.over) " (marks ran out: later launches uncounted)" else "",
+                    });
+                }
+            }
+        }
     }
 
     fn dead(f: *Impl) void {
@@ -756,10 +1170,28 @@ pub const Impl = struct {
     }
 
     fn free(f: *Impl) void {
+        if (f.q.prof_on) for (&f.q.prof_ev) |*e| e.deinit();
+        if (f.q.kp) |kp| {
+            for (kp.ev) |*e| e.deinit();
+            for (kp.dn) |*e| e.deinit();
+            f.gpa.free(kp.ev);
+            f.gpa.free(kp.fam);
+            f.gpa.free(kp.dn);
+            f.gpa.destroy(kp);
+            f.q.kp = null;
+        }
         for (&f.q.marks.values) |*e| e.deinit();
         for (own_streams) |s| f.q.streams.getPtr(s).deinit();
+        if (f.summer) |s| {
+            s.join();
+            f.gpa.destroy(s);
+            f.summer = null;
+        }
+        if (f.sum_pinned) |*b| b.free();
         f.pinned.free();
         f.status.free();
+        if (f.g_card_buf) |*g| g.free();
+        if (f.own_hot_mod) |*m| m.unload();
         f.buffers.free();
         f.reg.deinit();
         for (&f.modules.values) |*m| m.unload();
@@ -838,7 +1270,7 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, c: *cardz.Impl, mem: Fill, setup
     var streams: usize = 0;
     errdefer for (own_streams[0..streams]) |s| q.streams.getPtr(s).deinit();
     for (own_streams) |s| {
-        q.streams.set(s, if (s == .polls) try .initFirst(d) else try .init(d, true));
+        q.streams.set(s, if (s == .polls and !@hasDecl(cuda, "is_hip")) try .initFirst(d) else try .init(d, true));
         streams += 1;
     }
     var events: usize = 0;
@@ -846,6 +1278,72 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, c: *cardz.Impl, mem: Fill, setup
     for (&q.marks.values) |*e| {
         e.* = try .init(d, false);
         events += 1;
+    }
+    if (@hasDecl(cuda, "is_hip")) {
+        if (std.c.getenv("TF_DS_CARD_FILL_PROFILE")) |pv| {
+            if (std.mem.eql(u8, std.mem.span(pv), "1")) {
+                for (&q.prof_ev) |*e| e.* = try .init(d, true);
+                q.prof_on = true;
+                const kp = try gpa.create(KProf);
+                kp.* = .{ .ev = try gpa.alloc(cuda.Event, kprof_max + 1), .fam = try gpa.alloc(KProf.Fam, kprof_max), .dn = try gpa.alloc(cuda.Event, 2 * fs.max_parts * (fs.layers + 1)) };
+                for (kp.ev) |*e| e.* = try .init(d, true);
+                for (kp.dn) |*e| e.* = try .init(d, true);
+                q.kp = kp;
+            }
+        }
+    }
+    var target_fill_hot: Queue.FillHotMode = .off;
+    var target_fill_max_hot: i32 = 6;
+    if (comptime @hasDecl(cuda, "is_hip")) {
+        if (std.c.getenv("TF_DS_CARD_FILL_HOT")) |fv| {
+            const sv = std.mem.span(fv);
+            if (std.mem.eql(u8, sv, "shared")) {
+                target_fill_hot = .shared;
+            } else if (std.mem.eql(u8, sv, "1") or std.mem.eql(u8, sv, "all")) {
+                if (c.s.hot != null) {
+                    target_fill_hot = .all;
+                } else {
+                    std.log.warn("dsv41: TF_DS_CARD_FILL_HOT={s} requested without TF_DS_CARD_HOT_PACK; falling back to shared-only", .{sv});
+                    target_fill_hot = .shared;
+                }
+            }
+        }
+        if (std.c.getenv("TF_DS_CARD_FILL_MAX_HOT")) |mv| {
+            target_fill_max_hot = @intCast(std.math.clamp(std.fmt.parseInt(u32, std.mem.span(mv), 10) catch 6, 1, 6));
+        }
+        if (target_fill_hot != .off) {
+            f.g_card_buf = try cuda.DeviceBuffer.alloc(d, fs.max_rows * fs.own_row);
+            q.g_card = f.g_card_buf.?.ptr;
+            if (c.s.hot) |ht| {
+                q.k_fill_add = ht.k_fill_add;
+            } else {
+                const kernels = @import("card_kernels");
+                f.own_hot_mod = try cuda.Module.load(d, &kernels.hot_experts);
+                q.k_fill_add = try f.own_hot_mod.?.function("tf_ds_card_fill_add_f32");
+            }
+            std.log.info("dsv41: card: CARD_PREFILL in-card MoE enabled (mode={s}, max_hot={d}, g_card={d} MiB)", .{ @tagName(target_fill_hot), target_fill_max_hot, (fs.max_rows * fs.own_row) / mib });
+        }
+    }
+    if (comptime @hasDecl(cuda, "is_hip")) {
+        const off = if (std.c.getenv("TF_DS_CARD_FILL_SUM")) |v| v[0] == '0' and v[1] == 0 else false;
+        if (!off) {
+            const wide = target_fill_hot != .off;
+            if (!wide) {
+                const kernels = @import("card_kernels");
+                if (f.own_hot_mod == null) f.own_hot_mod = try cuda.Module.load(d, &kernels.hot_experts);
+                q.k_y16 = try f.own_hot_mod.?.function("tf_ds_card_fill_y16");
+            }
+            q.sum_wide = wide;
+            const sum_row: usize = if (wide) fs.own_row else fs.x_row;
+            f.sum_pinned = try cuda.HostBuffer.alloc(d, fs.max_rows * sum_row);
+            var want: usize = 3;
+            if (std.c.getenv("TF_DS_CARD_FILL_SUM_THREADS")) |v| want = std.math.clamp(std.fmt.parseInt(usize, std.mem.span(v), 10) catch 3, 1, Summer.max_threads);
+            const sm = try gpa.create(Summer);
+            sm.* = .{ .io = io, .m = mem, .out = f.sum_pinned.?.bytes, .want = want, .timed = q.prof_on, .wide = wide };
+            f.summer = sm;
+            q.sum = f.sum_pinned.?.bytes;
+            std.log.info("dsv41: card: CARD_PREFILL partials summed on rank 0's CPU ({d} threads): one {s} row up for two fp32 ({d} MiB pinned)", .{ want, if (wide) "fp32" else "bf16", f.sum_pinned.?.bytes.len / mib });
+        }
     }
     std.log.info("dsv41: card: prompt chunks: {d} MiB of scratch; {d} MiB free before, {d} after", .{ len / mib, room.free / mib, (try c.ctx.memInfo()).free / mib });
     if (setup.selftest) {
@@ -863,6 +1361,8 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, c: *cardz.Impl, mem: Fill, setup
         mem.init(0, head.wait_ns);
         f.ran = false;
     }
+    q.fill_hot = target_fill_hot;
+    q.fill_max_hot = target_fill_max_hot;
     return f;
 }
 
@@ -884,7 +1384,8 @@ fn selfTest(f: *Impl) !void {
         for (std.mem.bytesAsSlice(u16, @as([]align(2) u8, @alignCast(m.s.span(.{ .off = off + j * fs.eg_step, .len = n * fs.eg_row }))))) |*x| x.* = small(r, 2);
     };
     var seen: [2][32]u8 = undefined;
-    for (&seen, [_][4]u32{ a.cut, .{ 0, n / 2, n, n } }, [_]u32{ 3, 2 }) |*to, cut, parts| {
+    const cut3: [4]u32 = .{ 0, n / 3, 2 * (n / 3), n };
+    for (&seen, [_][4]u32{ cut3, .{ 0, n / 2, n, n } }, [_]u32{ 3, 2 }) |*to, cut, parts| {
         try f.c.enter();
         try f.c.zeroStore();
         a.epoch += 1;
