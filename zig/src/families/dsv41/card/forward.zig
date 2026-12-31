@@ -46,7 +46,7 @@ pub fn forward(s: *Side, in: *const In) anyerror!void {
 fn queueAll(s: *Side, in: *const In, card: api.Card, d: *const slab.Desc) !void {
     try s.link.begin(d);
     try card.queueRound(d);
-    try igpu.queue(&s.kernels, s.hip, in.e, in.rd, in.ch, d);
+    if (s.igpu_graphs) |p| try igpu.Graphs.fromOpaque(p).run(&s.kernels, s.hip, in.e, in.rd, in.ch, d) else try igpu.queue(&s.kernels, s.hip, in.e, in.rd, in.ch, d);
 }
 
 /// Rank 1 reads the round's Engram rows, both ranks' columns, and the link takes them to the card: rank 0's drive also
@@ -64,7 +64,7 @@ fn followAll(s: *Side, in: *const In, eh: *prompt.EngramHost, d: *const slab.Des
     at.at = .engram;
     const reads = try startReads(eh, in.e.c, in.rows);
     at.at = .none;
-    try igpu.queue(&s.kernels, s.hip, in.e, in.rd, in.ch, d);
+    if (s.igpu_graphs) |p| try igpu.Graphs.fromOpaque(p).run(&s.kernels, s.hip, in.e, in.rd, in.ch, d) else try igpu.queue(&s.kernels, s.hip, in.e, in.rd, in.ch, d);
     // nothing above waits for these rows: the link's senders do, by their flags, and then the card's Engram layers
     at.at = .engram;
     for (in.e.c.engram_layers.slice(), 0..) |li, j| {
@@ -111,7 +111,23 @@ fn prepare(s: *Side, in: *const In) !slab.Desc {
     }
     if (at != rows.ids.len) return error.BadRound;
     for (rows.ids) |id| if (id < 0 or id >= slab.vocab) return error.BadRound;
-    const d = try api.describe(s.epoch +% 1, rows, in.head, in.context_cap, in.taps);
+    var d = try api.describe(s.epoch +% 1, rows, in.head, in.context_cap, in.taps);
+    if (d.rows <= slab.max_group_rows) {
+        // Default 1-group for <=3 rows on live HIP card (avoids 2x dense read on small rounds; 2-group pipelining wins >=4).
+        var single_max: u32 = if (s.igpu_graphs != null) 3 else 0;
+        if (std.c.getenv("TF_DS_CARD_GROUPS")) |v| if (v[0] == '1' and v[1] == 0) {
+            single_max = slab.max_group_rows;
+        };
+        if (std.c.getenv("TF_DS_CARD_SINGLE_MAX")) |v| {
+            const s_val = std.mem.span(v);
+            if (std.fmt.parseInt(u32, s_val, 10)) |parsed| single_max = @min(parsed, slab.max_group_rows) else |_| {}
+        }
+        if (d.rows <= single_max) {
+            d.groups = 1;
+            d.start = .{ 0, 0 };
+            d.count = .{ d.rows, 0 };
+        }
+    }
     try state.beforeRound(s, in.e, in.cs, in.rings, &d);
     return d;
 }
@@ -342,6 +358,19 @@ pub const Join = struct {
         } };
         errdefer j.pinned.free();
         j.side = .{ .gpa = gpa, .rank = o.rank, .mem = mem, .hip = try j.pinned.device(), .kernels = try igpu.load(m.kit), .link = undefined, .card = null };
+        const graphs_off = (if (std.c.getenv("TF_DS_CARD_GRAPHS")) |v| v[0] == '0' and v[1] == 0 else false) or
+            (if (std.c.getenv("TF_DS_CARD_IGPU_GRAPHS")) |v| v[0] == '0' and v[1] == 0 else false);
+        if (!graphs_off) {
+            const ig = try gpa.create(igpu.Graphs);
+            ig.* = igpu.Graphs.init(gpa);
+            j.side.igpu_graphs = ig;
+        }
+        errdefer if (j.side.igpu_graphs) |p| {
+            const ig = igpu.Graphs.fromOpaque(p);
+            ig.deinit();
+            gpa.destroy(ig);
+            j.side.igpu_graphs = null;
+        };
 
         const control = m.fan.links[0] orelse return error.NoControlLink;
         const name = try rank_cache.find(gpa, m.io, m.cache_dir, o.rank, o.world);
@@ -403,6 +432,13 @@ pub const Join = struct {
         const gpa = j.side.gpa;
         if (j.live) settle(&j.side) catch {}; // (stop raised the fault)
         if (j.check) |*x| x.deinit(gpa);
+        if (j.side.igpu_graphs) |p| {
+            const ig = igpu.Graphs.fromOpaque(p);
+            std.log.info("dsv41: card igpu graphs (rank {d}): captured={d} replayed={d} kept={d}", .{ j.side.rank, ig.captured, ig.replayed, ig.map.count() });
+            ig.deinit();
+            gpa.destroy(ig);
+            j.side.igpu_graphs = null;
+        }
         j.side.link.close();
         if (j.side.card) |k| k.close();
         j.closeRank0();

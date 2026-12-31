@@ -260,6 +260,10 @@ pub const Queue = struct {
     engram: bool,
     launches: usize = 0, // of the last chunk
     where: struct { step: []const u8 = "", layer: usize = 0, part: usize = 0 } = .{},
+    prof_on: bool = false,
+    prof_ev: [130]cuda.Event = undefined,
+    prof_n: usize = 0,
+    prof_parts: usize = 0,
 
     pub const Stream = enum { compute, polls, up, down };
     pub const Error = cuda.Error || error{ CardRefused, BadChunk };
@@ -287,6 +291,11 @@ pub const Queue = struct {
             const w = q.stream(.polls);
             try w.d.check(w.d.api.cuMemsetD32Async(q.pass(0, 0), c.epoch -% 1, fs.max_parts * (fs.layers + 1), w.handle), "cuMemsetD32Async");
         }
+        if (q.prof_on) {
+            q.prof_n = 0;
+            q.prof_parts = c.parts;
+            try q.prof_ev[0].record(q.stream(.compute));
+        }
         for (0..fs.layers + 1) |l| for (0..c.parts) |p| {
             if (c.engram != 0) if (ahead(c.parts, l, p)) |e| {
                 q.where = .{ .layer = fs.engram_at[e.j], .part = e.part };
@@ -301,7 +310,12 @@ pub const Queue = struct {
                 try q.fetch(c, .own1, p, l - 1, l - 1, q.pass(p, l), q.b.g[1]);
             }
             try q.follow(.compute, .up);
+            if (q.prof_on and q.prof_n * 2 + 2 < q.prof_ev.len) try q.prof_ev[q.prof_n * 2 + 1].record(q.stream(.compute));
             if (l < fs.layers) try q.layer(c, p, l) else try q.site(c, p, l, .attn, q.chunkAt(q.b.h, c, p, fs.h_row), q.b.tmp, .pending, q.chunkAt(q.b.xf, c, p, fs.x_row), &.{});
+            if (q.prof_on and q.prof_n * 2 + 2 < q.prof_ev.len) {
+                try q.prof_ev[q.prof_n * 2 + 2].record(q.stream(.compute));
+                q.prof_n += 1;
+            }
             try q.follow(.down, .compute);
             try q.send(.{ .off = fs.spanOf(c, .xf, p, l).off, .len = fs.spanOf(c, .xf, p, l).len }, q.chunkAt(q.b.xf, c, p, fs.x_row));
             try q.raise(.xf, p, l, q.pass(p, l));
@@ -317,6 +331,12 @@ pub const Queue = struct {
         }
         q.where = .{ .step = "the index's error word", .layer = fs.layers };
         try s.d.check(s.d.api.cuMemcpyDtoHAsync_v2(q.err, q.state + @offsetOf(fg.State, "err"), 4, s.handle), "cuMemcpyDtoHAsync");
+        // Flush all four streams (notably .down after the final xf/back raises) before returning so ROCm/CLR does not
+        // hold the trailing DtoH flag copies in a deferred batch while fill.zig waits on link.finish() before card.finish().
+        if (@hasDecl(cuda, "is_hip")) {
+            try q.marks.get(.down).record(q.stream(.down));
+            for (&q.streams.values) |st| _ = st.done() catch {};
+        }
     }
 
     fn stream(q: *const Queue, x: Stream) cuda.Stream {
@@ -697,6 +717,27 @@ pub const Impl = struct {
         f.c.enter() catch return f.dead();
         defer f.c.leave();
         for (&f.q.streams.values) |s| s.synchronize() catch f.dead();
+        if (@hasDecl(cuda, "is_hip")) {
+            if (f.q.prof_on and f.q.prof_n > 0 and !f.c.broken) {
+                var wait_ms: f64 = 0;
+                var comp_ms: f64 = 0;
+                var idx_ms: f64 = 0;
+                const parts = f.q.prof_parts;
+                for (0..f.q.prof_n) |i| {
+                    const w = cuda.Event.elapsedMs(f.q.prof_ev[2 * i], f.q.prof_ev[2 * i + 1]) catch 0;
+                    const c = cuda.Event.elapsedMs(f.q.prof_ev[2 * i + 1], f.q.prof_ev[2 * i + 2]) catch 0;
+                    wait_ms += w;
+                    comp_ms += c;
+                    const lay = i / parts;
+                    if (lay == 2 or lay == 8 or lay == 14) idx_ms += c;
+                }
+                const tot = cuda.Event.elapsedMs(f.q.prof_ev[0], f.q.prof_ev[2 * f.q.prof_n]) catch 0;
+                std.log.info("dsv41: card_fill_profile: rows={d} parts={d} start={d} back={d}: compute={d:.1}ms (idx2_8_14={d:.1}ms) wait_up={d:.1}ms total_gpu={d:.1}ms", .{
+                    f.last.rows, parts, f.last.start, f.last.back_count, comp_ms, idx_ms, wait_ms, tot,
+                });
+                f.q.prof_n = 0;
+            }
+        }
     }
 
     fn dead(f: *Impl) void {
@@ -756,6 +797,7 @@ pub const Impl = struct {
     }
 
     fn free(f: *Impl) void {
+        if (f.q.prof_on) for (&f.q.prof_ev) |*e| e.deinit();
         for (&f.q.marks.values) |*e| e.deinit();
         for (own_streams) |s| f.q.streams.getPtr(s).deinit();
         f.pinned.free();
@@ -838,7 +880,7 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, c: *cardz.Impl, mem: Fill, setup
     var streams: usize = 0;
     errdefer for (own_streams[0..streams]) |s| q.streams.getPtr(s).deinit();
     for (own_streams) |s| {
-        q.streams.set(s, if (s == .polls) try .initFirst(d) else try .init(d, true));
+        q.streams.set(s, if (s == .polls and !@hasDecl(cuda, "is_hip")) try .initFirst(d) else try .init(d, true));
         streams += 1;
     }
     var events: usize = 0;
@@ -846,6 +888,14 @@ pub fn openImpl(gpa: std.mem.Allocator, io: Io, c: *cardz.Impl, mem: Fill, setup
     for (&q.marks.values) |*e| {
         e.* = try .init(d, false);
         events += 1;
+    }
+    if (@hasDecl(cuda, "is_hip")) {
+        if (std.c.getenv("TF_DS_CARD_FILL_PROFILE")) |pv| {
+            if (std.mem.eql(u8, std.mem.span(pv), "1")) {
+                for (&q.prof_ev) |*e| e.* = try .init(d, true);
+                q.prof_on = true;
+            }
+        }
     }
     std.log.info("dsv41: card: prompt chunks: {d} MiB of scratch; {d} MiB free before, {d} after", .{ len / mib, room.free / mib, (try c.ctx.memInfo()).free / mib });
     if (setup.selftest) {
@@ -884,7 +934,8 @@ fn selfTest(f: *Impl) !void {
         for (std.mem.bytesAsSlice(u16, @as([]align(2) u8, @alignCast(m.s.span(.{ .off = off + j * fs.eg_step, .len = n * fs.eg_row }))))) |*x| x.* = small(r, 2);
     };
     var seen: [2][32]u8 = undefined;
-    for (&seen, [_][4]u32{ a.cut, .{ 0, n / 2, n, n } }, [_]u32{ 3, 2 }) |*to, cut, parts| {
+    const cut3: [4]u32 = .{ 0, n / 3, 2 * (n / 3), n };
+    for (&seen, [_][4]u32{ cut3, .{ 0, n / 2, n, n } }, [_]u32{ 3, 2 }) |*to, cut, parts| {
         try f.c.enter();
         try f.c.zeroStore();
         a.epoch += 1;

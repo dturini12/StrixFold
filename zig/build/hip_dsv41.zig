@@ -16,6 +16,27 @@ pub const Options = struct {
 /// The exact architectures this port builds code objects for (module.zig machOf lists their ELF values).
 const archs = [_][]const u8{"gfx1151"};
 
+/// The 10 HIP card kernels (zig/kernels/hip/dsv41/card/*.cu), matching cuda.zig's `card_kernels`:
+/// 6 decode modules (dense, mix, attn, index, route, link) + 4 fill modules (fill_mix, fill_gemm, fill_attn, fill_link).
+const card_hip_kernels = [_][]const u8{ "dense", "mix", "attn", "index", "route", "link", "fill_mix", "fill_gemm", "fill_attn", "fill_link" };
+const card_hip_headers = [_][]const u8{
+    "zig/kernels/hip/dsv41/abi.h",
+    "zig/kernels/dsv41_card_slab.h",
+    "zig/kernels/dsv41_card_fill_slab.h",
+    "zig/kernels/hip/dsv41/card/card_hip_prelude.cuh",
+    "zig/kernels/hip/dsv41/card/attn.cuh",
+    "zig/kernels/hip/dsv41/card/attn.h",
+    "zig/kernels/hip/dsv41/card/dense.cuh",
+    "zig/kernels/hip/dsv41/card/dense.h",
+    "zig/kernels/hip/dsv41/card/fill.h",
+    "zig/kernels/hip/dsv41/card/fill_link.h",
+    "zig/kernels/hip/dsv41/card/index_abi.h",
+    "zig/kernels/hip/dsv41/card/link.h",
+    "zig/kernels/hip/dsv41/card/mix.cuh",
+    "zig/kernels/hip/dsv41/card/mix_abi.h",
+    "zig/kernels/hip/dsv41/card/route.h",
+};
+
 /// Device-code flags (ADAPTER.md 9.1): a raw code-object ELF (no offload bundle), wave32, no contraction, no fast math.
 pub const hip_flags = [_][]const u8{
     "--offload-device-only",   "--no-gpu-bundle-output", "-O3",               "-std=c++20",
@@ -229,15 +250,64 @@ fn readelfNotes(b: *std.Build, o: Options, object: std.Build.LazyPath) std.Build
 /// The dsv41 kit's HIP sources (registry.json, kit "dsv41") and their code objects' names.
 const native_sources = [_][2][]const u8{ .{ "glue.hip", "glue.hsaco" }, .{ "aux.hip", "aux.hsaco" }, .{ "aux_attn.hip", "aux_attn.hsaco" }, .{ "aux_index.hip", "aux_index.hsaco" }, .{ "aux_index_dec.hip", "aux_index_dec.hsaco" }, .{ "aux_hc.hip", "aux_hc.hsaco" }, .{ "exl3.hip", "exl3.hsaco" }, .{ "exl3_pf.hip", "exl3_pf.hsaco" }, .{ "coll.hip", "coll.hsaco" }, .{ "aux_gate.hip", "aux_gate.hsaco" }, .{ "aux_rope.hip", "aux_rope.hsaco" }, .{ "dense.hip", "dense.hsaco" }, .{ "aux_markov.hip", "aux_markov.hsaco" }, .{ "aux_conf.hip", "aux_conf.hsaco" }, .{ "aux_short.hip", "aux_short.hsaco" }, .{ "aux_keysplit.hip", "aux_keysplit.hsaco" }, .{ "vision.hip", "vision.hsaco" }, .{ "card.hip", "card.hsaco" }, .{ "card_fill.hip", "card_fill.hsaco" } };
 
+/// One HIP card `.cu` file compiled to a raw code object (`.hsaco`) for `card_arch` (default `gfx1201`) with the
+/// exact CP-2d device flags (matching `hip_flags` + `-x hip`).
+fn cardHipCodeObject(b: *std.Build, o: Options, card_arch: []const u8, name: []const u8, version: std.Build.LazyPath) std.Build.LazyPath {
+    const run = b.addSystemCommand(&.{ o.hipcc, "-x", "hip", b.fmt("--offload-arch={s}", .{card_arch}) });
+    run.addFileInput(version);
+    for (card_hip_headers) |h| run.addFileInput(b.path(h));
+    run.addArgs(&hip_flags);
+    run.addArg(b.fmt("--rocm-path={s}", .{o.rocm}));
+    run.addArg(b.fmt("--rocm-device-lib-path={s}", .{o.device_lib}));
+    run.addPrefixedDirectoryArg("-I", b.path("zig/kernels/hip/dsv41/card"));
+    run.addPrefixedDirectoryArg("-I", b.path("zig/kernels/hip/dsv41"));
+    run.addFileArg(b.path(b.fmt("zig/kernels/hip/dsv41/card/{s}.cu", .{name})));
+    run.addArg("-o");
+    return run.addOutputFileArg(b.fmt("{s}.hsaco", .{name}));
+}
+
+/// The HIP-card half of a build (`-Dcard-hip=true`): compiles all 10 card kernels in `zig/kernels/hip/dsv41/card/`
+/// to `.hsaco` for `-Dcard-hip-arch` (default `gfx1201`) and exposes `card_compat.zig` under the `cuda` import name.
+fn cardHipOf(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, o: Options, gpu: *std.Build.Module) ?cuda_build.Card {
+    const enabled = b.option(bool, "card-hip", "Build the DeepSeek-V4.1 card's 10 kernels for AMD HIP (-Dcard-hip-arch, default gfx1201)") orelse false;
+    const card_arch = b.option([]const u8, "card-hip-arch", "Target GPU architecture for the HIP card kernels (default gfx1201)") orelse "gfx1201";
+    if (!enabled) return null;
+    const step = b.step("dsv41-card-hip-hsaco", "The 10 HIP card code objects alone into zig-out/card-hip-hsaco");
+    const version = hipccVersion(b, o);
+    const files = b.addWriteFiles();
+    var root: []const u8 = "";
+    for (card_hip_kernels) |name| {
+        const file = b.fmt("{s}.hsaco", .{name});
+        const image = cardHipCodeObject(b, o, card_arch, name, version);
+        _ = files.addCopyFile(image, file);
+        root = b.fmt("{s}pub const {s} align(16) = @embedFile(\"{s}\").*;\n", .{ root, name, file });
+        step.dependOn(&b.addInstallFile(image, b.fmt("card-hip-hsaco/{s}", .{file})).step);
+    }
+    const compat = b.createModule(.{
+        .root_source_file = b.path("zig/src/gpu/hip/card_compat.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "gpu", .module = gpu }},
+    });
+    return .{
+        .cuda = compat,
+        .kernels = b.createModule(.{ .root_source_file = files.add("card_kernels.zig", root) }),
+    };
+}
+
 /// The engine graph of a HIP server or its host tests: the shared tokenizer, core, lanes and engine API, the HIP `gpu`
 /// module, the dsv41 family over them, and native/hip.zig (the engine host) as `native_engines`.
 const Engines = struct { tokenizer: *std.Build.Module, api: *std.Build.Module, engines: *std.Build.Module, dsv41: *std.Build.Module, gpu: *std.Build.Module, lanes: *std.Build.Module };
 
 fn hipEngines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, o: Options, card: ?cuda_build.Card) Engines {
+    return hipEnginesWithGpu(b, target, optimize, o, gpuModule(b, target, optimize, o), card);
+}
+
+fn hipEnginesWithGpu(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, o: Options, gpu: *std.Build.Module, card: ?cuda_build.Card) Engines {
     const tokenizer = tokenizerModule(b, target, optimize);
     const core = coreWith(b, target, optimize, tokenizer);
     const lanes = lanesModule(b, target, optimize);
-    const gpu = gpuModule(b, target, optimize, o);
     const dsv41 = familyWith(b, target, optimize, o, gpu, lanes, core, "zig/src/families/dsv41/dsv41.zig", card);
     const api = b.createModule(.{ .root_source_file = b.path("zig/src/core/engine_api.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{.{ .name = "lanes", .module = lanes }} });
     const engines = b.createModule(.{
@@ -434,8 +504,16 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
 
     // rank 0's server (tensorfold-native with the HIP engine host) and rank 1 (tf-dsv41-lanes), tf-hip-kit, the kit
     const native = b.step("native-hip", "tensorfold-native (rank 0) and tf-dsv41-lanes (rank 1) for HIP, tf-hip-kit and the dsv41 kit into zig-out/native-hip");
-    const card = cuda_build.cardOf(b, target, optimize);
-    const eng = hipEngines(b, target, optimize, o, card);
+    const native_gpu = gpuModule(b, target, optimize, o);
+    const card_hip = cardHipOf(b, target, optimize, o, native_gpu);
+    const card_cuda = cuda_build.cardOf(b, target, optimize);
+    if (card_hip != null and card_cuda != null) @panic("-Dcard-hip cannot be combined with -Dcard-nvcc or -Dcard-fatbins");
+    const card = card_hip orelse card_cuda;
+    const eng = hipEnginesWithGpu(b, target, optimize, o, native_gpu, card);
+    if (card_hip) |c| {
+        const compat_test = b.step("test-dsv41-card-hip-host", "Host unit tests for the HIP card compatibility layer (no GPU work)");
+        compat_test.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = c.cuda })).step);
+    }
     // the card's rounds and prompt chunks with the server's own module and kernels, for the node with the card (card/round_main.zig,
     // mode kit; card/fill_main.zig)
     if (card) |c| {
@@ -478,7 +556,7 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     // no NVIDIA library or entry point anywhere in the HIP binaries (their module graphs hold no cuda, nccl or fabric
     // module, so an import of one would not compile; this checks the linked bytes); the card's server: libcuda only
     const no_cuda = b.step("dsv41-hip-no-cuda", "Check the native-hip binaries for NVIDIA library and entry-point names");
-    no_cuda.dependOn(if (card == null) noNvidia(b, server) else noneOf(b, server, not_the_driver));
+    no_cuda.dependOn(if (card_cuda == null) noNvidia(b, server) else noneOf(b, server, not_the_driver));
     no_cuda.dependOn(noNvidia(b, rank1));
     no_cuda.dependOn(noNvidia(b, layer_gate));
     native.dependOn(no_cuda);

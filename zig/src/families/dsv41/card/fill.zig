@@ -115,15 +115,26 @@ pub const Join = struct {
         var c = try slab.describe(m.fill_slot, base, start, n, replay);
         if (s.mem.s.failed() or s.base.mem.failed()) return lost(s, error.CollectiveFailed);
 
+        const prof = fillProfOn();
+        const t0 = if (prof) std.Io.Timestamp.now(m.io, .awake).nanoseconds else 0;
         try m.coll.configureProducerPoll(n);
         try H.lend(j, m, base, start);
+        const t_lend = if (prof) std.Io.Timestamp.now(m.io, .awake).nanoseconds else 0;
         s.epoch +%= 1;
         c.epoch = s.epoch;
         s.mem.publish(c);
-        return j.published(H, m, eh, seq, &c) catch |err| return j.giveUp(m, err);
+        return j.published(H, m, eh, seq, &c, prof, t0, t_lend) catch |err| return j.giveUp(m, err);
     }
 
-    fn published(j: *Join, comptime H: type, m: *Model, eh: *prompt.EngramHost, seq: []const i32, c: *const Chunk) !bool {
+    fn fillProfOn() bool {
+        const S = struct {
+            var v: ?bool = null;
+        };
+        if (S.v == null) S.v = if (std.c.getenv("TF_DS_CARD_FILL_PROFILE")) |x| std.mem.eql(u8, std.mem.span(x), "1") else false;
+        return S.v.?;
+    }
+
+    fn published(j: *Join, comptime H: type, m: *Model, eh: *prompt.EngramHost, seq: []const i32, c: *const Chunk, prof: bool, t0: i96, t_lend: i96) !bool {
         const s = &j.side;
         var sh: prompt.Shared = .{};
         try s.link.begin(c);
@@ -163,15 +174,40 @@ pub const Join = struct {
         }
         try j.feed.join(m.io, j.limit());
         if (s.mem.s.failed()) return error.CollectiveFailed;
+        const t_enc = if (prof) std.Io.Timestamp.now(m.io, .awake).nanoseconds else 0;
         try H.mirror(j, m, @intCast(c.base), @intCast(c.start), @intCast(c.start + c.rows));
         if (s.mem.s.failed()) return error.CollectiveFailed; // (the iGPU's own line: its kernels are done now)
+        const t_mir = if (prof) std.Io.Timestamp.now(m.io, .awake).nanoseconds else 0;
         j.feed.next(m, eh, seq, c);
-        if (!decoder) return false;
+        if (!decoder) {
+            if (prof) {
+                std.log.info("dsv41: fill_profile: rank {d} rows={d} parts={d} start={d} back=0: lend={d:.1}ms enc={d:.1}ms mirror={d:.1}ms total={d:.1}ms", .{
+                    s.base.rank, c.rows, c.parts, c.start,
+                    @as(f64, @floatFromInt(t_lend - t0)) / 1e6,
+                    @as(f64, @floatFromInt(t_enc - t_lend)) / 1e6,
+                    @as(f64, @floatFromInt(t_mir - t_enc)) / 1e6,
+                    @as(f64, @floatFromInt(t_mir - t0)) / 1e6,
+                });
+            }
+            return false;
+        }
         for (slab.layers..2 * slab.layers) |l| {
             if (l > slab.layers) try H.attention(m, &sh, l, @intCast(c.replay));
             try H.ffn(m, l);
         }
         try H.head(m, seq);
+        if (prof) {
+            m.stream.synchronize() catch {};
+            const t_dec = std.Io.Timestamp.now(m.io, .awake).nanoseconds;
+            std.log.info("dsv41: fill_profile: rank {d} rows={d} parts={d} start={d} back={d}: lend={d:.1}ms enc={d:.1}ms mirror={d:.1}ms dec20_39={d:.1}ms total={d:.1}ms", .{
+                s.base.rank, c.rows, c.parts, c.start, c.back_count,
+                @as(f64, @floatFromInt(t_lend - t0)) / 1e6,
+                @as(f64, @floatFromInt(t_enc - t_lend)) / 1e6,
+                @as(f64, @floatFromInt(t_mir - t_enc)) / 1e6,
+                @as(f64, @floatFromInt(t_dec - t_mir)) / 1e6,
+                @as(f64, @floatFromInt(t_dec - t0)) / 1e6,
+            });
+        }
         return true;
     }
 

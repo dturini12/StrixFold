@@ -352,13 +352,25 @@ serve_cpu_in() {
 # there (the engine checks the file's bytes). Rank 1 has no card.
 serve_card_check() {
   [ "$RANK" = 0 ] || return 0
-  local f
-  grep -aqw cuInit "$BIN/tensorfold-native" || die "rank 0: CARD=1 needs a server built with the card's kernels (zig build native-hip -Dcard-nvcc=...): $BIN/tensorfold-native is not"
-  [ -r "$CARD_LIB" ] || die "rank 0: CARD=1 needs the NVIDIA driver's library, not readable here: CARD_LIB $CARD_LIB"
+  local f hip_card=0
+  [ -r "$CARD_LIB" ] || die "rank 0: CARD=1 needs the card driver's library, not readable here: CARD_LIB $CARD_LIB"
   [ -f "$CARD_WEIGHTS" ] && [ -r "$CARD_WEIGHTS" ] || die "rank 0: CARD=1 needs the card's weight file (tf-dsv41-card-cache makes it), not readable here: CARD_WEIGHTS $CARD_WEIGHTS"
-  for f in /dev/nvidia0 /dev/nvidiactl /dev/nvidia-uvm; do
-    [ -c "$f" ] && [ -r "$f" ] && [ -w "$f" ] || die "rank 0: CARD=1 needs $f, not usable here: is the card on and its driver loaded (systemctl status strixfold-card on $(hostname))?"
-  done
+  if grep -aqw cuInit "$BIN/tensorfold-native"; then
+    for f in /dev/nvidia0 /dev/nvidiactl /dev/nvidia-uvm; do
+      [ -c "$f" ] && [ -r "$f" ] && [ -w "$f" ] || die "rank 0: CARD=1 needs $f, not usable here: is the card on and its driver loaded (systemctl status strixfold-card on $(hostname))?"
+    done
+  elif grep -aq tf_ds_card_ "$BIN/tensorfold-native"; then
+    hip_card=1
+    [ -c /dev/kfd ] && [ -r /dev/kfd ] && [ -w /dev/kfd ] || die "rank 0: CARD=1 needs /dev/kfd, not usable here: is the R9700 on and amdgpu loaded?"
+    local ok=0
+    for f in /dev/dri/renderD*; do
+      [ -c "$f" ] && [ -r "$f" ] && [ -w "$f" ] && ok=1
+    done
+    [ "$ok" = 1 ] || die "rank 0: CARD=1 needs a usable /dev/dri/renderD* node, none here"
+  else
+    die "rank 0: CARD=1 needs a server built with the card's kernels (zig build native-hip -Dcard-hip=true / -Dcard-nvcc=...): $BIN/tensorfold-native is not"
+  fi
+  return 0
 }
 
 # serve_disk_on: true when the configuration turns sf-disk on (PROMPT_DISK_GIB > 0).

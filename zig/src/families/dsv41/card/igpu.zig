@@ -70,6 +70,115 @@ pub fn queue(k: *const Kernels, hip: u64, e: *const prompt.Engine, rd: *round.Ro
     for (0..d.groups) |g| try launch(e, k.tail, d.group(g).n, params.Tail{ .slab = hip, .group = @intCast(g), .taps = rd.taps, .tok = rd.amax, .cand = rd.hcr, .logits = rd.logits });
 }
 
+/// Captured HIP graphs for the iGPU's card rounds (one stream, all args invariant by shape + buffer addresses).
+pub const Graphs = struct {
+    pub const Key = struct {
+        hip: u64,
+        groups: u32,
+        count: [slab.max_groups]u32,
+        x: u64,
+        pick: u64,
+        mw: u64,
+        pm: u64,
+        taps: u64,
+        amax: u64,
+        hcr: u64,
+        logits: u64,
+        xsd_y: u64,
+        rank: u32,
+    };
+    const Entry = struct {
+        exec: gpu.graph.Exec,
+        used: u64 = 0,
+    };
+
+    gpa: std.mem.Allocator,
+    map: std.AutoHashMapUnmanaged(Key, Entry) = .{},
+    cap: usize = 32,
+    captured: u64 = 0,
+    replayed: u64 = 0,
+    tick: u64 = 0,
+
+    pub fn init(gpa: std.mem.Allocator) Graphs {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(g: *Graphs) void {
+        var it = g.map.valueIterator();
+        while (it.next()) |en| en.exec.deinit();
+        g.map.deinit(g.gpa);
+        g.* = undefined;
+    }
+
+    pub fn fromOpaque(p: *anyopaque) *Graphs {
+        return @ptrCast(@alignCast(p));
+    }
+
+    pub fn run(g: *Graphs, k: *const Kernels, hip: u64, e: *const prompt.Engine, rd: *round.Round, ch: *const prompt.Chunk, d: *const api.Desc) anyerror!void {
+        if (gpu.backend != .hip or e.s.handle == null) {
+            return queue(k, hip, e, rd, ch, d);
+        }
+        inline for (round.card_fields) |name| if (@field(rd, name) == 0) return error.RoundBuffersLeftOut;
+        const key: Key = .{
+            .hip = hip,
+            .groups = d.groups,
+            .count = d.count,
+            .x = rd.x,
+            .pick = rd.pick,
+            .mw = rd.mw,
+            .pm = rd.pm,
+            .taps = rd.taps,
+            .amax = rd.amax,
+            .hcr = rd.hcr,
+            .logits = rd.logits,
+            .xsd_y = ch.xsd.y,
+            .rank = e.comm.rank,
+        };
+        if (g.map.getPtr(key)) |en| {
+            try en.exec.launchOn(e.s);
+            g.replayed += 1;
+            g.tick += 1;
+            en.used = g.tick;
+            return;
+        }
+        if (g.cap != 0) while (g.map.count() >= g.cap) {
+            try e.s.synchronize();
+            var oldest_k: ?Key = null;
+            var oldest_u: u64 = std.math.maxInt(u64);
+            var it = g.map.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.used < oldest_u) {
+                    oldest_u = kv.value_ptr.used;
+                    oldest_k = kv.key_ptr.*;
+                }
+            }
+            if (oldest_k) |ok| {
+                if (g.map.fetchRemove(ok)) |rm| {
+                    var ex = rm.value.exec;
+                    ex.deinit();
+                }
+            } else break;
+        };
+        try gpu.graph.beginCapture(e.s, .thread_local);
+        queue(k, hip, e, rd, ch, d) catch |err| {
+            if (gpu.graph.endCapture(e.s)) |got| {
+                var gg = got;
+                gg.deinit();
+            } else |_| {}
+            return err;
+        };
+        var graph = try gpu.graph.endCapture(e.s);
+        defer graph.deinit();
+        var exec = try graph.instantiate();
+        errdefer exec.deinit();
+        try g.map.ensureUnusedCapacity(g.gpa, 1);
+        try exec.launchOn(e.s);
+        g.tick += 1;
+        g.captured += 1;
+        g.map.putAssumeCapacityNoClobber(key, .{ .exec = exec, .used = g.tick });
+    }
+};
+
 // ---- tests: the launch list on a fake HIP runtime (no GPU work) ----
 
 const t = std.testing;

@@ -324,8 +324,95 @@ pub const Group = struct {
 
 /// What a group's kernels leave for the host: the index's err word, head_finite's.
 pub const Own = extern struct { err: u32, odd: u32, pad: [2]u32 };
-/// The words on the card: the link state, which both streams write, then each group's own.
-pub const Status = extern struct { link: [glue.link_state_bytes / 4]u32, own: [slab.max_groups]Own };
+/// The words on the card: the link state, which both streams write, each group's own, and inter-stream KV ready epochs.
+pub const Status = extern struct { link: [glue.link_state_bytes / 4]u32, own: [slab.max_groups]Own, kv_ready: [layers]u32 };
+
+/// Per-kernel GPU event timing on stream 0 (TF_DS_CARD_PROFILE=1; zero overhead when off).
+pub const prof_max = 1024;
+pub const Prof = struct {
+    on: bool = false,
+    n: usize = 0,
+    rounds: u64 = 0,
+    ev: ?[]cuda.Event = null,
+    kinds: [prof_max]Kernel = undefined,
+    sum_ms: std.EnumArray(Kernel, f64) = .initFill(0),
+    calls: std.EnumArray(Kernel, u64) = .initFill(0),
+
+    pub fn init(p: *Prof, gpa: std.mem.Allocator, d: *const cuda.Driver) !void {
+        const buf = try gpa.alloc(cuda.Event, prof_max + 1);
+        errdefer gpa.free(buf);
+        var made: usize = 0;
+        errdefer for (buf[0..made]) |*e| e.deinit();
+        for (buf) |*e| {
+            e.* = try cuda.Event.init(d, true);
+            made += 1;
+        }
+        p.ev = buf;
+        p.on = true;
+    }
+
+    pub fn deinit(p: *Prof, gpa: std.mem.Allocator) void {
+        if (p.ev) |buf| {
+            for (buf) |*e| e.deinit();
+            gpa.free(buf);
+            p.ev = null;
+        }
+        p.on = false;
+    }
+
+    pub fn harvest(p: *Prof) void {
+        const buf = p.ev orelse return;
+        if (!p.on or p.n == 0) return;
+        for (0..p.n) |i| {
+            const ms = cuda.Event.elapsedMs(buf[i], buf[i + 1]) catch 0;
+            const k = p.kinds[i];
+            p.sum_ms.set(k, p.sum_ms.get(k) + @as(f64, @floatCast(ms)));
+            p.calls.set(k, p.calls.get(k) + 1);
+        }
+        p.rounds += 1;
+        p.n = 0;
+    }
+
+    pub fn report(p: *const Prof) void {
+        if (!p.on or p.rounds == 0) return;
+        const r: f64 = @floatFromInt(p.rounds);
+        var mod_ms: std.EnumArray(Kernel.Mod, f64) = .initFill(0);
+        var total_ms: f64 = 0;
+        var poll_ms: f64 = 0;
+        var pub_ms: f64 = 0;
+        var head_ms: f64 = 0;
+        std.log.info("dsv41: card profile (stream 0, {d} rounds):", .{p.rounds});
+        for (std.enums.values(Kernel)) |k| {
+            const c = p.calls.get(k);
+            if (c == 0) continue;
+            const ms = p.sum_ms.get(k);
+            total_ms += ms;
+            mod_ms.set(k.module(), mod_ms.get(k.module()) + ms);
+            if (k == .poll) poll_ms += ms;
+            if (k == .publish) pub_ms += ms;
+            if (k == .head_argmax or k == .head_topk or k == .head_finite) head_ms += ms;
+            std.log.info("dsv41: card profile:   {s:<18} calls/rd={d:>5.1}  ms/rd={d:>6.3}  us/call={d:>6.1}", .{
+                @tagName(k),
+                @as(f64, @floatFromInt(c)) / r,
+                ms / r,
+                (ms * 1000.0) / @as(f64, @floatFromInt(c)),
+            });
+        }
+        const compute_ms = total_ms - poll_ms;
+        std.log.info("dsv41: card profile: PHASE ms/rd: dense={d:.3} attn={d:.3} index={d:.3} mix={d:.3} route(excl head)={d:.3} head={d:.3} publish={d:.3} poll_wait={d:.3} | compute={d:.3} total={d:.3}", .{
+            mod_ms.get(.dense) / r,
+            mod_ms.get(.attn) / r,
+            mod_ms.get(.index) / r,
+            mod_ms.get(.mix) / r,
+            (mod_ms.get(.route) - head_ms) / r,
+            head_ms / r,
+            pub_ms / r,
+            poll_ms / r,
+            compute_ms / r,
+            total_ms / r,
+        });
+    }
+};
 
 pub const Sched = struct {
     k: Kernels,
@@ -352,6 +439,90 @@ pub const Sched = struct {
     last: [slab.max_groups]u64 = @splat(0),
     /// Where queue is, for the message of a refused or failed launch.
     where: struct { kernel: Kernel = .poll, layer: usize = 0, group: usize = 0 } = .{},
+    prof: Prof = .{},
+    graphs: Graphs = .{},
+    capturing: bool = false,
+    sk_hip: bool = false,
+
+    pub const Graphs = if (@hasDecl(cuda, "is_hip")) struct {
+        pub const Key = struct {
+            groups: u32,
+            count: [slab.max_groups]u32,
+            head: u32,
+            want: u32,
+            taps: u32,
+            engram: u32,
+            bucket: u32,
+        };
+        const Entry = struct {
+            exec: [slab.max_groups]?cuda.graph.Exec = @splat(null),
+            last: [slab.max_groups]u64,
+            launches: usize,
+            used: u64 = 0,
+
+            fn deinit(e: *Entry) void {
+                for (&e.exec) |*x| if (x.*) |*ex| {
+                    ex.deinit();
+                    x.* = null;
+                };
+            }
+        };
+        on: bool = false,
+        gpa: std.mem.Allocator = undefined,
+        mark_kv: cuda.Function = undefined,
+        wait_kv: cuda.Function = undefined,
+        map: std.AutoHashMapUnmanaged(Key, Entry) = .{},
+        cap: usize = 32,
+        captured: u64 = 0,
+        replayed: u64 = 0,
+        tick: u64 = 0,
+
+        pub fn init(g: *Graphs, gpa: std.mem.Allocator, link_mod: cuda.Module) !void {
+            g.* = .{
+                .on = true,
+                .gpa = gpa,
+                .mark_kv = try link_mod.function("tf_ds_card_mark_kv"),
+                .wait_kv = try link_mod.function("tf_ds_card_wait_kv"),
+            };
+        }
+
+        pub fn deinit(g: *Graphs) void {
+            if (!g.on) return;
+            var it = g.map.valueIterator();
+            while (it.next()) |en| en.deinit();
+            g.map.deinit(g.gpa);
+            g.* = .{};
+        }
+
+        pub fn report(g: *const Graphs) void {
+            if (!g.on) return;
+            std.log.info("dsv41: card graphs: captured={d} replayed={d} kept={d}", .{ g.captured, g.replayed, g.map.count() });
+        }
+
+        fn evictOne(g: *Graphs, streams: []const cuda.Stream) cuda.Error!void {
+            for (streams) |x| try x.synchronize();
+            var oldest_k: ?Key = null;
+            var oldest_u: u64 = std.math.maxInt(u64);
+            var it = g.map.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.used < oldest_u) {
+                    oldest_u = kv.value_ptr.used;
+                    oldest_k = kv.key_ptr.*;
+                }
+            }
+            if (oldest_k) |ok| {
+                if (g.map.fetchRemove(ok)) |rm| {
+                    var en = rm.value;
+                    en.deinit();
+                }
+            }
+        }
+    } else struct {
+        on: bool = false,
+        pub fn init(_: *@This(), _: std.mem.Allocator, _: cuda.Module) !void {}
+        pub fn deinit(_: *@This()) void {}
+        pub fn report(_: *const @This()) void {}
+    };
 
     pub const Error = cuda.Error || error{ CardRefused, BadRound };
 
@@ -378,7 +549,132 @@ pub const Sched = struct {
     }
 
     pub fn queue(s: *Sched, d: *const Desc) Error!void {
+        if (comptime @hasDecl(cuda, "is_hip")) {
+            if (s.graphs.on and !s.prof.on and s.broken == .no) {
+                return s.queueGraphed(d);
+            }
+        }
+        return s.queueEager(d, false);
+    }
+
+    fn queueGraphed(s: *Sched, d: *const Desc) Error!void {
+        if (comptime !@hasDecl(cuda, "is_hip")) return s.queueEager(d, false);
+        const n: usize = d.groups;
+        for (0..n) |k| {
+            if (spanOf(d, k) > slab.ring_rows) return s.refuse(.attn_score);
+            s.out[k].fill(d, k);
+        }
+        const key: Graphs.Key = .{
+            .groups = d.groups,
+            .count = d.count,
+            .head = d.head,
+            .want = d.want,
+            .taps = d.taps,
+            .engram = d.engram,
+            .bucket = d.bucket,
+        };
+        if (s.graphs.map.getPtr(key)) |en| {
+            for (0..n) |k| try en.exec[k].?.launchOn(s.streams[k]);
+            s.last = en.last;
+            s.launches = en.launches;
+            s.graphs.replayed += 1;
+            s.graphs.tick += 1;
+            en.used = s.graphs.tick;
+            return;
+        }
+        if (s.graphs.cap != 0) while (s.graphs.map.count() >= s.graphs.cap) {
+            try s.graphs.evictOne(&s.streams);
+        };
+        var en: Graphs.Entry = .{ .last = @splat(0), .launches = 0 };
+        errdefer en.deinit();
         s.launches = 0;
+        s.prof.n = 0;
+        s.capturing = true;
+        defer s.capturing = false;
+        const head: slab.HeadOut = @fromBackingInt(d.head);
+        for (0..n) |k| {
+            try cuda.graph.beginCapture(s.streams[k], .thread_local);
+            errdefer {
+                if (cuda.graph.endCapture(s.streams[k])) |got| {
+                    var gg = got;
+                    gg.deinit();
+                } else |_| {}
+            }
+            try s.queueGroup(d, k, head, true);
+            var g = try cuda.graph.endCapture(s.streams[k]);
+            defer g.deinit();
+            en.exec[k] = try g.instantiate();
+        }
+        en.last = s.last;
+        en.launches = s.launches;
+        s.graphs.map.ensureUnusedCapacity(s.graphs.gpa, 1) catch return error.OutOfDeviceMemory;
+        for (0..n) |k| try en.exec[k].?.launchOn(s.streams[k]);
+        s.graphs.tick += 1;
+        en.used = s.graphs.tick;
+        s.graphs.captured += 1;
+        s.graphs.map.putAssumeCapacityNoClobber(key, en);
+    }
+
+    fn queueGroup(s: *Sched, d: *const Desc, k: usize, head: slab.HeadOut, prefilled: bool) Error!void {
+        const a = &s.grp[k];
+        const g = &s.streams[k];
+        s.where = .{ .kernel = .embed_init, .group = k };
+        if (!prefilled) s.out[k].fill(d, k);
+        try g.d.check(g.d.api.cuMemcpyHtoDAsync_v2(a.glue, &s.out[k], @sizeOf(Glue), g.handle), "cuMemcpyHtoDAsync");
+        const e: glue.EmbedArgs = .{ .emb = s.slab_at + slab.emb_off, .ids = a.gl("row"), .h = a.h[1], .pre = a.pre[0], .rows = @intCast(d.count[k]) };
+        if (!glue.embedOk(&e)) return s.refuse(.embed_init);
+        try s.go(.embed_init, k, .{ .x = glue.hcRowGrid(e.rows) }, glue.mix_block, 0, .{e});
+        var cur: u64 = a.h[1];
+        for (0..layers) |l| {
+            s.where = .{ .layer = l, .group = k };
+            if (d.engram != 0 and s.w.layers[l].eng.T != 0) try s.engramRows(d, k, l);
+            if (l > 0) try s.poll(k, glue.pollSum(s.place(d, k), l - 1, s.grp[k].G));
+            try s.layer(d, k, l, &cur);
+        }
+        s.where = .{ .layer = layers, .group = k };
+        try s.poll(k, glue.pollSum(s.place(d, k), layers - 1, s.grp[k].G));
+        s.last[k] = cur;
+        try s.headLaunches(d, k, cur, head);
+        try g.d.check(g.d.api.cuMemcpyDtoHAsync_v2(&s.back[k], s.own(k), @sizeOf(Own), g.handle), "cuMemcpyDtoHAsync");
+    }
+
+    fn kvReady(s: *const Sched, l: usize) u64 {
+        return s.status + @offsetOf(Status, "kv_ready") + l * @sizeOf(u32);
+    }
+
+    fn markKv(s: *Sched, l: usize) cuda.Error!void {
+        if (comptime @hasDecl(cuda, "is_hip")) {
+            if (s.capturing) {
+                var args: cuda.Args = .{};
+                args.add(s.slab_at);
+                args.add(s.kvReady(l));
+                try cuda.launch.launch(s.graphs.mark_kv, .{ .grid = .{}, .block = .{ .x = 1 } }, s.streams[0], &args);
+                s.launches += 1;
+                return;
+            }
+        }
+        try s.stored[l].record(s.streams[0]);
+    }
+
+    fn waitKv(s: *Sched, k: usize, l: usize) cuda.Error!void {
+        if (comptime @hasDecl(cuda, "is_hip")) {
+            if (s.capturing) {
+                var args: cuda.Args = .{};
+                args.add(s.slab_at);
+                args.add(s.status);
+                args.add(s.kvReady(l));
+                args.add(s.wait_ns);
+                try cuda.launch.launch(s.graphs.wait_kv, .{ .grid = .{}, .block = .{ .x = 1 } }, s.streams[k], &args);
+                s.launches += 1;
+                return;
+            }
+        }
+        try s.streams[k].wait(s.stored[l]);
+    }
+
+    fn queueEager(s: *Sched, d: *const Desc, prefilled: bool) Error!void {
+        s.launches = 0;
+        s.prof.n = 0;
         const n: usize = d.groups;
         const head: slab.HeadOut = @fromBackingInt(d.head);
         var cur: [slab.max_groups]u64 = undefined;
@@ -386,7 +682,7 @@ pub const Sched = struct {
             const a = &s.grp[k];
             const g = &s.streams[k];
             s.where = .{ .kernel = .embed_init, .group = k };
-            s.out[k].fill(d, k);
+            if (!prefilled) s.out[k].fill(d, k);
             try g.d.check(g.d.api.cuMemcpyHtoDAsync_v2(a.glue, &s.out[k], @sizeOf(Glue), g.handle), "cuMemcpyHtoDAsync");
             const e: glue.EmbedArgs = .{ .emb = s.slab_at + slab.emb_off, .ids = a.gl("row"), .h = a.h[1], .pre = a.pre[0], .rows = @intCast(d.count[k]) };
             if (!glue.embedOk(&e)) return s.refuse(.embed_init);
@@ -415,7 +711,7 @@ pub const Sched = struct {
     }
 
     fn place(s: *const Sched, d: *const Desc, k: usize) glue.At {
-        return .{ .slab = s.slab_at, .state = s.status, .wait_ns = s.wait_ns, .epoch = d.epoch, .group = @intCast(k), .start = d.start[k], .rows = d.count[k] };
+        return .{ .slab = s.slab_at, .state = s.status, .wait_ns = s.wait_ns, .epoch = if (s.capturing) 0 else d.epoch, .group = @intCast(k), .start = d.start[k], .rows = d.count[k] };
     }
 
     fn refuse(s: *Sched, k: Kernel) error{CardRefused} {
@@ -427,7 +723,14 @@ pub const Sched = struct {
         s.where.kernel = k;
         var args: cuda.Args = .{};
         inline for (values) |v| args.add(v);
+        const rec = s.prof.on and stream == 0 and s.prof.n < prof_max and k != .spans;
+        if (rec and s.prof.n == 0) try s.prof.ev.?[0].record(s.streams[0]);
         try cuda.launch.launch(s.k.get(k), .{ .grid = grid, .block = .{ .x = threads }, .shared = shared }, s.streams[stream], &args);
+        if (rec) {
+            s.prof.kinds[s.prof.n] = k;
+            try s.prof.ev.?[s.prof.n + 1].record(s.streams[0]);
+            s.prof.n += 1;
+        }
         s.launches += 1;
     }
 
@@ -464,7 +767,8 @@ pub const Sched = struct {
             var grid: i32 = 0;
             for (items) |i| if (i.w.K2 == v[0]) {
                 if (g.n == glue.gmax) return s.refuse(v[1]);
-                const l = g.add(&grid, &z, rows, i.w.*, i.xh, i.ldx, i.y, i.ldy, i.dt, cn);
+                const sk = if (s.sk_hip) glue.denseSkHip(i.w.K, i.w.N) else glue.denseSk(i.w.K, i.w.N);
+                const l = g.addWithSk(&grid, &z, rows, i.w.*, i.xh, i.ldx, i.y, i.ldy, i.dt, cn, sk);
                 cn += @intCast(@divExact(i.w.N, 128) * 4);
                 if (i.cos != 0) {
                     l.rcos = i.cos;
@@ -594,7 +898,7 @@ pub const Sched = struct {
             }
             try s.linears(k, R, v[0..n]);
         }
-        if (two and k > 0 and s.broken != .no_wait) try g.wait(s.stored[l]);
+        if (two and k > 0 and s.broken != .no_wait) try s.waitKv(k, l);
         const index = w.iwqb.T != 0;
         const keys: usize = if (ratio != 0) d.bucket / ratio else 0;
         // the top-k takes every key it scans: no query, no scores
@@ -626,7 +930,7 @@ pub const Sched = struct {
             try s.linears(k, R, &.{.{ .w = &w.iwk, .xh = a.xik, .ldx = 512, .y = a.ikp, .ldy = 128, .dt = .bf16 }});
             try s.store(k, R, l, a.ikp, 0, 128, w.ikn, a.ik, 2);
         }
-        if (two and k == 0 and !early) try s.stored[l].record(g.*);
+        if (two and k == 0 and !early) try s.markKv(l);
         {
             const v = [_]Item{
                 .{ .w = &w.wqb, .xh = a.xq, .ldx = 1280, .y = a.q, .ldy = heads * 512, .dt = .bf16, .cos = cos, .sin = sin },
@@ -666,7 +970,8 @@ pub const Sched = struct {
                 q.roff = @intCast(i * 1024);
                 cn += @intCast(@divExact(v.N, 128) * 4);
             }
-            _ = p.add(&grid, &z, R, w.wob, a.xb, 8192, a.at, D, .f32, cn);
+            const wob_sk: i32 = if (s.sk_hip and w.wob.K == 8192 and w.wob.N == 5120) 8 else glue.denseSk(w.wob.K, w.wob.N);
+            _ = p.addWithSk(&grid, &z, R, w.wob, a.xb, 8192, a.at, D, .f32, cn, wob_sk);
             const kernel: Kernel = if (w.wob.K2 == 10) .glinear_pair_k10 else .glinear_pair_k12;
             if (grid <= 0 or (w.wob.K2 != 10 and w.wob.K2 != 12) or !glue.pairOk(&p) or z - a.Z > z_bytes) return s.refuse(kernel);
             try s.go(kernel, k, .{ .x = @intCast(grid) }, glue.dense_block, glue.denseSmem(R), .{ p, a.ctl });
