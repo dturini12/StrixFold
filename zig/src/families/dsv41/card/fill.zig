@@ -36,6 +36,40 @@ const engram_prefetch = @import("../engram_prefetch.zig");
 const fan = @import("../fan.zig");
 const model = @import("../model.zig");
 const igpu = @import("fill_igpu.zig");
+
+const HotMapFile = struct {
+    const experts: usize = 384;
+    const layers: usize = 40;
+    const header_bytes: usize = 64;
+    const table_bytes: usize = layers * experts * 2;
+    const DropHot = extern struct {
+        pick: u64,
+        wts: u64,
+        hot: u64,
+        rows: u32,
+        max_hot: u32,
+    };
+
+    fn parseHeader(buf: []const u8) !struct { pack_id: u64 } {
+        if (buf.len < header_bytes) return error.BadHotMap;
+        if (!std.mem.eql(u8, buf[0..8], "TFP5M301")) return error.BadHotMap;
+        const l = std.mem.readInt(u32, buf[12..16], .little);
+        const e = std.mem.readInt(u32, buf[16..20], .little);
+        if (l != layers or e != experts) return error.BadHotMap;
+        return .{ .pack_id = std.mem.readInt(u64, buf[24..32], .little) };
+    }
+
+    fn countHot(table: []const u8) !usize {
+        if (table.len != table_bytes) return error.BadHotMap;
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < table.len) : (i += 2) {
+            const v = std.mem.readInt(i16, table[i..][0..2], .little);
+            if (v >= 1) n += 1;
+        }
+        return n;
+    }
+};
 const slab = api.slab;
 const Chunk = api.Chunk;
 const Model = model.Model;
@@ -44,6 +78,10 @@ pub const Join = struct {
     side: api.Side,
     pinned: gpu.HostBuffer = undefined, // the slab, registered with HIP
     feed: Feed = .{},
+    fill_hot_drop_shared: bool = false,
+    fill_hot_max: u32 = 6,
+    fill_hot_map: ?gpu.DeviceBuffer = null,
+    fill_drop_hot: ?gpu.Function = null,
 
     /// In Model.open after card_rounds.Join.open (m.card is there), on both ranks at once: rank 1 waits for rank 0's word
     /// that the card has the prompt kernels and their memory.
@@ -79,6 +117,44 @@ pub const Join = struct {
         }
         errdefer if (j.side.card) |k| k.close();
         j.side.link = try (o.open_fill_link orelse return error.NoCard)(rd.side.link, mem);
+        if (comptime gpu.backend == .hip) {
+            if (std.c.getenv("TF_DS_CARD_FILL_HOT")) |fv| {
+                const sv = std.mem.span(fv);
+                if (std.mem.eql(u8, sv, "shared")) {
+                    j.fill_hot_drop_shared = true;
+                    j.fill_hot_max = 0;
+                    var zeros: [HotMapFile.experts * 2]u8 = @splat(0);
+                    j.fill_hot_map = try gpu.DeviceBuffer.fromHost(m.ctx.d, &zeros);
+                    j.fill_drop_hot = (try gpu.Kernel("card.fill_drop_hot", HotMapFile.DropHot).bind(m.kit, &.{})).f;
+                    std.log.info("dsv41: CARD_PREFILL=1: rank {d}: TF_DS_CARD_FILL_HOT=shared (iGPUs drop shared expert; card runs it)", .{o.rank});
+                } else if (std.mem.eql(u8, sv, "1") or std.mem.eql(u8, sv, "all")) {
+                    j.fill_hot_drop_shared = true;
+                    if (std.c.getenv("TF_DS_CARD_FILL_MAX_HOT")) |mv| {
+                        j.fill_hot_max = std.math.clamp(std.fmt.parseInt(u32, std.mem.span(mv), 10) catch 6, 1, 6);
+                    }
+                    if (std.c.getenv("TF_DS_CARD_HOT_MAP")) |mp| {
+                        const fd = std.c.open(mp, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+                        if (fd < 0) return refused("TF_DS_CARD_HOT_MAP cannot open {s}", .{std.mem.span(mp)});
+                        defer _ = std.c.close(fd);
+                        var bytes: [HotMapFile.header_bytes + HotMapFile.table_bytes]u8 = undefined;
+                        var got: usize = 0;
+                        while (got < bytes.len) {
+                            const rc = std.c.read(fd, bytes[got..].ptr, bytes.len - got);
+                            if (rc <= 0) return refused("TF_DS_CARD_HOT_MAP truncated", .{});
+                            got += @intCast(rc);
+                        }
+                        const head = HotMapFile.parseHeader(bytes[0..HotMapFile.header_bytes]) catch return refused("TF_DS_CARD_HOT_MAP bad header", .{});
+                        const table = bytes[HotMapFile.header_bytes..];
+                        const n_hot = HotMapFile.countHot(table) catch return refused("TF_DS_CARD_HOT_MAP bad table", .{});
+                        j.fill_hot_map = try gpu.DeviceBuffer.fromHost(m.ctx.d, table);
+                        j.fill_drop_hot = (try gpu.Kernel("card.fill_drop_hot", HotMapFile.DropHot).bind(m.kit, &.{})).f;
+                        std.log.info("dsv41: CARD_PREFILL=1: rank {d}: TF_DS_CARD_FILL_HOT=all pack {x:0>16} ({d} hot experts, max_hot={d})", .{ o.rank, head.pack_id, n_hot, j.fill_hot_max });
+                    } else {
+                        std.log.warn("dsv41: CARD_PREFILL=1: rank {d}: TF_DS_CARD_FILL_HOT={s} without TF_DS_CARD_HOT_MAP; shared-only", .{ o.rank, sv });
+                    }
+                }
+            }
+        }
         std.log.info("dsv41: CARD_PREFILL=1: rank {d}: layers 0 to {d} of prompt chunks of {d} rows and more run on the card, {d} MiB of host memory, waits end after {d} s", .{ o.rank, slab.layers - 1, slab.min_rows, mem.s.mem.len >> 20, wait_ns / std.time.ns_per_s });
         return j;
     }
@@ -87,6 +163,7 @@ pub const Join = struct {
     pub fn close(j: *Join) void {
         const gpa = j.side.base.gpa;
         if (j.side.card) |k| k.close();
+        if (j.fill_hot_map) |*b| b.free();
         j.pinned.free();
         j.side.mem.unmap();
         gpa.destroy(j);
@@ -115,15 +192,26 @@ pub const Join = struct {
         var c = try slab.describe(m.fill_slot, base, start, n, replay);
         if (s.mem.s.failed() or s.base.mem.failed()) return lost(s, error.CollectiveFailed);
 
+        const prof = fillProfOn();
+        const t0 = if (prof) std.Io.Timestamp.now(m.io, .awake).nanoseconds else 0;
         try m.coll.configureProducerPoll(n);
         try H.lend(j, m, base, start);
+        const t_lend = if (prof) std.Io.Timestamp.now(m.io, .awake).nanoseconds else 0;
         s.epoch +%= 1;
         c.epoch = s.epoch;
         s.mem.publish(c);
-        return j.published(H, m, eh, seq, &c) catch |err| return j.giveUp(m, err);
+        return j.published(H, m, eh, seq, &c, prof, t0, t_lend) catch |err| return j.giveUp(m, err);
     }
 
-    fn published(j: *Join, comptime H: type, m: *Model, eh: *prompt.EngramHost, seq: []const i32, c: *const Chunk) !bool {
+    fn fillProfOn() bool {
+        const S = struct {
+            var v: ?bool = null;
+        };
+        if (S.v == null) S.v = if (std.c.getenv("TF_DS_CARD_FILL_PROFILE")) |x| std.mem.eql(u8, std.mem.span(x), "1") else false;
+        return S.v.?;
+    }
+
+    fn published(j: *Join, comptime H: type, m: *Model, eh: *prompt.EngramHost, seq: []const i32, c: *const Chunk, prof: bool, t0: i96, t_lend: i96) !bool {
         const s = &j.side;
         var sh: prompt.Shared = .{};
         try s.link.begin(c);
@@ -136,7 +224,7 @@ pub const Join = struct {
         for (0..slab.layers) |l| for (0..c.parts) |p| {
             part(ch, c, p);
             try H.take(j, m, c, p, l);
-            try H.moe(m, l);
+            try H.moe(j, m, l);
             try H.give(j, m, c, p, l);
         };
         for (0..c.parts) |p| {
@@ -163,15 +251,40 @@ pub const Join = struct {
         }
         try j.feed.join(m.io, j.limit());
         if (s.mem.s.failed()) return error.CollectiveFailed;
+        const t_enc = if (prof) std.Io.Timestamp.now(m.io, .awake).nanoseconds else 0;
         try H.mirror(j, m, @intCast(c.base), @intCast(c.start), @intCast(c.start + c.rows));
         if (s.mem.s.failed()) return error.CollectiveFailed; // (the iGPU's own line: its kernels are done now)
+        const t_mir = if (prof) std.Io.Timestamp.now(m.io, .awake).nanoseconds else 0;
         j.feed.next(m, eh, seq, c);
-        if (!decoder) return false;
+        if (!decoder) {
+            if (prof) {
+                std.log.info("dsv41: fill_profile: rank {d} rows={d} parts={d} start={d} back=0: lend={d:.1}ms enc={d:.1}ms mirror={d:.1}ms total={d:.1}ms", .{
+                    s.base.rank, c.rows, c.parts, c.start,
+                    @as(f64, @floatFromInt(t_lend - t0)) / 1e6,
+                    @as(f64, @floatFromInt(t_enc - t_lend)) / 1e6,
+                    @as(f64, @floatFromInt(t_mir - t_enc)) / 1e6,
+                    @as(f64, @floatFromInt(t_mir - t0)) / 1e6,
+                });
+            }
+            return false;
+        }
         for (slab.layers..2 * slab.layers) |l| {
             if (l > slab.layers) try H.attention(m, &sh, l, @intCast(c.replay));
             try H.ffn(m, l);
         }
         try H.head(m, seq);
+        if (prof) {
+            m.stream.synchronize() catch {};
+            const t_dec = std.Io.Timestamp.now(m.io, .awake).nanoseconds;
+            std.log.info("dsv41: fill_profile: rank {d} rows={d} parts={d} start={d} back={d}: lend={d:.1}ms enc={d:.1}ms mirror={d:.1}ms dec20_39={d:.1}ms total={d:.1}ms", .{
+                s.base.rank, c.rows, c.parts, c.start, c.back_count,
+                @as(f64, @floatFromInt(t_lend - t0)) / 1e6,
+                @as(f64, @floatFromInt(t_enc - t_lend)) / 1e6,
+                @as(f64, @floatFromInt(t_mir - t_enc)) / 1e6,
+                @as(f64, @floatFromInt(t_dec - t_mir)) / 1e6,
+                @as(f64, @floatFromInt(t_dec - t0)) / 1e6,
+            });
+        }
         return true;
     }
 
@@ -251,7 +364,11 @@ const Hip = struct {
     fn take(j: *Join, m: *Model, c: *const Chunk, p: usize, l: usize) !void {
         return igpu.take(&j.side.kernels, m.stream, j.side.hip, c, p, l, m.ch.x);
     }
-    fn moe(m: *Model, l: usize) !void {
+    fn moe(j: *Join, m: *Model, l: usize) !void {
+        if (j.fill_hot_drop_shared) {
+            const hm = if (j.fill_hot_map) |b| (if (j.fill_hot_max == 0) b.ptr else b.ptr + l * HotMapFile.experts * 2) else 0;
+            return prompt.moeCardFill(&m.eng, &m.ch, l, hm, j.fill_drop_hot, j.fill_hot_max, true);
+        }
         return prompt.moe(&m.eng, &m.ch, l);
     }
     fn give(j: *Join, m: *Model, c: *const Chunk, p: usize, l: usize) !void {

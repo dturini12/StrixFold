@@ -76,3 +76,26 @@ extern "C" __global__ void __launch_bounds__(256) tf_ds_card_fill_back(uint8_t* 
 #pragma unroll
     for (uint32_t c = 0; c < C; ++c) d[c * T] = v[c];
 }
+
+/* Mask up to max_hot routed slots present in the layer's hot map (place >= 1) and always drop slot 6 (shared expert)
+ * when TF_DS_CARD_FILL_HOT runs them on the card. Grid: 1 block of 256 threads per <=256-row slice. */
+extern "C" __global__ void __launch_bounds__(256) tf_ds_card_fill_drop_hot(int32_t* pick, float* wts, const int16_t* hot,
+                                                                           uint32_t rows, uint32_t max_hot) {
+    const uint32_t row = threadIdx.x;
+    if (row >= rows) return;
+    constexpr uint32_t SLOTS = 7u, EXPERTS = 384u;
+    const uint32_t base = row * SLOTS;
+    uint32_t n = 0u;
+    for (uint32_t k = 0u; k + 1u < SLOTS; ++k) {
+        const uint32_t i = base + k;
+        const int32_t id = pick[i];
+        const int32_t place = (id >= 0 && id < (int32_t)EXPERTS) ? (int32_t)hot[id] : -1;
+        if (place >= 1 && n < max_hot) {
+            ++n;
+            pick[i] = -1;
+            wts[i] = 0.0f;
+        }
+    }
+    pick[base + SLOTS - 1u] = -1;
+    wts[base + SLOTS - 1u] = 0.0f;
+}

@@ -69,6 +69,10 @@ fn Group(comptime max: usize) type {
 
         /// tf_ds_card_glinear_add / _pair_add: appends a layer; the caller sets the folds on what it returns.
         pub fn add(a: *Self, grid: *i32, z: *u64, m: i32, w: Lin, xh: u64, ldx: i64, y: u64, ldy: i64, dt: Dt, counters: u64) *GLayer {
+            return a.addWithSk(grid, z, m, w, xh, ldx, y, ldy, dt, counters, denseSk(w.K, w.N));
+        }
+
+        pub fn addWithSk(a: *Self, grid: *i32, z: *u64, m: i32, w: Lin, xh: u64, ldx: i64, y: u64, ldy: i64, dt: Dt, counters: u64, sk: i32) *GLayer {
             a.M = m;
             a.discard = 1;
             const l = &a.l[@intCast(a.n)];
@@ -85,12 +89,12 @@ fn Group(comptime max: usize) type {
             l.stride_nb = @as(i64, @divTrunc(w.K, 16)) * 8 * 4 * w.K2;
             l.K = w.K;
             l.N = w.N;
-            l.SK = denseSk(w.K, w.N);
+            l.SK = sk;
             l.first = grid.*;
             grid.* = if (grid.* >= 0 and l.ok(m)) grid.* + @divTrunc(w.N, 128) * l.SK else refused;
             if (l.SK > 1) {
                 l.Z = z.*;
-                z.* += @as(u64, @intCast(denseZFloats(w.K, w.N, m))) * 4;
+                z.* += @as(u64, @intCast(@as(i64, l.SK) * m * w.N)) * 4;
             }
             return l;
         }
@@ -131,6 +135,22 @@ pub fn denseSk(k: i32, n: i32) i32 {
         const s = 2 * sk;
         const steps = @divTrunc(kt, s);
         if (@rem(kt, s) != 0 or !((steps >= 16 and nb * s <= 2048) or (steps >= 8 and s <= 8 and nb * s <= 256))) break;
+        sk = s;
+    }
+    return sk;
+}
+
+/// R9700 (gfx1201, 64 CUs) split-K policy: caps blocks at 256 (~4 blocks/CU) so large-N projections
+/// (wq_b, engram, head) hit SK=1 (zero Z/ld_cg overhead) and medium-N projections (wo_b, shared w2)
+/// use SK=4..8 instead of 16-way split-K atomic reductions.
+pub fn denseSkHip(k: i32, n: i32) i32 {
+    var sk: i32 = 1;
+    const nb = @divTrunc(n, 128);
+    const kt = @divTrunc(k, 16);
+    while (sk < 16) {
+        const s = 2 * sk;
+        const steps = @divTrunc(kt, s);
+        if (@rem(kt, s) != 0 or !((steps >= 16 and nb * s <= 256) or (steps >= 8 and s <= 8 and nb * s <= 128))) break;
         sk = s;
     }
     return sk;

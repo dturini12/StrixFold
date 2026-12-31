@@ -655,12 +655,42 @@ pub const Core = struct {
     }
 
     /// `other`: raised from 0 once the message's other half has come.
+    /// Reads wire header + payload in one scatter-gather recvmsg when they arrive together (saves 160 syscalls/round).
     fn receive(l: *Core, k: usize, site: slab.Site, epoch: u32, parts: *Bytes, len: usize, other: ?*std.atomic.Value(u32)) Error!void {
         const want: slab.Wire = .{ .site = @bitCast(site), .epoch = epoch, .len = @intCast(len) };
         var wire: slab.Wire = undefined;
-        var head: Bytes = .{};
-        head.add(std.mem.asBytes(&wire));
-        try l.fill(k, &head, l.late_ns, site, other);
+        var v: [4]std.posix.iovec = undefined;
+        v[0] = .{ .base = std.mem.asBytes(&wire), .len = @sizeOf(slab.Wire) };
+        @memcpy(v[1..][0..parts.n], parts.v[0..parts.n]);
+        var limit = l.late_ns;
+        var follows = other;
+        var w: Wait = .{};
+        var got_first: usize = 0;
+        while (true) {
+            var m: linux.msghdr = .{ .name = null, .namelen = 0, .iov = &v, .iovlen = @intCast(1 + parts.n), .control = null, .controllen = 0, .flags = 0 };
+            const r = recvmsg(l.in[k], &m, linux.MSG.DONTWAIT);
+            switch (step(r, true)) {
+                .moved => {
+                    got_first = @intCast(r);
+                    break;
+                },
+                .idle => {
+                    if (follows) |x| if (x.load(.monotonic) != 0) {
+                        limit = l.o.progress_ns;
+                        w = .{};
+                        follows = null;
+                    };
+                    try l.turnOver(k, &w, 64, limit, site);
+                },
+                .closed => return l.fail(k, .peer, site),
+                .failed => return l.fail(k, .driver, site),
+            }
+        }
+        if (got_first < @sizeOf(slab.Wire)) {
+            var head: Bytes = .{};
+            head.add(std.mem.asBytes(&wire)[got_first..]);
+            try l.fill(k, &head, l.o.progress_ns, site, null);
+        }
         if (!std.meta.eql(wire, want)) {
             const got: slab.Site = @bitCast(wire.site);
             if (l.giveUp(k, .mismatch, site)) std.log.warn("dsv41: card link: rank {d} cable {d} expected kind {d} group {d} layer {d} of round or chunk {d}, {d} bytes; the peer sent kind {d} group {d} layer {d} of round or chunk {d}, {d} bytes (magic {x})", .{
@@ -668,6 +698,10 @@ pub const Core = struct {
             });
             return error.CollectiveFailed;
         }
+        if (got_first > @sizeOf(slab.Wire)) {
+            parts.moved(got_first - @sizeOf(slab.Wire));
+        }
+        if (parts.done()) return;
         return l.fill(k, parts, l.o.progress_ns, site, null);
     }
 

@@ -1611,6 +1611,59 @@ fn moeRouting(e: *const Engine, ch: *Chunk, li: usize) !void {
     try routeSpans(e, ch, lay, shared_id, sl, kc);
 }
 
+/// CARD_PREFILL=1 MoE on iGPUs with shared expert (and optionally hot routed experts) offloaded to the card.
+pub fn moeCardFill(e: *const Engine, ch: *Chunk, li: usize, hot_map_layer: u64, drop_hot: ?gpu.Function, max_hot: u32, drop_shared: bool) !void {
+    const lay = e.w.layers[li];
+    const c = e.c;
+    const n = ch.n;
+    const d = c.hidden;
+    const sl = e.slots();
+    try moeRouting(e, ch, li);
+    if (two2d(e)) |t| {
+        if (lay.shared != null) return error.NotPortedYet;
+        return t.experts(e, ch, lay);
+    }
+    var pick = ch.pick;
+    var wts = ch.wts;
+    var xsd = ch.xsd;
+    var xs = ch.xs;
+    if (lay.shared != null) {
+        try compactSlots(e, ch.pick, ch.wts, ch.pick_r, ch.wts_r, sl, n);
+        pick = ch.pick_r;
+        wts = ch.wts_r;
+        xsd.slots = sl - 1;
+        xs.slots = sl - 1;
+    }
+    if (drop_hot) |dh| {
+        if (hot_map_layer != 0 and lay.shared == null) {
+            var off: usize = 0;
+            while (off < n) : (off += 256) {
+                const sub: u32 = @intCast(@min(@as(usize, 256), n - off));
+                var a: gpu.Args = .{};
+                a.add(pick + off * sl * 4);
+                a.add(wts + off * sl * 4);
+                a.add(hot_map_layer);
+                a.add(sub);
+                a.add(max_hot);
+                try gpu.launch.launch(dh, .{ .grid = .{ .x = 1 }, .block = .{ .x = 256 } }, e.s, &a);
+            }
+        }
+    }
+    const win_path = n < exl3_experts.exact_rows;
+    const out = ch.moeOut(e);
+    if (win_path) {
+        try exl3_experts.decode(e.ex, e.s, lay.experts, xsd, ch.x, d, pick, wts, out, n, c.swiglu_limit);
+    } else {
+        if (!e.moe_atomic or !try exl3_experts.promptAtomic(e.d, e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, out, n, c.swiglu_limit)) {
+            try exl3_experts.prompt(e.ex, e.s, lay.experts, xs, ch.x, d, pick, wts, out, n, c.swiglu_limit);
+        }
+        if (pfHistOn()) try pfHist(e, ch, li, lay.experts.count);
+    }
+    if (!drop_shared) {
+        if (lay.shared) |sh| try sharedExpert(e, ch, sh, ch.x, n, .{ .g = ch.sh_g, .u = ch.sh_u, .h = ch.sh_h, .y = ch.sh_y }, out, false);
+    }
+}
+
 pub fn moe(e: *const Engine, ch: *Chunk, li: usize) !void {
     const lay = e.w.layers[li];
     const c = e.c;
